@@ -1,7 +1,9 @@
 #include "analysis/Fusion.h"
 
 #include "analysis/Dataflow.h"
+#include "estimates/CostAlgebra.h"
 #include "hardware/Model.h"
+#include "util/FuncBitSet.h"
 #include "util/SaturatingMath.h"
 
 #include <algorithm>
@@ -18,6 +20,13 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
+
+bool edge_matches_producer(const EdgeFootprint &ef, const FuncNode &producer) {
+    if (ef.producer_idx != kInvalidFuncId && producer.topo_index >= 0) {
+        return ef.producer_idx == producer.topo_index;
+    }
+    return ef.producer_name == producer.name;
+}
 
 // Checks whether a pyramid node (`pyramid_octave >= 1`) has outer independent slice dimensions
 // (`d >= 2`, e.g., `(z, c)` in a 4D cost volume) whose per-slice working set fits in per-core L2,
@@ -46,24 +55,34 @@ bool is_slice_parallel_pyramid_node(const FuncGraphInfo &dag,
             }
         }
     }
-    for (const std::string &cname : node.consumers) {
-        const FuncNode *cn = dag.find_node(cname);
+    bool ok = true;
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        if (!ok) {
+            return;
+        }
+        const FuncNode *cn = dag.node_at(cid);
         if (!cn || cn->root_bounds.size() < node.root_bounds.size()) {
-            return false;
+            ok = false;
+            return;
         }
         for (const EdgeFootprint &ef : cn->incoming_edges) {
-            if (ef.producer_name != node.name) {
+            if (!edge_matches_producer(ef, node)) {
                 continue;
             }
             if (ef.has_data_dependent_gather) {
-                return false;
+                ok = false;
+                return;
             }
             for (size_t d = 2; d < ef.stencil_span_per_dim.size(); ++d) {
                 if (ef.stencil_span_per_dim[d] > 1) {
-                    return false;
+                    ok = false;
+                    return;
                 }
             }
         }
+    });
+    if (!ok) {
+        return false;
     }
     const int64_t per_slice_bytes = (node.estimated_root_bytes + slice_vol - 1) / slice_vol;
     return per_slice_bytes * 2 <= multiscale_l2_fit_bytes;
@@ -109,6 +128,7 @@ void mark_cut(FuncNode &node, CutReason reason) {
 // Target-derived inputs and per-node GPU upsampling-chain state shared by the cut rules.
 struct FusionCutContext {
     const TuningConfig &tuning;
+    const HardwareModel &hw_model;
     const HardwareProfile &hw;
     bool is_gpu = false;
     int num_nodes = 0;
@@ -123,8 +143,8 @@ struct FusionCutContext {
     std::vector<uint64_t> gpu_upsample_chain_shared_bytes;
     std::vector<int> gpu_chain_min_octave;
 
-    FusionCutContext(const TuningConfig &tuning, const HardwareProfile &hw)
-        : tuning(tuning), hw(hw) {
+    FusionCutContext(const TuningConfig &tuning, const HardwareModel &hw_model)
+        : tuning(tuning), hw_model(hw_model), hw(hw_model.raw_profile) {
     }
 
     bool is_multiscale_pyramid() const {
@@ -177,14 +197,20 @@ void mark_semantic_cuts(FuncGraphInfo &dag,
                 }
             }
             if (spatially_pure_scatter && is_gpu) {
-                FuncNode *cnode = dag.find_node(node.consumers[0]);
+                const FuncId cid = !node.consumer_indices.empty() ?
+                                       node.consumer_indices[0] :
+                                       dag.find_node_index(node.consumers[0]);
+                FuncNode *cnode = dag.node_at(cid);
                 const int64_t b0 = (std::max)(int64_t{1}, node.root_bounds[0].extent_est);
                 const int64_t b1 = (std::max)(int64_t{1}, node.root_bounds[1].extent_est);
                 const uint64_t cell_bytes = static_cast<uint64_t>(
                     (node.estimated_root_bytes + b0 * b1 - 1) / (b0 * b1));
+                const MemoryTierSpec *sh_tier = ctx.hw_model.memory.find_tier(MemoryTierId::GPUShared);
                 const uint64_t shared_budget =
                     ctx.hw.gpu.threadgroup_memory_bytes > 0 ?
-                        ctx.hw.gpu.threadgroup_memory_bytes :
+                        (sh_tier != nullptr && sh_tier->capacity_bytes > 0 ?
+                             sh_tier->capacity_bytes :
+                             ctx.hw.gpu.threadgroup_memory_bytes) :
                         kFallbackScatterSharedBudgetBytes;
                 bool cons_ok =
                     (cnode != nullptr && cnode->root_bounds.size() == node.root_bounds.size() &&
@@ -192,7 +218,7 @@ void mark_semantic_cuts(FuncGraphInfo &dag,
                      cell_bytes * static_cast<uint64_t>(kScatterTileSide * kScatterTileSide) <= shared_budget);
                 if (cons_ok) {
                     for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                        if (ef.producer_name == node.name &&
+                        if (edge_matches_producer(ef, node) &&
                             (ef.is_downsample || ef.is_upsample || ef.has_data_dependent_gather)) {
                             cons_ok = false;
                             break;
@@ -226,15 +252,15 @@ struct ConsumerEdgeSummary {
 
 ConsumerEdgeSummary summarize_consumer_edges(const FuncGraphInfo &dag, const FuncNode &node) {
     ConsumerEdgeSummary out;
-    out.all_consumers_upsample = !node.consumers.empty();
-    for (const std::string &cname : node.consumers) {
-        const FuncNode *cnode = dag.find_node(cname);
+    out.all_consumers_upsample = !node.consumer_indices.empty() || !node.consumers.empty();
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        const FuncNode *cnode = dag.node_at(cid);
         if (!cnode) {
-            continue;
+            return;
         }
         bool c_upsamples = false;
         for (const EdgeFootprint &ef : cnode->incoming_edges) {
-            if (ef.producer_name != node.name) {
+            if (!edge_matches_producer(ef, node)) {
                 continue;
             }
             if (ef.has_data_dependent_gather) {
@@ -257,7 +283,7 @@ ConsumerEdgeSummary summarize_consumer_edges(const FuncGraphInfo &dag, const Fun
         if (!c_upsamples) {
             out.all_consumers_upsample = false;
         }
-    }
+    });
     return out;
 }
 
@@ -268,23 +294,19 @@ ConsumerEdgeSummary summarize_consumer_edges(const FuncGraphInfo &dag, const Fun
 void mark_slice_pyramid_cuts(const FuncGraphInfo &dag,
                              const FusionCutContext &ctx,
                              const ConsumerEdgeSummary &edges,
-                             const std::vector<bool> &has_pyramid_ancestor,
+                             const FuncBitSet &has_pyramid_ancestor,
                              FuncNode &node) {
     const bool cpu_multiscale = !ctx.is_gpu && ctx.is_multiscale_pyramid();
-    const bool from_pyramid =
-        (node.topo_index >= 0 &&
-         static_cast<size_t>(node.topo_index) < has_pyramid_ancestor.size() &&
-         has_pyramid_ancestor[static_cast<size_t>(node.topo_index)]);
+    const bool from_pyramid = has_pyramid_ancestor.test(node.topo_index);
     bool slice_dims_collapsed_downstream = false;
     if (cpu_multiscale && from_pyramid && node.root_bounds.size() >= 4) {
-        for (const std::string &cname : node.consumers) {
-            if (const FuncNode *cn = dag.find_node(cname)) {
+        detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+            if (const FuncNode *cn = dag.node_at(cid)) {
                 if (cn->root_bounds.size() < node.root_bounds.size()) {
                     slice_dims_collapsed_downstream = true;
-                    break;
                 }
             }
-        }
+        });
     }
     node.has_slice_independent_pyramid =
         cpu_multiscale &&
@@ -310,13 +332,12 @@ void mark_coarse_upsample_source(const FuncGraphInfo &dag,
     }
     bool has_multistage_coarse_cone = (node.stages.size() >= 2);
     if (!has_multistage_coarse_cone) {
-        for (const std::string &pname : node.producers) {
-            const FuncNode *pnode = dag.find_node(pname);
+        detail::for_each_direct_producer_id(dag, node, [&](FuncId pid) {
+            const FuncNode *pnode = dag.node_at(pid);
             if (pnode && !pnode->is_structural_cut && pnode->stages.size() >= 2) {
                 has_multistage_coarse_cone = true;
-                break;
             }
-        }
+        });
     }
     if (has_multistage_coarse_cone ||
         (ctx.is_gpu && node.estimated_root_bytes >= ctx.tuning.func_graph.multiscale_min_cut_bytes)) {
@@ -340,14 +361,14 @@ void mark_multiscale_cuts(const FuncGraphInfo &dag,
     if (ctx.is_gpu && !node.is_structural_cut) {
         int min_oct = node.pyramid_octave;
         uint64_t max_sh = 0;
-        for (const std::string &cname : node.consumers) {
-            if (const FuncNode *cn = dag.find_node(cname)) {
+        detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+            if (const FuncNode *cn = dag.node_at(cid)) {
                 if (!cn->is_structural_cut) {
                     min_oct = (std::min)(min_oct, ctx.gpu_chain_min_octave[cn->topo_index]);
                     max_sh = (std::max)(max_sh, ctx.gpu_upsample_chain_shared_bytes[cn->topo_index]);
                 }
             }
-        }
+        });
         ctx.gpu_chain_min_octave[i] = min_oct;
         ctx.gpu_upsample_chain_shared_bytes[i] = max_sh;
     }
@@ -363,8 +384,8 @@ void mark_multiscale_cuts(const FuncGraphInfo &dag,
         node.consumers.size() <= 2 && !is_upsample_half_step_or_wrap) {
         uint64_t downstream_sh = 0;
         int downstream_min_oct = node.pyramid_octave;
-        for (const std::string &cname : node.consumers) {
-            if (const FuncNode *cn = dag.find_node(cname)) {
+        detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+            if (const FuncNode *cn = dag.node_at(cid)) {
                 if (!cn->is_structural_cut) {
                     downstream_sh = (std::max)(downstream_sh,
                                                ctx.gpu_upsample_chain_shared_bytes[cn->topo_index]);
@@ -372,7 +393,7 @@ void mark_multiscale_cuts(const FuncGraphInfo &dag,
                                                     ctx.gpu_chain_min_octave[cn->topo_index]);
                 }
             }
-        }
+        });
         const int64_t decim = (std::max)(1, edges.max_upsample_decim);
         const int64_t tile_w = (kUpsampleTileWidth + edges.max_upsample_decim - 1) / decim + kUpsampleTileHalo;
         const int64_t tile_h = (kUpsampleTileHeight + edges.max_upsample_decim - 1) / decim + kUpsampleTileHalo;
@@ -413,22 +434,21 @@ void mark_multiscale_cuts(const FuncGraphInfo &dag,
 // once when a consumer evaluates far more points than the table holds.
 void mark_tiny_table_cut(const FuncGraphInfo &dag, const FusionCutContext &ctx, FuncNode &node) {
     const FuncGraphConfig &ftune = ctx.tuning.func_graph;
-    if (node.is_output || node.is_extern || node.consumers.empty() ||
+    if (node.is_output || node.is_extern || (node.consumer_indices.empty() && node.consumers.empty()) ||
         node.estimated_root_points > ftune.tiny_invariant_table_max_points ||
         node.root_bounds.size() > 2 ||
         node.stages.empty() || node.stages[0].ops.total_alu_ops() < 3) {
         return;
     }
     const int64_t ratio_min = (std::max)(1, ftune.tiny_table_consumer_ratio);
-    for (const std::string &cname : node.consumers) {
-        if (const FuncNode *cnode = dag.find_node(cname)) {
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        if (const FuncNode *cnode = dag.node_at(cid)) {
             if (cnode->estimated_root_points >=
                 ratio_min * (std::max)(int64_t{1}, node.estimated_root_points)) {
                 mark_cut(node, CutReason::TinyInvariantTable);
-                break;
             }
         }
-    }
+    });
 }
 
 // Returns the maximum total RDom extent across associative, non-scatter, non-sequential update
@@ -462,7 +482,7 @@ bool is_pointwise_epilogue_step(const FuncGraphInfo &dag, const FuncNode &cur, c
         }
     }
     for (const EdgeFootprint &ef : next.incoming_edges) {
-        if (ef.producer_name != cur.name) {
+        if (!edge_matches_producer(ef, cur)) {
             continue;
         }
         if (!ef.is_pointwise || ef.is_downsample || ef.is_upsample || ef.has_data_dependent_gather) {
@@ -474,20 +494,21 @@ bool is_pointwise_epilogue_step(const FuncGraphInfo &dag, const FuncNode &cur, c
             }
         }
     }
-    for (const std::string &pname : next.producers) {
-        if (pname == cur.name) {
-            continue;
+    bool other_uncut = false;
+    detail::for_each_direct_producer_id(dag, next, [&](FuncId pid) {
+        if (pid == cur.topo_index || other_uncut) {
+            return;
         }
-        const FuncNode *other = dag.find_node(pname);
+        const FuncNode *other = dag.node_at(pid);
         if (!other || other->is_wrapper ||
             other->root_bounds.size() < cur.root_bounds.size()) {
-            continue;
+            return;
         }
         if (!other->is_structural_cut) {
-            return false;
+            other_uncut = true;
         }
-    }
-    return true;
+    });
+    return !other_uncut;
 }
 
 // Partitions large multi-contraction graphs (e.g., deep neural networks) at the pointwise
@@ -518,7 +539,10 @@ void mark_contraction_epilogue_cuts(FuncGraphInfo &dag, const FusionCutContext &
             if (cur.is_structural_cut || cur.consumers.size() != 1) {
                 break;
             }
-            const FuncNode *next = dag.find_node(cur.consumers[0]);
+            const FuncId next_id = !cur.consumer_indices.empty() ?
+                                       cur.consumer_indices[0] :
+                                       dag.find_node_index(cur.consumers[0]);
+            const FuncNode *next = dag.node_at(next_id);
             if (!next || !is_pointwise_epilogue_step(dag, cur, *next)) {
                 break;
             }
@@ -546,7 +570,7 @@ void mark_large_graph_cut(const FusionCutContext &ctx, FuncNode &node) {
 uint64_t peak_live_gpu_shared_bytes(const FuncGraphInfo &dag,
                                     const FusionCutContext &ctx,
                                     const std::vector<int> &members,
-                                    const std::set<int> &member_set,
+                                    const FuncBitSet &member_mask,
                                     int cut_idx) {
     std::vector<uint64_t> live_sh(static_cast<size_t>(ctx.num_nodes), 0);
     for (int m_idx : members) {
@@ -561,13 +585,11 @@ uint64_t peak_live_gpu_shared_bytes(const FuncGraphInfo &dag,
             continue;
         }
         int death = m_idx;
-        for (const std::string &cn_name : mn.consumers) {
-            if (const FuncNode *cn = dag.find_node(cn_name)) {
-                if (member_set.count(cn->topo_index) > 0 || cn->topo_index == cut_idx) {
-                    death = (std::max)(death, cn->topo_index);
-                }
+        detail::for_each_direct_consumer_id(dag, mn, [&](FuncId cid) {
+            if (member_mask.test(cid) || cid == cut_idx) {
+                death = (std::max)(death, static_cast<int>(cid));
             }
-        }
+        });
         int64_t extra = 1;
         for (size_t d = 2; d < mn.root_bounds.size(); ++d) {
             extra = saturating_mul_i64(extra, (std::max)(int64_t{1}, mn.root_bounds[d].extent_est));
@@ -589,7 +611,8 @@ uint64_t peak_live_gpu_shared_bytes(const FuncGraphInfo &dag,
 // (with enough members on both sides), or -1.
 int find_balanced_split_point(const FuncGraphInfo &dag,
                               const std::vector<int> &members,
-                              const std::set<int> &member_set) {
+                              const FuncBitSet &member_mask) {
+    const FuncBitSet stop_mask = FuncBitSet::all(dag.nodes.size()) - member_mask;
     int best_mid = -1;
     int best_dist = static_cast<int>(members.size());
     const int target_up = static_cast<int>(members.size() / 2);
@@ -599,23 +622,12 @@ int find_balanced_split_point(const FuncGraphInfo &dag,
             cand.consumers.size() != 1 || cand.root_bounds.size() < 2) {
             continue;
         }
-        std::set<int> visited;
-        std::vector<int> stack = {cand_idx};
-        while (!stack.empty()) {
-            const int cur = stack.back();
-            stack.pop_back();
-            if (!visited.insert(cur).second) {
-                continue;
-            }
-            for (const std::string &pname : dag.nodes[cur].producers) {
-                if (const FuncNode *pn = dag.find_node(pname)) {
-                    if (member_set.count(pn->topo_index) > 0) {
-                        stack.push_back(pn->topo_index);
-                    }
-                }
-            }
-        }
-        const int up_cnt = static_cast<int>(visited.size());
+        FuncBitSet seeds(dag.nodes.size());
+        seeds.set(cand_idx);
+        int up_cnt = 0;
+        for_each_in_producer_cone(dag, seeds, stop_mask, [&](FuncId) {
+            ++up_cnt;
+        });
         const int down_cnt = static_cast<int>(members.size()) - up_cnt;
         if (up_cnt < kMinSplitUpstream || down_cnt < kMinSplitDownstream) {
             continue;
@@ -638,23 +650,20 @@ void split_large_gpu_subgraphs(FuncGraphInfo &dag, const FusionCutContext &ctx, 
     const size_t min_split_members = fast_shader_codegen ? kFastCodegenSplitMembers : kSlowCodegenSplitMembers;
     for (int pass = 0; pass < gpu_split_passes; ++pass) {
         bool any_split = false;
-        std::vector<int> sg_of(static_cast<size_t>(num_nodes), -1);
+        std::vector<FuncId> sg_of(static_cast<size_t>(num_nodes), kInvalidFuncId);
         std::vector<int> sg_nontrivial_count(static_cast<size_t>(num_nodes), 0);
         for (int i = num_nodes - 1; i >= 0; --i) {
             const FuncNode &fn = dag.nodes[i];
             if (fn.is_structural_cut) {
-                sg_of[i] = i;
-            } else if (!fn.consumers.empty()) {
-                for (const std::string &cname : fn.consumers) {
-                    if (const FuncNode *cn = dag.find_node(cname)) {
-                        if (sg_of[cn->topo_index] >= 0) {
-                            sg_of[i] = sg_of[cn->topo_index];
-                            break;
-                        }
+                sg_of[i] = static_cast<FuncId>(i);
+            } else if (!fn.consumer_indices.empty() || !fn.consumers.empty()) {
+                detail::for_each_direct_consumer_id(dag, fn, [&](FuncId cid) {
+                    if (sg_of[i] == kInvalidFuncId && sg_of[cid] != kInvalidFuncId) {
+                        sg_of[i] = sg_of[cid];
                     }
-                }
+                });
             }
-            if (sg_of[i] >= 0 && !fn.is_wrapper && !fn.producers.empty()) {
+            if (sg_of[i] != kInvalidFuncId && !fn.is_wrapper && !fn.producers.empty()) {
                 ++sg_nontrivial_count[sg_of[i]];
             }
         }
@@ -663,20 +672,21 @@ void split_large_gpu_subgraphs(FuncGraphInfo &dag, const FusionCutContext &ctx, 
                 continue;
             }
             std::vector<int> members;
+            FuncBitSet member_mask(static_cast<size_t>(num_nodes));
             for (int i = 0; i < num_nodes; ++i) {
                 if (sg_of[i] == cut_idx && !dag.nodes[i].is_wrapper && !dag.nodes[i].producers.empty()) {
                     members.push_back(i);
+                    member_mask.set(i);
                 }
             }
             if (members.size() < min_gpu_split_members) {
                 continue;
             }
-            std::set<int> member_set(members.begin(), members.end());
-            const uint64_t peak_live_sh = peak_live_gpu_shared_bytes(dag, ctx, members, member_set, cut_idx);
+            const uint64_t peak_live_sh = peak_live_gpu_shared_bytes(dag, ctx, members, member_mask, cut_idx);
             if (members.size() < min_split_members && peak_live_sh <= ctx.gpu_shared_cap) {
                 continue;
             }
-            const int best_mid = find_balanced_split_point(dag, members, member_set);
+            const int best_mid = find_balanced_split_point(dag, members, member_mask);
             if (best_mid >= 0) {
                 dag.nodes[best_mid].is_structural_cut = true;
                 dag.nodes[best_mid].cut_reason = CutReason::GpuSubgraphPartition;
@@ -696,7 +706,7 @@ void solve_fusion_cuts(const Target &target,
                        const TuningConfig &tuning,
                        FuncGraphInfo &dag) {
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
-    FusionCutContext ctx(tuning, hw);
+    FusionCutContext ctx(tuning, hw_model);
     ctx.num_nodes = static_cast<int>(dag.nodes.size());
     ctx.is_gpu = hw_model.caps.is_gpu;
     ctx.eff_threads = (std::max)(1, hw.core_topology.effective_threads());
@@ -705,11 +715,17 @@ void solve_fusion_cuts(const Target &target,
                                   kFallbackL2BytesPerCore;
     ctx.multiscale_l2_fit_bytes = static_cast<int64_t>(
         tuning.func_graph.multiscale_l2_fit_fraction * static_cast<double>(l2_bytes));
+    const MemoryTierSpec *slc_tier = hw_model.memory.find_tier(MemoryTierId::SLCOrLLC);
     ctx.l3_cap_bytes = static_cast<int64_t>(
-        hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : kFallbackL3Bytes);
-    ctx.gpu_shared_cap = static_cast<uint64_t>(
+        (slc_tier != nullptr && slc_tier->capacity_bytes > 0) ?
+            slc_tier->capacity_bytes :
+            (hw.cache_hierarchy.slc_or_l3_bytes > 0 ? hw.cache_hierarchy.slc_or_l3_bytes : kFallbackL3Bytes));
+    const uint64_t fallback_gpu_shared_cap = static_cast<uint64_t>(
         tuning.grammar.gpu_shared_utilization_cap *
-        static_cast<double>(hw.gpu.threadgroup_memory_bytes > 0 ? hw.gpu.threadgroup_memory_bytes : kFallbackGpuSharedCapBytes));
+        static_cast<double>(hw.gpu.threadgroup_memory_bytes > 0 ?
+                                hw.gpu.threadgroup_memory_bytes :
+                                kFallbackGpuSharedCapBytes));
+    ctx.gpu_shared_cap = hw_model.memory.effective_budget(MemoryTierId::GPUShared, fallback_gpu_shared_cap);
 
     std::set<int> nonzero_octaves;
     for (const FuncNode &fn : dag.nodes) {
@@ -721,22 +737,25 @@ void solve_fusion_cuts(const Target &target,
 
     ctx.gpu_upsample_chain_shared_bytes.assign(static_cast<size_t>(ctx.num_nodes), 0);
     ctx.gpu_chain_min_octave.assign(static_cast<size_t>(ctx.num_nodes), 0);
-    std::vector<bool> has_pyramid_ancestor(static_cast<size_t>(ctx.num_nodes), false);
+    FuncBitSet has_pyramid_ancestor(static_cast<size_t>(ctx.num_nodes));
     for (int i = 0; i < ctx.num_nodes; ++i) {
         const FuncNode &fn = dag.nodes[static_cast<size_t>(i)];
         ctx.gpu_chain_min_octave[static_cast<size_t>(i)] = fn.pyramid_octave;
         bool from_pyr = (fn.pyramid_octave >= 1);
         if (!from_pyr) {
             for (const EdgeFootprint &ef : fn.incoming_edges) {
-                if (const FuncNode *pn = dag.find_node(ef.producer_name);
-                    pn != nullptr && pn->topo_index >= 0 && pn->topo_index < i &&
-                    has_pyramid_ancestor[static_cast<size_t>(pn->topo_index)]) {
+                const FuncId pid = (ef.producer_idx != kInvalidFuncId) ?
+                                       ef.producer_idx :
+                                       dag.find_node_index(ef.producer_name);
+                if (pid >= 0 && pid < i && has_pyramid_ancestor.test(pid)) {
                     from_pyr = true;
                     break;
                 }
             }
         }
-        has_pyramid_ancestor[static_cast<size_t>(i)] = from_pyr;
+        if (from_pyr) {
+            has_pyramid_ancestor.set(i);
+        }
     }
 
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);

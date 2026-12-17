@@ -2428,6 +2428,300 @@ FuncScheduleSpec *ScheduleTree::find_func(const std::string &name) {
     return nullptr;
 }
 
+const FuncScheduleSpec *ScheduleTree::spec_for(const FuncNode &node) const {
+    if (node.topo_index >= 0 && static_cast<size_t>(node.topo_index) < funcs.size()) {
+        const FuncScheduleSpec &cand = funcs[static_cast<size_t>(node.topo_index)];
+        if (cand.func_name == node.name) {
+            return &cand;
+        }
+    }
+    return !node.name.empty() ? find_func(node.name) : spec_at(node.topo_index);
+}
+
+FuncScheduleSpec *ScheduleTree::spec_for(const FuncNode &node) {
+    return const_cast<FuncScheduleSpec *>(
+        static_cast<const ScheduleTree *>(this)->spec_for(node));
+}
+
+namespace {
+
+FuncId resolve_incoming_edge_producer(const FuncGraphInfo &dag, const EdgeFootprint &ef) {
+    FuncId pid = ef.producer_idx;
+    if (pid == kInvalidFuncId && !ef.producer_name.empty()) {
+        pid = dag.find_node_index(ef.producer_name);
+    }
+    return dag.node_at(pid) != nullptr ? pid : kInvalidFuncId;
+}
+
+bool has_split_cone_for_consumer(const FuncScheduleSpec *prod_spec,
+                                 const std::string &direct_caller_name,
+                                 const std::string &root_consumer_name) {
+    if (prod_spec == nullptr) {
+        return false;
+    }
+    for (const StagingSpec &vn : prod_spec->stagings) {
+        if (vn.kind != StagingKind::SplitCone) {
+            continue;
+        }
+        if (!vn.consumer_funcs.empty()) {
+            for (const std::string &cn : vn.consumer_funcs) {
+                if ((!direct_caller_name.empty() && cn == direct_caller_name) ||
+                    (!root_consumer_name.empty() && cn == root_consumer_name)) {
+                    return true;
+                }
+            }
+        } else if (!root_consumer_name.empty() && vn.anchor_func == root_consumer_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_inlined_intermediate_node(const FuncNode &node, const FuncScheduleSpec *spec) {
+    if (node.is_output || is_extern_func(node) || spec == nullptr) {
+        return false;
+    }
+    return spec->placement == PlacementKind::ComputeInline;
+}
+
+AccessRelation normalized_edge_relation(const EdgeFootprint &ef) {
+    AccessRelation rel = ef.relation;
+    rel.call_site_count = (std::max)(1, (std::max)(ef.call_site_count, rel.call_site_count));
+    return rel;
+}
+
+AccessRelation unify_effective_relations(const AccessRelation &a, const AccessRelation &b) {
+    if (a.dims.empty() && b.dims.empty()) {
+        AccessRelation out = b;
+        out.producer_dims = (std::max)(a.producer_dims, b.producer_dims);
+        out.consumer_pure_dims = (std::max)(a.consumer_pure_dims, b.consumer_pure_dims);
+        out.consumer_rvars = (std::max)(a.consumer_rvars, b.consumer_rvars);
+        const int64_t sites = static_cast<int64_t>((std::max)(1, a.call_site_count)) +
+                              static_cast<int64_t>((std::max)(1, b.call_site_count));
+        out.call_site_count = static_cast<int>((std::min<int64_t>)(1 << 20, sites));
+        return out;
+    }
+    return AccessRelation::unify(a, b);
+}
+
+struct EffectiveNodeState {
+    FuncId id = kInvalidFuncId;
+    int inlined_consumer_edges = 0;
+    bool via_split_cone = false;
+    bool has_inline_rel = false;
+    AccessRelation inline_rel;
+    bool has_realized_rel = false;
+    AccessRelation realized_rel;
+};
+
+}  // namespace
+
+namespace detail {
+
+void walk_effective_read_edges_impl(const FuncGraphInfo &dag,
+                                    const ScheduleTree &tree,
+                                    FuncId consumer_idx,
+                                    void *ctx,
+                                    bool (*visit)(void *ctx, EffectiveReadEdge &&edge)) {
+    const FuncNode *consumer_ptr = dag.node_at(consumer_idx);
+    if (consumer_ptr == nullptr || consumer_ptr->incoming_edges.empty()) {
+        return;
+    }
+    const FuncNode &consumer = *consumer_ptr;
+
+    std::vector<int> stages;
+    stages.reserve(4);
+    for (const EdgeFootprint &ef : consumer.incoming_edges) {
+        if (std::find(stages.begin(), stages.end(), ef.consumer_stage) == stages.end()) {
+            stages.push_back(ef.consumer_stage);
+        }
+    }
+    std::sort(stages.begin(), stages.end());
+
+    std::vector<EffectiveNodeState> states;
+    std::vector<int32_t> dense_slot;
+    auto get_state = [&](FuncId id) -> EffectiveNodeState & {
+        if (!dense_slot.empty()) {
+            int32_t &slot = dense_slot[static_cast<size_t>(id)];
+            if (slot < 0) {
+                slot = static_cast<int32_t>(states.size());
+                EffectiveNodeState st;
+                st.id = id;
+                states.push_back(std::move(st));
+            }
+            return states[static_cast<size_t>(slot)];
+        }
+        for (EffectiveNodeState &st : states) {
+            if (st.id == id) {
+                return st;
+            }
+        }
+        if (states.size() >= 16) {
+            dense_slot.assign(dag.nodes.size(), -1);
+            for (size_t i = 0; i < states.size(); ++i) {
+                dense_slot[static_cast<size_t>(states[i].id)] = static_cast<int32_t>(i);
+            }
+            const int32_t slot = static_cast<int32_t>(states.size());
+            dense_slot[static_cast<size_t>(id)] = slot;
+        }
+        EffectiveNodeState st;
+        st.id = id;
+        states.push_back(std::move(st));
+        return states.back();
+    };
+
+    for (int stage_idx : stages) {
+        states.clear();
+        if (!dense_slot.empty()) {
+            std::fill(dense_slot.begin(), dense_slot.end(), -1);
+        }
+        FuncBitSet inlined_cone;
+        FuncBitSet realized_mask;
+        detail::SmallFuncIdStack worklist;
+
+        auto record_edge = [&](FuncId pid,
+                               const std::string &direct_caller_name,
+                               AccessRelation &&rel,
+                               bool from_root_consumer) {
+            const FuncNode *pnode = dag.node_at(pid);
+            if (pnode == nullptr || pid == consumer_idx) {
+                return;
+            }
+            const FuncScheduleSpec *pspec = tree.spec_for(*pnode);
+            const bool split_cone =
+                has_split_cone_for_consumer(pspec, direct_caller_name, consumer.name);
+            if (!split_cone && is_inlined_intermediate_node(*pnode, pspec)) {
+                EffectiveNodeState &st = get_state(pid);
+                st.inline_rel = st.has_inline_rel ?
+                                    unify_effective_relations(st.inline_rel, rel) :
+                                    std::move(rel);
+                st.has_inline_rel = true;
+                if (from_root_consumer && !inlined_cone.test(pid)) {
+                    inlined_cone.set(pid);
+                    worklist.push_back(pid);
+                }
+                return;
+            }
+            EffectiveNodeState &st = get_state(pid);
+            st.via_split_cone = st.via_split_cone || split_cone;
+            st.realized_rel = st.has_realized_rel ?
+                                  unify_effective_relations(st.realized_rel, rel) :
+                                  std::move(rel);
+            st.has_realized_rel = true;
+            realized_mask.set(pid);
+        };
+
+        for (const EdgeFootprint &ef : consumer.incoming_edges) {
+            if (ef.consumer_stage != stage_idx) {
+                continue;
+            }
+            const FuncId pid = resolve_incoming_edge_producer(dag, ef);
+            if (pid == kInvalidFuncId || pid == consumer_idx) {
+                continue;
+            }
+            record_edge(pid, consumer.name, normalized_edge_relation(ef), /*from_root_consumer=*/true);
+        }
+
+        // Discover the reachable inlined cone and count in-cone consumer edges for linear-time
+        // reverse-topological relation composition across arbitrary diamond topologies.
+        while (!worklist.empty()) {
+            const FuncId v_id = worklist.pop_back();
+            const FuncNode *v_node = dag.node_at(v_id);
+            if (v_node == nullptr) {
+                continue;
+            }
+            for (const EdgeFootprint &ef : v_node->incoming_edges) {
+                const FuncId u_id = resolve_incoming_edge_producer(dag, ef);
+                if (u_id == kInvalidFuncId || u_id == v_id || u_id == consumer_idx) {
+                    continue;
+                }
+                const FuncNode *u_node = dag.node_at(u_id);
+                const FuncScheduleSpec *u_spec = u_node ? tree.spec_for(*u_node) : nullptr;
+                const bool split_cone =
+                    has_split_cone_for_consumer(u_spec, v_node->name, consumer.name);
+                if (!split_cone && u_node != nullptr &&
+                    is_inlined_intermediate_node(*u_node, u_spec)) {
+                    EffectiveNodeState &u_st = get_state(u_id);
+                    ++u_st.inlined_consumer_edges;
+                    if (!inlined_cone.test(u_id)) {
+                        inlined_cone.set(u_id);
+                        worklist.push_back(u_id);
+                    }
+                }
+            }
+        }
+
+        detail::SmallFuncIdStack ready;
+        inlined_cone.for_each_reverse([&](FuncId v_id) {
+            if (get_state(v_id).inlined_consumer_edges == 0) {
+                ready.push_back(v_id);
+            }
+        });
+
+        while (!ready.empty()) {
+            const FuncId v_id = ready.pop_back();
+            const FuncNode *v_node = dag.node_at(v_id);
+            if (v_node == nullptr) {
+                continue;
+            }
+            const AccessRelation v_to_consumer = get_state(v_id).inline_rel;
+            for (const EdgeFootprint &ef : v_node->incoming_edges) {
+                const FuncId u_id = resolve_incoming_edge_producer(dag, ef);
+                if (u_id == kInvalidFuncId || u_id == v_id || u_id == consumer_idx) {
+                    continue;
+                }
+                AccessRelation composed =
+                    AccessRelation::compose(normalized_edge_relation(ef), v_to_consumer);
+                const FuncNode *u_node = dag.node_at(u_id);
+                const FuncScheduleSpec *u_spec = u_node ? tree.spec_for(*u_node) : nullptr;
+                const bool split_cone =
+                    has_split_cone_for_consumer(u_spec, v_node->name, consumer.name);
+                const bool u_inlined = !split_cone && u_node != nullptr &&
+                                       is_inlined_intermediate_node(*u_node, u_spec);
+                record_edge(u_id, v_node->name, std::move(composed), /*from_root_consumer=*/false);
+                if (u_inlined) {
+                    EffectiveNodeState &u_st = get_state(u_id);
+                    if (--u_st.inlined_consumer_edges == 0) {
+                        ready.push_back(u_id);
+                    }
+                }
+            }
+        }
+
+        bool stop = false;
+        realized_mask.for_each([&](FuncId pid) -> bool {
+            EffectiveNodeState &st = get_state(pid);
+            EffectiveReadEdge edge;
+            edge.producer_idx = pid;
+            edge.consumer_idx = consumer_idx;
+            edge.consumer_stage = stage_idx;
+            edge.via_split_cone = st.via_split_cone;
+            edge.call_site_count = (std::max)(1, st.realized_rel.call_site_count);
+            edge.relation = std::move(st.realized_rel);
+            if (!visit(ctx, std::move(edge))) {
+                stop = true;
+                return false;
+            }
+            return true;
+        });
+        if (stop) {
+            return;
+        }
+    }
+}
+
+}  // namespace detail
+
+std::vector<EffectiveReadEdge> collect_effective_read_edges(const FuncGraphInfo &dag,
+                                                            const ScheduleTree &tree,
+                                                            FuncId consumer_idx) {
+    std::vector<EffectiveReadEdge> edges;
+    for_each_effective_read_edge(dag, tree, consumer_idx, [&](const EffectiveReadEdge &edge) {
+        edges.push_back(edge);
+    });
+    return edges;
+}
+
 uint64_t ScheduleTree::structural_hash() const {
     std::vector<size_t> order(funcs.size());
     for (size_t i = 0; i < funcs.size(); ++i) {

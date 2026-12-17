@@ -2,6 +2,8 @@
 
 #include "ASLog.h"
 #include "analysis/Recompute.h"
+#include "estimates/CostAlgebra.h"
+#include "estimates/Footprint.h"
 #include "hardware/Model.h"
 #include "runner/Dispatch.h"
 #include "schedule/Guards.h"
@@ -395,6 +397,8 @@ bool record_whole_pipeline_batch(const SearchInputs &in, SearchState &st,
                                  const std::vector<ScheduleTree> &batch,
                                  const std::vector<CandidateRunResult> &results) {
     bool improved = false;
+    TraceReport empty_trace;
+    const TraceReport &trace_ref = in.trace != nullptr ? *in.trace : empty_trace;
     const uint64_t base_h = in.baseline_tree.structural_hash();
     for (size_t i = 0; i < batch.size() && i < results.size(); ++i) {
         const CandidateRunResult &r = results[i];
@@ -405,7 +409,13 @@ bool record_whole_pipeline_batch(const SearchInputs &in, SearchState &st,
         if (!is_valid_wall(r)) {
             continue;
         }
-        record_surrogate_observations(st.surrogate, batch[i], in.dag, r, in.hw_model.raw_profile);
+        if (!r.func_metrics.empty()) {
+            record_surrogate_observations(st.surrogate, batch[i], in.dag, r, in.hw_model.raw_profile);
+        } else if (in.subgraphs.size() == 1) {
+            st.surrogate.record_subgraph_wall_observation(
+                batch[i], in.dag, trace_ref, in.subgraphs[0], in.hw_model,
+                in.options.tuning.pruner, r.wall_time_ns);
+        }
         st.timed_candidates.push_back(TimedCandidate{batch[i], r.wall_time_ns});
         if (batch[i].structural_hash() == base_h && !std::isfinite(st.baseline_wall_ns)) {
             st.baseline_wall_ns = r.wall_time_ns;
@@ -892,6 +902,15 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
             const double sg_funcs = count_compute_funcs(in.subgraphs[static_cast<size_t>(s)].func_indices);
             observed_sec_per_func = (std::max)(observed_sec_per_func, med_cmp / sg_funcs);
         }
+        TraceReport empty_trace;
+        const TraceReport &trace_ref = in.trace != nullptr ? *in.trace : empty_trace;
+        for (size_t k = 0; k < sg_res.size() && k < sg_batch.size(); ++k) {
+            if (is_valid_wall(sg_res[k])) {
+                st.surrogate.record_subgraph_wall_observation(
+                    sg_batch[k], in.dag, trace_ref, in.subgraphs[static_cast<size_t>(s)],
+                    in.hw_model, in.options.tuning.pruner, sg_res[k].wall_time_ns);
+            }
+        }
         st.total_evaluations += count_evaluated(sg_res);
         const std::vector<std::pair<double, size_t>> ranked = ranked_successes(sg_res, sg_res.size());
         if (ranked.empty()) {
@@ -1072,7 +1091,7 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
     int merge_rounds = 0;
 
     GroupEvaluator memo_group_eval(
-        in.pipeline, in.dag, in.target, in.hw_model, in.options);
+        in.pipeline, in.dag, in.target, in.hw_model, in.options, &st.surrogate, in.trace);
     if (num_subgraphs >= 3 && !st.timer.expired(phase4_reserve + 1.5)) {
         memo_group_eval.evaluate_batch(
             {st.best_tree}, st.timer, phase4_reserve + 0.5, st.total_evaluations);
@@ -1263,47 +1282,130 @@ void append_pareto_crossover(const ScheduleTree &best_tree,
         }
     }
     if (!mutated.empty()) {
-        out.push_back(ScheduleMove{
-            "Crossover", first_fn, std::move(crossed), 0.0, target_sg, std::move(mutated)});
+        ScheduleMove mv;
+        mv.tactic_name = "Crossover";
+        mv.target_func = first_fn;
+        mv.candidate = std::move(crossed);
+        mv.estimated_delta_ns = 0.0;
+        mv.subgraph_id = target_sg;
+        mv.mutated_funcs = std::move(mutated);
+        out.push_back(std::move(mv));
     }
 }
 
-// Predicted whole-pipeline time of `mv.candidate`: mutated Funcs are scored from their new
-// schedule (counted in `round_log`), the others from the best schedule's profile counters.
+bool has_profile_counter_telemetry(const std::map<std::string, FuncProfileMetrics> &metrics_map) {
+    for (const auto &[_, m] : metrics_map) {
+        if (m.points_computed > 0 || m.bytes_loaded > 0 || m.bytes_stored > 0 ||
+            m.parallel_tasks > 0 || m.scalar_loads > 0 || m.vector_loads > 0 ||
+            m.scalar_stores > 0 || m.vector_stores > 0 || m.gathers > 0 || m.scatters > 0 ||
+            m.device_copy_bytes > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Predicted whole-pipeline time of `mv.candidate` via `CostAlgebra` + `SurrogateModel`:
+// mutated stages/subgraphs are scored from their new `StageCostTerms` (activating per-Func 4D GP
+// when >= 4 observations exist and incrementing `round_log`), while unmutated stages incorporate
+// measured `Target::Profile` counters when available.
 double predict_move_ns(const SurrogateModel &surrogate,
                        const ScheduleMove &mv,
                        const FuncGraphInfo &dag,
                        const TraceReport *trace,
                        const HardwareModel &hw_model,
+                       const std::vector<Subgraph> &subgraphs,
+                       const PrunerConfig &ptune,
                        const std::map<std::string, FuncProfileMetrics> &best_metrics,
                        SurrogateRoundEntry &round_log) {
-    const ScheduleSimulation diag = simulate_schedule(dag, trace, mv.candidate, hw_model);
-    const HardwareProfile &hw = hw_model.raw_profile;
+    TraceReport empty_trace;
+    const TraceReport &trace_ref = trace != nullptr ? *trace : empty_trace;
+    const bool per_func_profiled = has_profile_counter_telemetry(best_metrics);
     double total_ns = 0.0;
-    for (size_t i = 0; i < dag.nodes.size(); ++i) {
-        const FuncNode &node = dag.nodes[i];
-        const FuncScheduleSpec *spec = mv.candidate.find_func(node.name);
-        if (spec == nullptr || spec->placement == PlacementKind::ComputeInline) {
+
+    for (const Subgraph &sg : subgraphs) {
+        if (sg.func_indices.empty()) {
             continue;
         }
-        const bool is_mutated = mv.mutated_funcs.count(node.name) > 0;
-        const FuncProfileMetrics *m_ptr = nullptr;
-        if (!is_mutated) {
-            auto it = best_metrics.find(node.name);
-            if (it != best_metrics.end()) {
-                m_ptr = &it->second;
+        const SubgraphFootprintPlan plan =
+            compute_subgraph_footprints(mv.candidate, dag, trace_ref, sg, hw_model.raw_profile);
+        const SubgraphCostBreakdown bd =
+            evaluate_subgraph_cost_breakdown_readonly(
+                mv.candidate, dag, trace_ref, sg, plan, hw_model, ptune);
+
+        if (!per_func_profiled) {
+            bool sg_mutated = false;
+            for (int f_idx : sg.func_indices) {
+                if (const FuncNode *fn = dag.node_at(f_idx)) {
+                    if (mv.mutated_funcs.count(fn->name) > 0) {
+                        sg_mutated = true;
+                        break;
+                    }
+                }
             }
+            const auto sg_feat = SurrogateModel::extract_features_from_cost_terms(bd.total);
+            if (!sg_mutated) {
+                total_ns += surrogate.predict_ns(sg_feat);
+                continue;
+            }
+            const FuncId sink_id = static_cast<FuncId>(
+                !sg.root_cut_func_indices.empty() ? sg.root_cut_func_indices.back() : sg.func_indices.back());
+            const FuncNode *sink_node = dag.node_at(sink_id);
+            const FuncScheduleSpec *sink_spec =
+                (sink_node != nullptr) ? mv.candidate.spec_for(*sink_node) : nullptr;
+            const bool sink_mutated =
+                (sink_node != nullptr && mv.mutated_funcs.count(sink_node->name) > 0) ||
+                sg.func_indices.size() == 1;
+            if (sink_node != nullptr && sink_spec != nullptr && sink_mutated) {
+                bool used_gp = false;
+                total_ns += surrogate.predict_func_candidate_score_ns(
+                    sink_node->name, *sink_spec, sg_feat, &used_gp);
+                ++round_log.predictions;
+                round_log.gp_predictions += used_gp ? 1 : 0;
+            } else {
+                total_ns += surrogate.predict_ns(sg_feat);
+                ++round_log.predictions;
+            }
+            continue;
         }
-        const EvaluatedFuncState *eval_st =
-            i < diag.funcs.size() ? &diag.funcs[i] : nullptr;
-        const auto feat = SurrogateModel::extract_features(*spec, node, m_ptr, hw, eval_st);
-        if (is_mutated) {
-            bool used_gp = false;
-            total_ns += surrogate.predict_func_candidate_score_ns(node.name, *spec, feat, &used_gp);
-            ++round_log.predictions;
-            round_log.gp_predictions += used_gp ? 1 : 0;
-        } else {
-            total_ns += surrogate.predict_ns(feat);
+
+        for (size_t pos = 0; pos < sg.func_indices.size(); ++pos) {
+            const int f_idx = sg.func_indices[pos];
+            const FuncNode *node = dag.node_at(f_idx);
+            const FuncScheduleSpec *spec = (node != nullptr) ? mv.candidate.spec_for(*node) : nullptr;
+            if (node == nullptr || spec == nullptr) {
+                continue;
+            }
+            if (spec->placement == PlacementKind::ComputeInline) {
+                const auto fp_it = plan.by_func.find(f_idx);
+                const FuncNode *hnode =
+                    (fp_it != plan.by_func.end()) ? dag.node_at(fp_it->second.root_host_idx) : nullptr;
+                const bool host_has_unmutated_metrics =
+                    hnode != nullptr && mv.mutated_funcs.count(hnode->name) == 0 &&
+                    best_metrics.find(hnode->name) != best_metrics.end();
+                if (!host_has_unmutated_metrics) {
+                    total_ns += surrogate.predict_ns(
+                        SurrogateModel::extract_features_from_cost_terms(bd.per_func[pos]));
+                }
+                continue;
+            }
+
+            const bool is_mutated = mv.mutated_funcs.count(node->name) > 0;
+            const FuncProfileMetrics *m_ptr = nullptr;
+            if (!is_mutated) {
+                if (auto it = best_metrics.find(node->name); it != best_metrics.end()) {
+                    m_ptr = &it->second;
+                }
+            }
+            const auto feat = SurrogateModel::extract_features_from_cost_terms(bd.per_func[pos], m_ptr);
+            if (is_mutated) {
+                bool used_gp = false;
+                total_ns += surrogate.predict_func_candidate_score_ns(node->name, *spec, feat, &used_gp);
+                ++round_log.predictions;
+                round_log.gp_predictions += used_gp ? 1 : 0;
+            } else {
+                total_ns += surrogate.predict_ns(feat);
+            }
         }
     }
     return total_ns;
@@ -1365,13 +1467,14 @@ std::vector<ScheduleMove> filter_and_rank_cegar_moves(const SearchInputs &in,
         legalize_schedule(
             mv.candidate, in.dag, &trace_ref, in.target, hw, in.options.tuning);
         PruneDecision pd = evaluate_and_prune_subgraph(
-            mv.candidate, in.dag, trace_ref, sg_id, in.target, hw,
+            mv.candidate, in.dag, trace_ref, sg_id, in.hw_model,
             in.options.memory_limit_bytes, in.options.tuning);
         if (!pd.feasible || !neighbor_hashes.insert(mv.candidate.structural_hash()).second) {
             continue;
         }
         mv.estimated_delta_ns = predict_move_ns(
             st.surrogate, mv, in.dag, in.trace, in.hw_model,
+            in.subgraphs, in.options.tuning.pruner,
             st.best_metrics, st.log.surrogate_rounds.back());
         feasible_neighbors.push_back(std::move(mv));
     }
@@ -1458,6 +1561,13 @@ int run_one_cegar_round(const SearchInputs &in, SearchState &st, int round, doub
             log_rewrite(st.log, pn, /*evaluated=*/true, -1.0, /*accepted=*/false,
                         res.timed_out ? "timed_out" : "failed");
             continue;
+        }
+        if (!res.func_metrics.empty()) {
+            record_surrogate_observations(st.surrogate, cd_batch[idx], in.dag, res, in.hw_model.raw_profile);
+        } else if (in.subgraphs.size() == 1 && is_valid_wall(res)) {
+            st.surrogate.record_subgraph_wall_observation(
+                cd_batch[idx], in.dag, trace_ref, in.subgraphs[0], in.hw_model,
+                in.options.tuning.pruner, res.wall_time_ns);
         }
         st.timed_candidates.push_back(TimedCandidate{cd_batch[idx], res.wall_time_ns});
         const bool improved = (res.wall_time_ns < st.best_score_ns);
@@ -2054,7 +2164,8 @@ ScheduleTree run_search(const Pipeline &pipeline,
         decision_log->schedule_mode = m_str;
     }
 
-    SurrogateModel surrogate(hw);
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, options.tuning);
+    SurrogateModel surrogate(hw_model);
     int total_evals = 0;
     const double t_seed0 = timer.elapsed_sec();
     PreparedSeedState seed_state = prepare_lifted_seed_and_freeze_cold_stages(
@@ -2103,7 +2214,6 @@ ScheduleTree run_search(const Pipeline &pipeline,
     }
 
     // Phases 3-5: the measured search stages (SearchPipeline.h).
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, options.tuning);
     const bool has_refined_seed_time =
         (eff_mode == ScheduleMode::Refine && std::isfinite(seed_state.seed_wall_ns));
 
@@ -2117,12 +2227,18 @@ ScheduleTree run_search(const Pipeline &pipeline,
                           seed_ptr,
                           subgraphs,
                           subgraph_pools};
-    SearchState st{timer, *decision_log, surrogate};
-    // If no candidate is ever measured, this is the schedule PGAS emits.
-    st.best_tree = has_refined_seed_time ? seed_state.baseline : rank0_composite(dag, subgraph_pools);
-    st.total_evaluations = total_evals;
-    st.best_metrics = seed_state.seed_metrics;
-    st.baseline_wall_ns = seed_state.seed_wall_ns;
+    SearchState st{
+        timer,
+        *decision_log,
+        surrogate,
+        has_refined_seed_time ? seed_state.baseline : rank0_composite(dag, subgraph_pools),
+        std::numeric_limits<double>::infinity(),
+        seed_state.seed_wall_ns,
+        total_evals,
+        seed_state.seed_metrics,
+        {},
+        {},
+        {}};
     if (has_refined_seed_time) {
         st.best_score_ns = seed_state.seed_wall_ns;
         st.timed_candidates.push_back(TimedCandidate{seed_state.baseline, seed_state.seed_wall_ns});

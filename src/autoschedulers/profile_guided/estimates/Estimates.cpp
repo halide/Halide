@@ -1,5 +1,7 @@
 #include "estimates/Estimates.h"
 
+#include "analysis/Dataflow.h"
+#include "estimates/CostAlgebra.h"
 #include "estimates/Footprint.h"
 #include "schedule/Simulation.h"
 #include "util/Format.h"
@@ -71,7 +73,7 @@ int estimate_live_registers(const FuncNode &node, const FuncScheduleSpec &spec) 
     return base_ssa * unroll_prod;
 }
 
-// Computes GPU SM active-thread occupancy and concurrent blocks/SM strictly from `HardwareProfile::gpu`.
+// Computes GPU SM active-thread occupancy and concurrent blocks/SM via `ExecutionHierarchy`.
 void estimate_occupancy(const FuncNode &node,
                         const FuncScheduleSpec &spec,
                         const PerFuncFootprint &fp,
@@ -89,28 +91,23 @@ void estimate_occupancy(const FuncNode &node,
         return;
     }
 
-    const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
-    const int max_thr_sm = (std::max)(warp, hw.gpu.max_threads_per_sm);
-    const int max_blk_sm = (std::max)(1, hw.gpu.max_blocks_per_sm);
-    const int regs_per_sm = (std::max)(warp, hw.gpu.registers_per_sm);
-    const uint64_t smem_cap = (std::max)(uint64_t{1}, hw.gpu.threadgroup_memory_bytes);
+    const MemoryTierSpec *sh_tier = hw_model.memory.find_tier(MemoryTierId::GPUShared);
+    const uint64_t smem_cap =
+        (sh_tier != nullptr && sh_tier->capacity_bytes > 0) ?
+            sh_tier->capacity_bytes :
+            (std::max)(uint64_t{1}, hw.gpu.threadgroup_memory_bytes);
+    const int max_thr_sm = (std::max)(1, hw_model.hierarchy.max_lanes_per_unit);
+    const int max_reg_lane = (std::max)(1, hw.gpu.max_registers_per_thread > 0 ?
+                                               hw.gpu.max_registers_per_thread :
+                                               hw_model.hierarchy.registers_per_lane);
+    const int reg_cap_thread =
+        (spec.max_registers() > 0) ? (std::min)(spec.max_registers(), max_reg_lane) : max_reg_lane;
+    const int regs_per_thread = (std::min)(reg_cap_thread, (std::max)(1, out.est_live_regs));
 
     out.cta_threads = estimate_cta_threads(node, spec, fp);
     out.cta_shared_bytes = kernel_shared_bytes;
-
-    const int by_threads = (std::max)(1, max_thr_sm / (std::max)(1, out.cta_threads));
-    const int by_smem = (kernel_shared_bytes > 0) ?
-                            (std::max)(1, static_cast<int>(smem_cap / kernel_shared_bytes)) :
-                            max_blk_sm;
-    const int reg_cap_thread =
-        (spec.max_registers() > 0) ?
-            (std::min)(spec.max_registers(), (std::max)(1, hw.gpu.max_registers_per_thread)) :
-            (std::max)(1, hw.gpu.max_registers_per_thread);
-    const int regs_per_thread = (std::min)(reg_cap_thread, (std::max)(1, out.est_live_regs));
-    const int cta_regs = (std::max)(1, out.cta_threads * regs_per_thread);
-    const int by_regs = (std::max)(1, regs_per_sm / cta_regs);
-
-    out.blocks_per_sm = (std::min)({max_blk_sm, by_threads, by_smem, by_regs});
+    out.blocks_per_sm = hw_model.hierarchy.estimate_active_workgroups_per_unit(
+        out.cta_threads, kernel_shared_bytes, regs_per_thread, smem_cap);
     const int active_threads = (std::min)(max_thr_sm, out.blocks_per_sm * out.cta_threads);
     out.occupancy = static_cast<double>(active_threads) / static_cast<double>(max_thr_sm);
 }
@@ -202,21 +199,24 @@ void estimate_intensity_and_reuse(const FuncGraphInfo &dag,
         bytes_per_pt * static_cast<double>((std::max<int64_t>)(1, loads_per_pt + 1));
     out.arithmetic_intensity = static_cast<double>((std::max<int64_t>)(1, ops_per_pt)) / effective_bytes_per_pt;
 
-    const double ridge = (std::max)(1e-3, hw_model.raw_profile.memory_system.ridge_point_flops_per_byte);
+    const double ridge = (std::max)(1e-3, hw_model.costs.ridge_point_ops_per_byte);
     out.ridge_ratio = out.arithmetic_intensity / ridge;
     out.is_memory_bound = (out.ridge_ratio < 1.0);
 
     // Cache / shared reuse: sum stencil tap counts across outgoing consumers.
     double total_reads = 0.0;
-    for (const std::string &cname : node.consumers) {
-        if (const FuncNode *cn = dag.find_node(cname)) {
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        if (const FuncNode *cn = dag.node_at(cid)) {
             for (const EdgeFootprint &ef : cn->incoming_edges) {
-                if (ef.producer_name == node.name) {
+                const bool match = (ef.producer_idx != kInvalidFuncId) ?
+                                       (ef.producer_idx == node.topo_index) :
+                                       (ef.producer_name == node.name);
+                if (match) {
                     total_reads += static_cast<double>((std::max)(1, ef.call_site_count));
                 }
             }
         }
-    }
+    });
     out.reuse_factor = (std::max)(1.0, total_reads);
 }
 
@@ -273,8 +273,11 @@ ScheduleEstimate estimate_schedule(
     const HardwareProfile &hw = hw_model.raw_profile;
     const bool is_gpu = hw_model.caps.is_gpu;
     static const TraceReport kEmptyTrace;
+    const TraceReport &eff_trace = (trace != nullptr) ? *trace : kEmptyTrace;
     const SubgraphFootprintPlan plan =
-        compute_subgraph_footprints(tree, dag, trace != nullptr ? *trace : kEmptyTrace, *sg_ptr, hw);
+        compute_subgraph_footprints(tree, dag, eff_trace, *sg_ptr, hw);
+    const SubgraphCostBreakdown cost_breakdown = evaluate_subgraph_cost_breakdown_readonly(
+        tree, dag, eff_trace, *sg_ptr, plan, hw_model, tuning.pruner);
 
     // Aggregate per-kernel GPU shared memory across realized children and stagings.
     std::map<int, uint64_t> kernel_shared;
@@ -294,9 +297,10 @@ ScheduleEstimate estimate_schedule(
                     (vn.memory_type == MemoryType::GPUShared ||
                      vn.memory_type == MemoryType::GPUSharedAsync) &&
                     vn.est_bytes > 0) {
-                    if (const FuncNode *an = dag.find_node(vn.effective_anchor_func())) {
-                        const auto afp = plan.by_func.find(an->topo_index);
-                        const int kh = (afp != plan.by_func.end()) ? afp->second.root_host_idx : an->topo_index;
+                    const FuncId aid = dag.find_node_index(vn.effective_anchor_func());
+                    if (aid != kInvalidFuncId) {
+                        const auto afp = plan.by_func.find(aid);
+                        const int kh = (afp != plan.by_func.end()) ? afp->second.root_host_idx : aid;
                         kernel_shared[kh] += vn.est_bytes;
                     }
                 }
@@ -306,13 +310,13 @@ ScheduleEstimate estimate_schedule(
 
     const double sustained_ops_per_ns = (std::max)(1e-6, hw_model.costs.sustained_alu_ops_per_ns);
     const double dram_bw = (std::max)(1e-6, hw_model.costs.dram_bw_bytes_per_ns);
-    (void)tuning;
 
     double occ_weight_sum = 0.0;
     double occ_sum = 0.0;
     double eff_sum = 0.0;
 
-    for (int f_idx : sg_ptr->func_indices) {
+    for (size_t pos = 0; pos < sg_ptr->func_indices.size(); ++pos) {
+        const int f_idx = sg_ptr->func_indices[pos];
         if (f_idx < 0 || static_cast<size_t>(f_idx) >= n || static_cast<size_t>(f_idx) >= tree.funcs.size()) {
             continue;
         }
@@ -320,6 +324,9 @@ ScheduleEstimate estimate_schedule(
         const FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(f_idx)];
         FuncEstimate &fe = est.funcs[static_cast<size_t>(f_idx)];
         fe.func_idx = f_idx;
+        if (pos < cost_breakdown.per_func.size()) {
+            fe.cost_terms = cost_breakdown.per_func[pos];
+        }
         if (spec.placement == PlacementKind::ComputeInline) {
             continue;
         }
@@ -424,10 +431,11 @@ double effective_root_buffer_bytes(const FuncNode &node, const FuncScheduleSpec 
 }
 
 double root_materialization_ns(const HardwareModel &hw_model, int64_t bytes) {
-    return static_cast<double>(bytes) *
-               (2.0 / (std::max)(1.0, hw_model.costs.dram_bw_bytes_per_ns) +
-                hw_model.costs.alloc_ns_per_byte) +
-           hw_model.costs.launch_or_barrier_ns;
+    return evaluate_root_roundtrip_overhead_ns(
+        hw_model.costs,
+        static_cast<double>(bytes),
+        (std::max)(1.0, hw_model.costs.dram_bw_bytes_per_ns),
+        /*include_launch_or_barrier=*/true);
 }
 
 double estimate_func_alu_per_byte(const FuncNode &node, const FuncProfileMetrics &metrics) {

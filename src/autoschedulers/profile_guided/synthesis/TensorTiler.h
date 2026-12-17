@@ -67,11 +67,11 @@ struct TensorTilePlan {
 };
 
 // Solves for the operational-intensity-maximizing 4-tier GPU multi-warp contraction tile plan
-// for `node` under `hw` register-file, workgroup-thread, and shared-memory capacity constraints.
+// for `node` under `hw_model` register-file, workgroup-thread, and shared-memory capacity constraints.
 // Pure function with no side effects.
 TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                                              const StageDimsInfo &dims,
-                                             const HardwareProfile &hw,
+                                             const HardwareModel &hw_model,
                                              const GPUCandidateConfig &gpu_cfg,
                                              const GrammarConfig &gtune);
 
@@ -89,11 +89,21 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
                                        bool is_root_stage,
                                        bool is_update_stage,
                                        const std::vector<int64_t> *compute_box_extents,
-                                       const Target &target,
-                                       const HardwareProfile &hw,
+                                       const HardwareModel &hw_model,
                                        const GPUCandidateConfig &gpu_cfg,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars);
+
+// Synthesizes Stage 0 (init) and Stage 1 (update) of a 3D+ channel-innermost GPU contraction
+// (`(d, x, y, ...)` with `d` in `[8, 128]`), binding `dt` innermost on `GPUThread` for coalesced
+// channel loads/stores, tiling `(x, y)` into `(tx, ty)` `GPUThread`s times `2 x 2 = 4` unrolled
+// register accumulators within `min(256, max_workgroup_threads)`, and keeping `RVar`s inside
+// `GPUBlock` (`ro` outside `GPUThread` when `has_nonwrapper_rvar_producer`).
+bool synthesize_gpu_channel_inner_reg_tile(FuncScheduleSpec &spec,
+                                           const FuncNode &node,
+                                           const TraceReport *trace,
+                                           const HardwareModel &hw_model,
+                                           const GrammarConfig &gtune);
 
 // Solves and applies rank-agnostic N-D CPU outer-product SIMD register blocking (`ud x ux x uy`,
 // e.g., `2 vectors x 3 spatial_x x 2 spatial_y = 12` YMM/ZMM accumulators) for >=3D contractions
@@ -105,7 +115,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        const StageDimsInfo &dims,
                                        bool is_update_stage,
                                        const Target &target,
-                                       const HardwareProfile &hw,
+                                       const HardwareModel &hw_model,
                                        const CPUCandidateConfig &cpu_cfg,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars,

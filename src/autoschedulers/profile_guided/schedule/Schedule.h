@@ -3,6 +3,8 @@
 
 #include "Config.h"
 #include "HalidePlugin.h"
+#include "analysis/Algebra.h"
+#include "util/FuncBitSet.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -11,6 +13,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -19,6 +22,7 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+struct FuncNode;
 struct FuncGraphInfo;
 
 // The JSON format and `ScheduleTree::structural_hash` are driven by one `visit_fields` list per
@@ -489,7 +493,76 @@ struct ScheduleTree {
 
     const FuncScheduleSpec *find_func(const std::string &name) const;
     FuncScheduleSpec *find_func(const std::string &name);
+
+    const FuncScheduleSpec *spec_at(FuncId idx) const {
+        if (idx < 0) {
+            return nullptr;
+        }
+        const size_t u = static_cast<size_t>(idx);
+        if (u < funcs.size() && funcs[u].func_index == idx) {
+            return &funcs[u];
+        }
+        for (const FuncScheduleSpec &f : funcs) {
+            if (f.func_index == idx) {
+                return &f;
+            }
+        }
+        return nullptr;
+    }
+
+    FuncScheduleSpec *spec_at(FuncId idx) {
+        return const_cast<FuncScheduleSpec *>(
+            static_cast<const ScheduleTree *>(this)->spec_at(idx));
+    }
+
+    const FuncScheduleSpec *spec_for(const FuncNode &node) const;
+    FuncScheduleSpec *spec_for(const FuncNode &node);
 };
+
+// Effective dataflow read into a consumer stage after folding across `PlacementKind::ComputeInline`
+// intermediates (stopping at realized producers and `StagingKind::SplitCone` local clones).
+struct EffectiveReadEdge {
+    FuncId producer_idx = kInvalidFuncId;  // Realized upstream FuncNode index (>= 0)
+    FuncId consumer_idx = kInvalidFuncId;  // Consumer FuncNode index
+    int consumer_stage = 0;                // Consumer stage index (0 = pure, >= 1 = update)
+    bool via_split_cone = false;           // True if producer has a SplitCone (.clone_in) targeting consumer
+    int call_site_count = 1;
+    AccessRelation relation;  // Composed via AccessRelation::compose / unify across ComputeInline hops
+};
+
+namespace detail {
+
+void walk_effective_read_edges_impl(const FuncGraphInfo &dag,
+                                    const ScheduleTree &tree,
+                                    FuncId consumer_idx,
+                                    void *ctx,
+                                    bool (*visit)(void *ctx, EffectiveReadEdge &&edge));
+
+}  // namespace detail
+
+template<typename Fn>
+void for_each_effective_read_edge(const FuncGraphInfo &dag,
+                                  const ScheduleTree &tree,
+                                  FuncId consumer_idx,
+                                  Fn &&fn) {
+    using Ret = decltype(fn(std::declval<const EffectiveReadEdge &>()));
+    auto *fn_ptr = &fn;
+    detail::walk_effective_read_edges_impl(
+        dag, tree, consumer_idx, static_cast<void *>(fn_ptr),
+        +[](void *ctx, EffectiveReadEdge &&edge) -> bool {
+            auto &cb = *static_cast<decltype(fn_ptr)>(ctx);
+            if constexpr (std::is_same_v<Ret, bool>) {
+                return cb(edge);
+            } else {
+                cb(edge);
+                return true;
+            }
+        });
+}
+
+std::vector<EffectiveReadEdge> collect_effective_read_edges(const FuncGraphInfo &dag,
+                                                            const ScheduleTree &tree,
+                                                            FuncId consumer_idx);
 
 // Stamps empirical `before_ms -> after_ms` measurements onto the matching `TacticAttribution`
 // entries of all `mutated_funcs` (or `target_func` when `mutated_funcs` is empty).

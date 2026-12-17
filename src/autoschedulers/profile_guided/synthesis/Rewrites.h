@@ -180,6 +180,8 @@ bool place_root_keep_loops(ScheduleTree &tree,
 void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name);
 
 // Schedule-tree & stage-loop structural queries and in-place loop mutations.
+FuncBitSet compute_anchored_func_mask(const FuncGraphInfo &dag, const ScheduleTree &tree);
+FuncBitSet compute_attached_host_mask(const FuncGraphInfo &dag, const ScheduleTree &tree);
 bool is_var_referenced_externally(const ScheduleTree &tree,
                                   const std::string &func_name,
                                   const std::string &var_name);

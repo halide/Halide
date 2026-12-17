@@ -123,8 +123,10 @@ bool apply_single_edit_op(const TacticContext &ctx,
                     fs.bound_extents.clear();
                 }
                 if (op.retile_gpu_shared) {
-                    retile_attached_gpu_shared(fs, fn, ctx, op.retile_box,
-                                               cand.find_func(op.host_func));
+                    const FuncId hid = ctx.dag.find_node_index(op.host_func);
+                    const FuncScheduleSpec *hspec =
+                        (hid != kInvalidFuncId) ? cand.spec_at(hid) : cand.find_func(op.host_func);
+                    retile_attached_gpu_shared(fs, fn, ctx, op.retile_box, hspec);
                 } else if (op.retile_after) {
                     retile_attached(fs, fn, ctx, op.retile_depth,
                                     op.retile_box.empty() ? nullptr : &op.retile_box);
@@ -212,7 +214,8 @@ bool proposal_touches_target_subgraph(const FuncGraphInfo &dag,
         return true;
     }
     for (const std::string &fn : mutated) {
-        if (const FuncNode *mn = dag.find_node(fn); mn != nullptr && mn->subgraph_id == target_sg) {
+        if (const FuncNode *mn = dag.node_at(dag.find_node_index(fn));
+            mn != nullptr && mn->subgraph_id == target_sg) {
             return true;
         }
     }
@@ -274,7 +277,7 @@ void infer_proposal_metadata(const FuncGraphInfo &dag, Proposal &p) {
             inferred_mutated.insert(fs->peer_func);
         } else if (const auto *st = std::get_if<AddStagingOp>(&ed); st != nullptr) {
             const std::string anchor_fn = st->spec.effective_anchor_func();
-            if (!anchor_fn.empty() && dag.find_node(anchor_fn) != nullptr) {
+            if (!anchor_fn.empty() && dag.find_node_index(anchor_fn) != kInvalidFuncId) {
                 inferred_mutated.insert(anchor_fn);
             }
         }
@@ -289,7 +292,7 @@ void infer_proposal_metadata(const FuncGraphInfo &dag, Proposal &p) {
         p.target_func = dag.nodes[static_cast<size_t>(first_valid_idx)].name;
     }
     if (p.subgraph_id < 0 && !p.target_func.empty()) {
-        if (const FuncNode *tn = dag.find_node(p.target_func)) {
+        if (const FuncNode *tn = dag.node_at(dag.find_node_index(p.target_func))) {
             p.subgraph_id = tn->subgraph_id;
         }
     }

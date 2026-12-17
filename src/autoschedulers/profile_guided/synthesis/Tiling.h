@@ -12,6 +12,7 @@
 
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Halide {
@@ -28,11 +29,41 @@ void apply_stage_schedules(FuncScheduleSpec &spec,
                            const FuncNode &node,
                            const TraceReport *trace,
                            const Target &target,
+                           const HardwareModel &hw_model,
+                           const CPUCandidateConfig &cpu_cfg,
+                           const GPUCandidateConfig &gpu_cfg,
+                           const GrammarConfig &gtune = GrammarConfig{},
+                           const std::vector<int64_t> *compute_box_extents = nullptr);
+
+void apply_stage_schedules(FuncScheduleSpec &spec,
+                           const FuncNode &node,
+                           const TraceReport *trace,
+                           const Target &target,
                            const HardwareProfile &hw,
                            const CPUCandidateConfig &cpu_cfg,
                            const GPUCandidateConfig &gpu_cfg,
                            const GrammarConfig &gtune = GrammarConfig{},
                            const std::vector<int64_t> *compute_box_extents = nullptr);
+
+// Shared pure-dimension alignment, sliver-absorption, static-bounds, register-budget, and
+// workgroup-clamping helpers used across `TilingCPU`, `TilingGPU`, `Reduction`, and `TensorTiler`.
+int align_up_quantum(int val, int quantum);
+int absorb_halo_sliver_tile(int tile, int64_t extent, bool is_output, bool require_two_tiles = false);
+int64_t resolve_tiled_dim_extent(const StageDimsInfo &dims,
+                                 size_t dim_idx,
+                                 const std::vector<int64_t> *compute_box_extents);
+bool has_all_static_bounds(const FuncNode &node);
+int stage_register_accumulator_cap(const HardwareModel &hw_model,
+                                   const GrammarConfig &gtune,
+                                   double reg_utilization_cap = -1.0,
+                                   int max_gpu_regs = 64,
+                                   int min_acc = 2,
+                                   int max_acc = 24);
+int effective_workgroup_thread_cap(const HardwareModel &hw_model, const GrammarConfig &gtune);
+std::pair<int, int> clamp_2d_workgroup_shape(int req_bx,
+                                             int req_by,
+                                             int max_threads,
+                                             int min_by = 2);
 
 // Tail strategy for splitting a loop by `factor`: `ShiftInwards` for a pure CPU stage whose safe
 // extent holds at least two full blocks (and not a parallel outer loop under a sanitizer),
@@ -67,7 +98,7 @@ void apply_cpu_canonical_tiling(FuncScheduleSpec &spec,
                                 const StageDimsInfo &dims,
                                 const TraceReport *trace,
                                 const Target &target,
-                                const HardwareProfile &hw,
+                                const HardwareModel &hw_model,
                                 const CPUCandidateConfig &cpu_cfg,
                                 const GrammarConfig &gtune,
                                 const std::vector<int64_t> *compute_box_extents,
@@ -78,9 +109,7 @@ void apply_gpu_canonical_tiling(FuncScheduleSpec &spec,
                                 StageScheduleSpec &st,
                                 const FuncNode &node,
                                 const StageDimsInfo &dims,
-                                const Target &target,
-                                const HardwareCapabilities &target_caps,
-                                const HardwareProfile &hw,
+                                const HardwareModel &hw_model,
                                 const GPUCandidateConfig &gpu_cfg,
                                 const GrammarConfig &gtune,
                                 const std::vector<int64_t> *compute_box_extents,

@@ -11,13 +11,13 @@ hardware benchmarking inside isolated worker processes.
 ```mermaid
 flowchart TD
     IN["Input: Halide::Pipeline + Target + AutoschedulerParams"]
-    P0["Step 0: Config, Hardware Calibration &amp; Disk Cache<br/>ProfileGuided.cpp, hardware/, schedule/Cache"]
-    P1["Step 1: Static Program Algebra &amp; Subgraph Cuts<br/>analysis/Analyzer, Algebra, Dataflow, Fusion, Recompute"]
-    P2["Step 2: Seed Generation &amp; Tactical Beam Expansion<br/>synthesis/Candidates, tactics/BeamSearch (default_registry)"]
-    PR["Step 3: Analytical Pruning &amp; Diversity Selection<br/>search/Pruner (Capacity + estimates/Footprint &amp; Roofline)"]
-    P3["Step 4: Subgraph Group Screening &amp; Cross-Cut Merges<br/>search/Search, Groups, runner/WorkerPool"]
-    P4["Step 5: Bottleneck-Directed CEGAR Refinement<br/>search/Search, Surrogate, tactics/ (TacticTrigger::Cegar)"]
-    P5["Step 6: Fast-Path Guard Confirmation, Verification &amp; Emission<br/>schedule/Guards, search/Verifier, schedule/Explainer, Emitter"]
+    P0["Step 0: Config, HardwareModel / ExecutionHierarchy &amp; Disk Cache<br/>ProfileGuided.cpp, hardware/, schedule/Cache"]
+    P1["Step 1: Program Algebra, FuncId / FuncBitSet GraphWalk &amp; Cuts<br/>analysis/Analyzer, Algebra, Dataflow, Fusion, Recompute"]
+    P2["Step 2: Seed Generation &amp; 4-Stage Tactical Beam Expansion<br/>synthesis/Candidates, tactics/BeamSearch (default_registry)"]
+    PR["Step 3: Pure Capacity Gate, CostAlgebra &amp; Diversity Selection<br/>search/Pruner, Capacity, schedule/RealizationTree, estimates/CostAlgebra"]
+    P3["Step 4: Group Screening, Cross-Cut Merges &amp; Surrogate Warming<br/>search/Search, FusionGroups, Surrogate, runner/WorkerPool"]
+    P4["Step 5: Bottleneck-Directed CEGAR Refinement<br/>search/Search, Surrogate (MaternGP4D), tactics/ (TacticTrigger::Cegar)"]
+    P5["Step 6: Polymorphic Envelope Confirmation, Verification &amp; Emission<br/>schedule/Guards, search/Verifier, schedule/Explainer, Emitter"]
 
     IN --> P0
     P0 -- "SHA-256 hit" --> HIT["Apply cached ScheduleTree &amp; return"]
@@ -33,13 +33,14 @@ ______________________________________________________________________
 1. **Parse options & tuning rules**: Reads `AutoschedulerParams::extra`
    (`budget_sec`, `num_candidates`, `cache_dir`, `mode`, `allowed_directives`,
    optional `hw_profile` / `tuning_config` JSON).
-2. **Build `HardwareProfile` & `HardwareModel`**: Loads an explicit profile JSON
-   or probes the host/target (core topology, SIMD width, L1/L2/LLC sizes, GPU
-   workgroup/warp/shared-memory limits, and hardware units such as `CUDA WMMA`,
-   `x86 AMX`, `ARM SME2`, `Metal simdgroup_matrix`, `cp.async`, and atomics). On
-   host-JIT runs, quick startup micro-benchmarks calibrate DRAM bandwidth,
-   stencil throughput, intermediate allocation cost, and GPU kernel launch
-   latency (quantized to quarter-octave steps for stability).
+2. **Build `HardwareProfile`, `HardwareModel` & `ExecutionHierarchy`**: Loads an
+   explicit profile JSON or probes the host/target (core topology, SIMD width,
+   L1/L2/LLC/`ThreadFastHeap` sizes, GPU workgroup/warp/shared-memory limits,
+   and hardware units such as `CUDA WMMA`, `x86 AMX`, `ARM SME2`,
+   `Metal simdgroup_matrix`, `TransferEngineSpec` `cp.async`, and atomics),
+   deriving a device-agnostic `ExecutionHierarchy` and `CostModelParams`
+   (keeping `structural_dram_bw_bytes_per_ns` decoupled from startup-probed
+   `dram_bw_bytes_per_ns`).
 3. **Check SHA-256 disk cache**: Hashes the lowered pipeline structure, target,
    hardware profile, and options. On a hit, PGAS replays the cached
    `ScheduleTree` immediately in milliseconds.
@@ -54,10 +55,13 @@ ______________________________________________________________________
      `ScatterTrait::injective_rvar_mask` for provably pairwise-disjoint `RVar`
      writes), sequential recurrences (IIR scans), modular phase periods (e.g.,
      Bayer `x % 2`), and associativity via `libHalide`'s own provers.
-   - `AccessRelation` & `EdgeFootprint`: stride-1 axes, crossed stride-1
-     transposes (`has_crossed_stride1`), decoupled channel/pure axes
-     (`is_dim_decoupled`), subspace `reuse_ratio`, stencil spans, resampling
-     ratios, data-dependent gathers, and `RVar`-to-dim bindings.
+   - `AccessRelation`, `EdgeFootprint` & `FuncId` adjacency: stride-1 axes,
+     crossed stride-1 transposes (`has_crossed_stride1`), decoupled channel/pure
+     axes (`is_dim_decoupled`), subspace `reuse_ratio`, stencil spans,
+     resampling ratios, data-dependent gathers, `RVar`-to-dim bindings, and
+     pre-resolved `FuncId` `producer_indices` / `consumer_indices` queried via
+     stack-inline `FuncBitSet` `GraphWalk` combinators and
+     `for_each_effective_read_edge`.
    - `root_bounds` & pyramid octaves from estimates and Halide `box_required`.
      Downstream passes never re-walk Halide IR ASTs.
 2. **Hardware-aware partitioning (`partition_for_hardware`)**:
@@ -105,22 +109,24 @@ For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
      (`StageOperand`), and layout alignment + `.bound_storage`
      (`ReorderStorage`).
    - `MappingTree` (`MappingProposals`) — `Pure | Scan | Contraction | Scatter`
-     stage mapping: loop tiling, decoupled `(c, x)` fusion vs. coupled `c`
-     unroll, & transpose-scan co-tiling (`TuneLoops`),
-     `WMMA`/`AMX`/`SME2`/`simdgroup_matrix` & 2-level register-chunked column
-     contractions (`TileReduction`), and `.rfactor()`, unified-memory split-host
-     `rfactor`, `.atomic()`, `SelfWrapRoot`, & provably injective RVar scatters
+     stage mapping: loop tiling, TLB-aware strip splitting (`TlbStripSplit`),
+     decoupled `(c, x)` fusion vs. coupled `c` unroll, & transpose-scan
+     co-tiling (`TuneLoops`), `WMMA`/`AMX`/`SME2`/`simdgroup_matrix`, 3D+
+     channel-innermost GPU register contractions (`ChannelInnerRegTile`), &
+     2-level register-chunked column contractions (`TileReduction`), and
+     `.rfactor()`, unified-memory split-host `rfactor`, `.atomic()`,
+     `SelfWrapRoot`, & provably injective RVar scatters
      (`ParallelizeReduction`).
    - `EnvelopeTree` (`EnvelopeProposals`) — `CUDAMaxRegisters`, per-loop
      `LoopBinding::partition` (`Always` on vectorized clamped updates, `Never`
      on small/outer stencil loops), `never_partition_all`, CPU `.prefetch()`,
      and polymorphic envelopes / `.specialize()` guards (`TuneExecution`).
-3. **Legalizes every move (`synthesis/Legalize`)**: Enforces Halide's loop,
-   anchor, wrapper-enclosure, GPU block/thread (including kernel-wide
-   `FuseGPUThreadLoops` component-wise threadgroup caps
-   `<= max_gpu_workgroup_threads`), host-only FP64/Int64 CPU retention, and
-   `allowed_directives` invariants (scoped to dirty subgraph closures in Phase
-   2\) before any candidate leaves Phase 2.
+3. **Legalizes every move (`synthesis/Legalize`)**: Runs 5 modular invariant
+   passes over `FuncBitSet` dirty-subgraph closures enforcing loop, anchor,
+   wrapper-enclosure, GPU block/thread (including kernel-wide
+   `FuseGPUThreadLoops` component-wise threadgroup caps across 3D root stages,
+   nested `ComputeAt` stages, and `WrapEdge`/`SplitCone` `.in()` wrappers),
+   host-only FP64/Int64 CPU retention, and `allowed_directives` invariants.
 
 ______________________________________________________________________
 
@@ -130,13 +136,16 @@ Before a single candidate is compiled, `search/Search` passes each subgraph's
 raw pool into `search/Pruner::filter_and_rank_candidates`:
 
 1. **Deduplicates** by `ScheduleTree::structural_hash()`.
-2. **Checks hard constraints (`Footprint` + `Capacity`)**: Rejects schedules
-   violating GPU shared-memory limits, workgroup thread limits, register
-   pressure, user `memory_limit_bytes`, or CPU TLB thrashing (attempting
-   non-mutating TLB repair on wide multi-channel stages). Falls back to
-   soft-bounded ranking if hard rules reject everything.
-3. **Scores with `Roofline`**: Estimates compute + memory lower-bound latency
-   accounting for recomputation and consumer fanout.
+2. **Checks hard constraints (`Footprint` + `Capacity`)**: Runs loop-name-free
+   `origin_dim_mask` footprint propagation (`Footprint`) and pure read-only
+   `check_subgraph_capacities` (`Capacity`, returning structured
+   `CapacityViolation`s across GPU shared-memory, kernel-wide workgroup threads,
+   register/RDom unroll bounds, L2/`memory_limit_bytes`, and CPU TLB active
+   pages, with isolated working-copy TLB repair on `TlbThrashing`). Falls back
+   to soft-bounded ranking if hard rules reject everything.
+3. **Scores with `CostAlgebra` / `Roofline`**: Evaluates single-source
+   `StageCostTerms` lower-bound latency accounting for recomputation,
+   contraction operand reloads, and consumer fanout.
 4. **Selects top-$K$ diverse seeds** (`options.num_candidates`, default 24):
    Picks the best-scoring schedule from each structural archetype first (e.g.,
    shared-fused, inline-fused, register-tiled, multi-kernel) before filling
@@ -154,11 +163,14 @@ ______________________________________________________________________
    processes and benchmarks each one sequentially (suspending other workers
    during timing to avoid CPU/GPU contention) with `Halide::Tools::benchmark`
    RunGen-equivalent timing. Multi-subgraph pipelines screen subgraphs in
-   isolation, then graft per-subgraph winners into full-pipeline seeds.
+   isolation, then graft per-subgraph winners into full-pipeline seeds, while
+   `SurrogateModel::record_subgraph_wall_observation` records every measured
+   subgraph/group `(StageCostTerms, wall_time_ns)` pair.
 3. **Cross-cut group merges (`merge_tactical_groups`)**: Runs
    `default_registry()` with `TacticTrigger::GroupMerge` to inline or fuse
    producers across soft subgraph cuts, caching unchanged fusion-group timings
-   in `GroupEvaluator` and accepting only measured full-pipeline improvements.
+   in `GroupEvaluator` (and feeding new group timings into `SurrogateModel`) and
+   accepting only measured full-pipeline improvements.
 
 ______________________________________________________________________
 
@@ -175,10 +187,12 @@ While budget remains, `run_bottleneck_cegar` runs iterative refinement:
    the search currently dispatches every CEGAR tactic.)
 3. **Propose & surrogate-rank CEGAR moves**: Queries
    `TacticRegistry::default_registry()` (`TopologyTree`, `ResidencyTree`,
-   `MappingTree`, `EnvelopeTree`) with `TacticTrigger::Cegar`, ranks the
-   legalized moves with the online Roofline-regularized `SurrogateModel` (fitted
-   to real measurements collected so far), compiles/benchmarks the top batch,
-   and accepts only measured wins.
+   `MappingTree`, `EnvelopeTree`) with `TacticTrigger::Cegar`, legalizes and
+   capacity-checks the neighbors, ranks them with the online
+   Roofline-regularized `SurrogateModel` (already warm-started from Step 4's
+   isolated subgraph and `GroupEvaluator` `(StageCostTerms, wall_time_ns)`
+   observations with `MaternGP4D` Expected Improvement active on hot stages),
+   compiles/benchmarks the top batch, and accepts only measured wins.
 
 ______________________________________________________________________
 

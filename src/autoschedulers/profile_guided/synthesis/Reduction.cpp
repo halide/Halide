@@ -36,6 +36,72 @@ int64_t compute_rdom_total_extent(const StageDimsInfo &dims) {
     return prod;
 }
 
+int64_t effective_rvar_stage_alu_ops(const StageAnalysis *sa) {
+    const int mux_fold_div = (std::max)(1, sa ? sa->rvar_mux_branch_factor : 1);
+    return (std::max)(int64_t{1},
+                      ((sa ? sa->ops.total_alu_ops() : int64_t{4}) + mux_fold_div - 1) / mux_fold_div);
+}
+
+size_t select_dominant_rvar_index(const StageDimsInfo &dims, bool commutative) {
+    if (dims.rvars.empty()) {
+        return 0;
+    }
+    size_t best_idx = dims.rvars.size() - 1;
+    if (commutative) {
+        for (size_t ri = 0; ri < dims.rvars.size(); ++ri) {
+            if (dims.rvars[ri].extent_est > dims.rvars[best_idx].extent_est) {
+                best_idx = ri;
+            }
+        }
+    }
+    return best_idx;
+}
+
+int compute_rfactor_chunk(int64_t rvar_extent,
+                          int requested_slices,
+                          int min_chunk,
+                          int max_slices) {
+    const int slices = clamp_int(
+        requested_slices, 2, static_cast<int>((std::min)(rvar_extent, static_cast<int64_t>(max_slices))));
+    int chunk = clamp_int(
+        static_cast<int>((rvar_extent + slices - 1) / slices),
+        min_chunk, static_cast<int>(rvar_extent));
+    if (chunk < 2 && rvar_extent >= 4) {
+        chunk = 2;
+    }
+    return chunk;
+}
+
+bool should_expose_outer_rvar_staging(const StageAnalysis *sa,
+                                      const StageDimsInfo &dims,
+                                      int explicit_chunk,
+                                      bool force_stage_flag) {
+    return (sa && sa->has_rvar_bound_producer && compute_rdom_total_extent(dims) >= 8) ||
+           force_stage_flag || explicit_chunk > 0;
+}
+
+bool try_unroll_constant_rvar(StageScheduleSpec &st,
+                              const DimBound &rv,
+                              int max_rv_ext,
+                              int64_t stage_alu_ops,
+                              const GrammarConfig &gtune,
+                              int &unrolled_prod,
+                              std::vector<std::string> &out_loops,
+                              std::set<std::string> &used_vars) {
+    if (!rv.is_constant || rv.extent_est < 2 || rv.extent_est > max_rv_ext ||
+        unrolled_prod * rv.extent_est > gtune.small_rvar_unroll_product_cap ||
+        static_cast<int64_t>(unrolled_prod) * rv.extent_est * stage_alu_ops >
+            gtune.max_unrolled_rvar_ast_ops) {
+        return false;
+    }
+    const int rf = static_cast<int>(rv.extent_est);
+    const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
+    out_loops.push_back(ri);
+    out_loops.push_back(ro);
+    unrolled_prod *= rf;
+    return true;
+}
+
 // Partitions stage `RVar`s into inner and outer loops (see `RVarPartition`), splitting the
 // dominant `RVar` by `chunk` when its extent is `>= 2 * chunk`. Appends any split/unroll
 // directives to `st`.
@@ -123,7 +189,7 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
                               const FuncNode &node,
                               const TraceReport *trace,
                               const Target &target,
-                              const HardwareProfile &hw,
+                              const HardwareModel &hw_model,
                               const CPUCandidateConfig &cpu_cfg,
                               const GPUCandidateConfig &gpu_cfg,
                               const GrammarConfig &gtune,
@@ -137,6 +203,7 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
         return;
     }
 
+    const HardwareProfile &hw = hw_model.raw_profile;
     const int natural_v = natural_vector_lanes(node, hw);
     const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
     std::set<std::string> base_used_vars = collect_all_func_var_names(node, trace);
@@ -178,20 +245,34 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
         // and tile freely across independent pure coordinates while keeping `RVar` order intact.
         const bool is_seq_recurrence = sa && sa->has_sequential_self_dep;
 
-        const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
-        if (target_caps.is_gpu) {
+        if (hw_model.caps.is_gpu) {
             apply_gpu_update_stage(st, spec, node, dims, compute_box_extents, sa, assoc,
-                                   is_seq_recurrence, is_scatter, target, hw, gpu_cfg, gtune, used_vars);
+                                   is_seq_recurrence, is_scatter, hw_model, gpu_cfg, gtune, used_vars);
         } else {
             apply_cpu_update_stage(
                 st, spec, node, s_idx, dims, sa, assoc, is_seq_recurrence, is_scatter,
-                cpu_cfg, target, hw, gtune, natural_v, eff_threads, used_vars);
+                cpu_cfg, target, hw_model, gtune, natural_v, eff_threads, used_vars);
         }
 
         if (has_stage_directives(st)) {
             spec.stages.push_back(std::move(st));
         }
     }
+}
+
+void apply_rdom_decomposition(FuncScheduleSpec &spec,
+                              const FuncNode &node,
+                              const TraceReport *trace,
+                              const Target &target,
+                              const HardwareProfile &hw,
+                              const CPUCandidateConfig &cpu_cfg,
+                              const GPUCandidateConfig &gpu_cfg,
+                              const GrammarConfig &gtune,
+                              const std::vector<int64_t> *compute_box_extents) {
+    TuningConfig model_tuning;
+    model_tuning.grammar = gtune;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+    apply_rdom_decomposition(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
 }
 
 std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,

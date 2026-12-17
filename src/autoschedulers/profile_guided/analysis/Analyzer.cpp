@@ -1134,6 +1134,8 @@ void analyze_extern_func_node(int node_idx,
             prod_node.consumers.push_back(node.name);
         }
         EdgeFootprint ef;
+        ef.producer_idx = static_cast<FuncId>(pit->second);
+        ef.consumer_idx = static_cast<FuncId>(node_idx);
         ef.producer_name = prod_node.name;
         ef.consumer_name = node.name;
         ef.consumer_stage = 0;
@@ -2377,6 +2379,10 @@ void analyze_edge(const StageEdgeInputs &se,
                     dag.nodes[grp.prod_idx].func.dimensions() :
                     static_cast<int>(grp.sites.front()->unfolded_args.size());
     EdgeFootprint ef;
+    ef.producer_idx = (grp.call_type == Call::Halide && grp.prod_idx >= 0) ?
+                          static_cast<FuncId>(grp.prod_idx) :
+                          kInvalidFuncId;
+    ef.consumer_idx = static_cast<FuncId>(node.topo_index);
     ef.producer_name = grp.name;
     ef.consumer_name = node.name;
     ef.consumer_stage = stage_index;
@@ -2577,12 +2583,13 @@ void propagate_reuse_lane_through_epilogue(const FuncGraphInfo &dag, FuncNode &n
         if (!ef.is_pointwise) {
             continue;
         }
-        auto pit = dag.name_to_index.find(ef.producer_name);
-        if (pit != dag.name_to_index.end()) {
-            const FuncNode &pn = dag.nodes[pit->second];
-            if (pn.preferred_reuse_lane_dim >= 0 &&
-                pn.root_bounds.size() == node.root_bounds.size()) {
-                node.preferred_reuse_lane_dim = pn.preferred_reuse_lane_dim;
+        const FuncId pid = ef.producer_idx != kInvalidFuncId ?
+                               ef.producer_idx :
+                               dag.find_node_index(ef.producer_name);
+        if (const FuncNode *pn = dag.node_at(pid)) {
+            if (pn->preferred_reuse_lane_dim >= 0 &&
+                pn->root_bounds.size() == node.root_bounds.size()) {
+                node.preferred_reuse_lane_dim = pn->preferred_reuse_lane_dim;
                 break;
             }
         }
@@ -2601,15 +2608,17 @@ void propagate_pyramid_octave(int i,
     bool has_spatial_edge = false;
     for (size_t e_idx = 0; e_idx < node.incoming_edges.size(); ++e_idx) {
         const EdgeFootprint &ef = node.incoming_edges[e_idx];
-        auto pit = dag.name_to_index.find(ef.producer_name);
-        if (pit == dag.name_to_index.end()) {
+        const FuncId pid = ef.producer_idx != kInvalidFuncId ?
+                               ef.producer_idx :
+                               dag.find_node_index(ef.producer_name);
+        if (dag.node_at(pid) == nullptr) {
             continue;
         }
         if (ef.has_data_dependent_gather && !ef.is_downsample && !ef.is_upsample) {
             continue;
         }
         has_spatial_edge = true;
-        auto [pox, poy] = node_octaves_xy[pit->second];
+        auto [pox, poy] = node_octaves_xy[static_cast<size_t>(pid)];
         int step = std::max(1, int_log2_floor(std::max(2, ef.decimation_factor)));
         const EdgeAxisFlags &axes = edge_axes[e_idx];
         const bool dec_x = axes.decimates_x;
@@ -2733,7 +2742,67 @@ void collect_structural_params(FuncGraphInfo &dag) {
     }
 }
 
+void populate_resolved_graph_indices(FuncGraphInfo &dag) {
+    dag.rebuild_index_links();
+}
+
 }  // namespace
+
+void FuncGraphInfo::rebuild_index_links() {
+    name_to_index.clear();
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        nodes[i].topo_index = static_cast<int>(i);
+        if (!nodes[i].name.empty()) {
+            name_to_index[nodes[i].name] = static_cast<int>(i);
+        }
+    }
+
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        FuncNode &node = nodes[i];
+        const FuncId self_id = static_cast<FuncId>(i);
+
+        node.producer_indices.clear();
+        node.producer_indices.reserve(node.producers.size());
+        for (const std::string &pname : node.producers) {
+            const FuncId pid = find_node_index(pname);
+            if (pid != kInvalidFuncId && pid != self_id) {
+                node.producer_indices.push_back(pid);
+            }
+        }
+        std::sort(node.producer_indices.begin(), node.producer_indices.end());
+        node.producer_indices.erase(
+            std::unique(node.producer_indices.begin(), node.producer_indices.end()),
+            node.producer_indices.end());
+
+        node.consumer_indices.clear();
+        node.consumer_indices.reserve(node.consumers.size());
+        for (const std::string &cname : node.consumers) {
+            const FuncId cid = find_node_index(cname);
+            if (cid != kInvalidFuncId && cid != self_id) {
+                node.consumer_indices.push_back(cid);
+            }
+        }
+        std::sort(node.consumer_indices.begin(), node.consumer_indices.end());
+        node.consumer_indices.erase(
+            std::unique(node.consumer_indices.begin(), node.consumer_indices.end()),
+            node.consumer_indices.end());
+
+        for (EdgeFootprint &ef : node.incoming_edges) {
+            ef.consumer_idx = !ef.consumer_name.empty() ?
+                                  find_node_index(ef.consumer_name) :
+                                  self_id;
+            if (ef.consumer_idx == kInvalidFuncId) {
+                ef.consumer_idx = self_id;
+            }
+            if (!ef.producer_name.empty()) {
+                ef.producer_idx = find_node_index(ef.producer_name);
+            } else if (ef.producer_idx < 0 ||
+                       static_cast<size_t>(ef.producer_idx) >= nodes.size()) {
+                ef.producer_idx = kInvalidFuncId;
+            }
+        }
+    }
+}
 
 const char *to_string(CutReason r) {
     switch (r) {
@@ -2838,6 +2907,7 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
 
     mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
     collect_structural_params(dag);
+    populate_resolved_graph_indices(dag);
     return dag;
 }
 
@@ -2881,18 +2951,20 @@ AccessRelation compose_effective_edge_relation_memo(const FuncGraphInfo &dag,
     std::optional<AccessRelation> accumulated;
 
     for (const EdgeFootprint &ef : cnode.incoming_edges) {
-        if (ef.producer_name == pnode.name) {
+        const FuncId mid_idx = ef.producer_idx != kInvalidFuncId ?
+                                   ef.producer_idx :
+                                   dag.find_node_index(ef.producer_name);
+        if (mid_idx == producer_idx ||
+            (mid_idx == kInvalidFuncId && !pnode.name.empty() && ef.producer_name == pnode.name)) {
             accumulated = accumulated.has_value() ?
                               AccessRelation::unify(*accumulated, ef.relation) :
                               ef.relation;
             continue;
         }
-        auto mid_it = dag.name_to_index.find(ef.producer_name);
-        if (mid_it == dag.name_to_index.end() || mid_it->second <= producer_idx ||
-            mid_it->second >= consumer_idx) {
+        if (mid_idx <= producer_idx || mid_idx >= consumer_idx) {
             continue;
         }
-        AccessRelation upstream = compose_effective_edge_relation_memo(dag, producer_idx, mid_it->second, memo);
+        AccessRelation upstream = compose_effective_edge_relation_memo(dag, producer_idx, mid_idx, memo);
         if (!upstream.dims.empty()) {
             AccessRelation path_rel = AccessRelation::compose(upstream, ef.relation);
             accumulated = accumulated.has_value() ?

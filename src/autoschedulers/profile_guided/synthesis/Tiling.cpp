@@ -59,7 +59,7 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
                             const FuncNode &node,
                             const TraceReport *trace,
                             const Target &target,
-                            const HardwareProfile &hw,
+                            const HardwareModel &hw_model,
                             const CPUCandidateConfig &cpu_cfg,
                             const GPUCandidateConfig &gpu_cfg,
                             const GrammarConfig &gtune,
@@ -73,8 +73,7 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
         return;
     }
 
-    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
-    if (target_caps.is_gpu) {
+    if (hw_model.caps.is_gpu) {
         // Prevent PartitionLoops from splitting any GPU stage (ComputeRoot, GPUShared, or Register)
         // around boundary-clamp conditions before FuseGPUThreadLoops injects `gpu_thread_barrier()`,
         // which otherwise creates thread-divergent barriers and exponential NVPTX loop duplication.
@@ -98,12 +97,12 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
     StageScheduleSpec st;
     st.stage_index = 0;
 
-    if (target_caps.is_gpu) {
+    if (hw_model.caps.is_gpu) {
         apply_gpu_canonical_tiling(
-            spec, st, node, dims, target, target_caps, hw, gpu_cfg, gtune, compute_box_extents, used_vars);
+            spec, st, node, dims, hw_model, gpu_cfg, gtune, compute_box_extents, used_vars);
     } else {
         apply_cpu_canonical_tiling(
-            spec, st, node, dims, trace, target, hw, cpu_cfg, gtune, compute_box_extents, used_vars);
+            spec, st, node, dims, trace, target, hw_model, cpu_cfg, gtune, compute_box_extents, used_vars);
     }
 
     if (!st.splits.empty() || !st.reorder_vars.empty() || !st.fuses.empty() || !st.bindings.empty()) {
@@ -150,13 +149,113 @@ void apply_stage_schedules(FuncScheduleSpec &spec,
                            const FuncNode &node,
                            const TraceReport *trace,
                            const Target &target,
+                           const HardwareModel &hw_model,
+                           const CPUCandidateConfig &cpu_cfg,
+                           const GPUCandidateConfig &gpu_cfg,
+                           const GrammarConfig &gtune,
+                           const std::vector<int64_t> *compute_box_extents) {
+    apply_canonical_tiling(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    apply_rdom_decomposition(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+}
+
+void apply_stage_schedules(FuncScheduleSpec &spec,
+                           const FuncNode &node,
+                           const TraceReport *trace,
+                           const Target &target,
                            const HardwareProfile &hw,
                            const CPUCandidateConfig &cpu_cfg,
                            const GPUCandidateConfig &gpu_cfg,
                            const GrammarConfig &gtune,
                            const std::vector<int64_t> *compute_box_extents) {
-    apply_canonical_tiling(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
-    apply_rdom_decomposition(spec, node, trace, target, hw, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    TuningConfig model_tuning;
+    model_tuning.grammar = gtune;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+    apply_stage_schedules(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+}
+
+int align_up_quantum(int val, int quantum) {
+    if (quantum <= 1 || val <= 0) {
+        return val;
+    }
+    return ((val + quantum - 1) / quantum) * quantum;
+}
+
+int absorb_halo_sliver_tile(int tile, int64_t extent, bool is_output, bool require_two_tiles) {
+    if (is_output || tile < 128 || (require_two_tiles && extent <= static_cast<int64_t>(tile) * 2)) {
+        return tile;
+    }
+    const int64_t n_fit = extent / tile;
+    const int64_t rem = extent - n_fit * tile;
+    if (n_fit >= 2 && rem > 0 && rem * 4 <= n_fit * tile) {
+        return static_cast<int>((extent + n_fit - 1) / n_fit);
+    }
+    return tile;
+}
+
+int64_t resolve_tiled_dim_extent(const StageDimsInfo &dims,
+                                 size_t dim_idx,
+                                 const std::vector<int64_t> *compute_box_extents) {
+    if (compute_box_extents != nullptr && dim_idx < compute_box_extents->size() &&
+        (*compute_box_extents)[dim_idx] > 0) {
+        return (*compute_box_extents)[dim_idx];
+    }
+    return dim_idx < dims.pure_dims.size() ? dims.pure_dims[dim_idx].extent_est : int64_t{1};
+}
+
+bool has_all_static_bounds(const FuncNode &node) {
+    if (node.root_bounds.empty() ||
+        !std::all_of(node.root_bounds.begin(), node.root_bounds.end(),
+                     [](const DimBound &db) { return db.is_constant; })) {
+        return false;
+    }
+    for (const StageAnalysis &sa : node.stages) {
+        for (const DimBound &rv : sa.rvars) {
+            if (!rv.is_constant) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+int stage_register_accumulator_cap(const HardwareModel &hw_model,
+                                   const GrammarConfig &gtune,
+                                   double reg_utilization_cap,
+                                   int max_gpu_regs,
+                                   int min_acc,
+                                   int max_acc) {
+    const double util = reg_utilization_cap > 0.0 ? reg_utilization_cap : gtune.register_accum_utilization_cap;
+    int avail_regs = 16;
+    if (hw_model.caps.is_gpu) {
+        const int raw_regs = hw_model.raw_profile.gpu.max_registers_per_thread > 0 ?
+                                 hw_model.hierarchy.registers_per_lane :
+                                 (max_gpu_regs >= 96 ? 64 : 32);
+        avail_regs = (std::min)(max_gpu_regs, raw_regs);
+    } else {
+        avail_regs = (std::max)(8, hw_model.hierarchy.registers_per_lane);
+    }
+    return clamp_int(static_cast<int>(std::floor(util * static_cast<double>(avail_regs))),
+                     min_acc, max_acc);
+}
+
+int effective_workgroup_thread_cap(const HardwareModel &hw_model, const GrammarConfig &gtune) {
+    int max_threads = (std::max)(32, hw_model.hierarchy.max_workgroup_threads);
+    if (hw_model.caps.portable_gpu_workgroup_cap) {
+        max_threads = (std::min)(max_threads, gtune.portable_gpu_max_workgroup);
+    }
+    return max_threads;
+}
+
+std::pair<int, int> clamp_2d_workgroup_shape(int req_bx,
+                                             int req_by,
+                                             int max_threads,
+                                             int min_by) {
+    const int bx = clamp_int(req_bx, 2, max_threads);
+    int by = clamp_int(req_by, min_by, (std::max)(min_by, max_threads / bx));
+    while (bx * by > max_threads && by > 2) {
+        by /= 2;
+    }
+    return {bx, by};
 }
 
 TailStrategy select_tail_strategy(int stage_index,

@@ -1,12 +1,14 @@
 #include "analysis/Recompute.h"
 
 #include "analysis/Dataflow.h"
+#include "estimates/CostAlgebra.h"
 #include "hardware/Model.h"
 
 #include "ASLog.h"
 
 #include <algorithm>
-#include <set>
+#include <string>
+#include <vector>
 
 namespace Halide {
 namespace Internal {
@@ -14,8 +16,6 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 namespace {
-
-// GPU kernel launch latency fallback is now owned by `HardwareModel::costs`.
 
 double domain_points(const std::vector<DimBound> &dims) {
     double points = 1.0;
@@ -34,6 +34,13 @@ double stage_points(const FuncNode &node, int stage_index) {
     return domain_points(sa.pure_dims) * domain_points(sa.rvars);
 }
 
+bool edge_matches_producer(const EdgeFootprint &edge, const FuncNode &producer) {
+    if (edge.producer_idx != kInvalidFuncId && producer.topo_index >= 0) {
+        return edge.producer_idx == producer.topo_index;
+    }
+    return edge.producer_name == producer.name;
+}
+
 bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag, bool is_gpu) {
     // Structural cuts keep their placement rules. Inlining a gathered producer would also move its
     // producers into the gathering consumer, where bounds inference computes them over the whole
@@ -42,35 +49,60 @@ bool is_recompute_candidate(const FuncNode &node, const FuncGraphInfo &dag, bool
     // sub-lattices and multi-octave pyramids keep `StoreAtComputeAt` ring / octave boundaries intact.
     const bool in_pyramid_sublattice =
         node.pyramid_octave >= 1 && (!is_gpu || dag.max_pyramid_depth >= 2);
+    const size_t num_consumers = !node.consumer_indices.empty() ?
+                                     node.consumer_indices.size() :
+                                     node.consumers.size();
     if (node.is_output || is_extern_func(node) || in_pyramid_sublattice || node.is_structural_cut ||
         node.stages.size() != 1 || !node.stages[0].is_pure || !node.stages[0].rvars.empty() ||
-        node.consumers.empty()) {
+        num_consumers == 0) {
         return false;
     }
     if (!can_inline_func(node)) {
         return false;
     }
     bool has_reduction_consumer = false;
-    for (const std::string &c : node.consumers) {
-        const FuncNode *cn = dag.find_node(c);
-        if (cn == nullptr || is_extern_func(*cn)) {
-            return false;
+    bool any_invalid_consumer = false;
+    if (!node.consumer_indices.empty()) {
+        for (FuncId cid : node.consumer_indices) {
+            const FuncNode *cn = dag.node_at(cid);
+            if (cn == nullptr || is_extern_func(*cn)) {
+                return false;
+            }
+            if (cn->stages.size() >= 2) {
+                has_reduction_consumer = true;
+            }
         }
-        if (cn->stages.size() >= 2) {
-            has_reduction_consumer = true;
+    } else {
+        for (const std::string &c : node.consumers) {
+            const FuncNode *cn = dag.node_at(dag.find_node_index(c));
+            if (cn == nullptr || is_extern_func(*cn)) {
+                any_invalid_consumer = true;
+                break;
+            }
+            if (cn->stages.size() >= 2) {
+                has_reduction_consumer = true;
+            }
+        }
+        if (any_invalid_consumer) {
+            return false;
         }
     }
     // A multi-consumer pure Func feeding at least one multi-stage reduction and reading a
     // non-extern, non-boundary-wrapper computed producer (e.g. `cost` reading `diff` and feeding
     // variance reductions plus the cost pyramid in `lens_blur`) should stay eligible for L1/L2
     // nested fusion rather than being unconditionally inlined.
-    if (has_reduction_consumer && node.consumers.size() >= 2) {
-        for (const std::string &p : node.producers) {
-            if (const FuncNode *pn = dag.find_node(p);
-                pn != nullptr && !is_extern_func(*pn) && !pn->is_structural_cut &&
-                !is_pure_input_boundary_wrapper(dag, *pn, total_node_alu_ops(*pn))) {
-                return false;
+    if (has_reduction_consumer && num_consumers >= 2) {
+        bool has_computed_producer = false;
+        detail::for_each_direct_producer_id(dag, node, [&](FuncId pid) {
+            if (const FuncNode *pn = dag.node_at(pid)) {
+                if (!is_extern_func(*pn) && !pn->is_structural_cut &&
+                    !is_pure_input_boundary_wrapper(dag, *pn, total_node_alu_ops(*pn))) {
+                    has_computed_producer = true;
+                }
             }
+        });
+        if (has_computed_producer) {
+            return false;
         }
     }
     return true;
@@ -85,7 +117,7 @@ void mark_cheaper_to_recompute(const Target &target,
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     const bool is_gpu = hw_model.caps.is_gpu;
     const double ops_per_ns = (std::max)(1.0, hw_model.costs.sustained_alu_ops_per_ns);
-    const double dram_bytes_per_ns = (std::max)(1.0, hw.memory_system.sustained_dram_bw_gbps);
+    const double dram_bytes_per_ns = (std::max)(1.0, hw_model.costs.structural_dram_bw_bytes_per_ns);
     const double launch_ns = is_gpu ? hw_model.costs.launch_or_barrier_ns : 0.0;
     // Discrete GPUs lack a profiled LLC, so intermediates go through VRAM. On unified-memory GPUs
     // (Apple Silicon SLC) and CPUs, intermediates stay in SLC/LLC only if their total fits there.
@@ -101,9 +133,10 @@ void mark_cheaper_to_recompute(const Target &target,
     const bool spills_to_dram = !fits_in_slc;
     // Unified-memory GPU kernels still write and read back global buffers through the GPU L2 / SLC
     // hierarchy even when avoiding off-package DRAM.
+    const bool charge_mem_roundtrip = spills_to_dram || is_gpu;
     const double mem_roundtrip_bw =
         spills_to_dram ? dram_bytes_per_ns :
-                         (is_gpu ? (tuning.pruner.slc_over_dram_bw * dram_bytes_per_ns) : 0.0);
+                         (std::max)(1.0, tuning.pruner.slc_over_dram_bw * dram_bytes_per_ns);
     aslog(1) << "ProfileGuided [RecomputeOrStore]: " << ops_per_ns << " ops/ns, "
              << hw_model.costs.alloc_ns_per_byte << " ns/byte to allocate, "
              << (is_gpu ? std::to_string(launch_ns * 1e-3) + " us launch, " : "")
@@ -113,6 +146,7 @@ void mark_cheaper_to_recompute(const Target &target,
     const int n = static_cast<int>(dag.nodes.size());
     // Points evaluated per Func once every `prefer_inline` Func is inlined into its consumers.
     std::vector<double> evals(n, 0.0);
+    FuncBitSet seen_consumers(static_cast<size_t>(n));
     for (int i = n - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
         node.prefer_inline = false;
@@ -122,17 +156,26 @@ void mark_cheaper_to_recompute(const Target &target,
             continue;
         }
         double inline_evals = 0.0;
-        for (const std::string &cname : std::set<std::string>(node.consumers.begin(), node.consumers.end())) {
-            const FuncNode *consumer = dag.find_node(cname);
-            const int ci = dag.name_to_index.at(cname);
+        seen_consumers.clear();
+        detail::for_each_direct_consumer_id(dag, node, [&](FuncId ci) {
+            if (seen_consumers.test(ci)) {
+                return;
+            }
+            seen_consumers.set(ci);
+            const FuncNode *consumer = dag.node_at(ci);
+            if (consumer == nullptr) {
+                return;
+            }
             for (const EdgeFootprint &edge : consumer->incoming_edges) {
-                if (edge.producer_name == node.name) {
+                const bool match = (edge.consumer_idx == kInvalidFuncId || edge.consumer_idx == ci) &&
+                                   edge_matches_producer(edge, node);
+                if (match) {
                     const double consumer_evals =
                         consumer->prefer_inline ? evals[ci] : stage_points(*consumer, edge.consumer_stage);
                     inline_evals += (std::max)(1, edge.call_site_count) * consumer_evals;
                 }
             }
-        }
+        });
         if (inline_evals <= 0.0) {
             continue;
         }
@@ -145,7 +188,7 @@ void mark_cheaper_to_recompute(const Target &target,
         // registers/L1 rather than at the DRAM-bound 2D-stencil probe rate.
         double eff_ops_per_ns = ops_per_ns;
         if (is_gpu && spills_to_dram && slc_cap > 0.0 && bytes > slc_cap &&
-            hw.memory_system.peak_fp32_gflops > 0.0) {
+            hw_model.costs.peak_compute_ops_per_ns > 0.0) {
             bool has_spatial_halo_in = false;
             for (const EdgeFootprint &ef : node.incoming_edges) {
                 if (ef.is_downsample || ef.is_upsample) {
@@ -164,14 +207,23 @@ void mark_cheaper_to_recompute(const Target &target,
             }
             if (!has_spatial_halo_in) {
                 eff_ops_per_ns = (std::max)(eff_ops_per_ns,
-                                            tuning.pruner.gpu_sustained_peak_fraction * hw.memory_system.peak_fp32_gflops);
+                                            tuning.pruner.gpu_sustained_peak_fraction * hw_model.costs.peak_compute_ops_per_ns);
             }
         }
-        node.recompute_ns = inline_evals * ops_per_point / eff_ops_per_ns;
-        node.materialize_ns = points * ops_per_point / eff_ops_per_ns +
-                              launch_ns +
-                              bytes * hw.memory_system.alloc_ns_per_byte +
-                              (mem_roundtrip_bw > 0.0 ? 2.0 * bytes / mem_roundtrip_bw : 0.0);
+        InlineVsMaterializeComparison cmp = compare_inline_vs_materialize_ns(
+            inline_evals,
+            points,
+            ops_per_point,
+            charge_mem_roundtrip ? bytes : 0.0,
+            eff_ops_per_ns,
+            mem_roundtrip_bw,
+            charge_mem_roundtrip ? hw_model.costs.alloc_ns_per_byte : 0.0,
+            launch_ns);
+        if (!charge_mem_roundtrip) {
+            cmp.materialize_ns += bytes * (std::max)(0.0, hw_model.costs.alloc_ns_per_byte);
+        }
+        node.recompute_ns = cmp.recompute_ns;
+        node.materialize_ns = cmp.materialize_ns;
         if (node.recompute_ns < node.materialize_ns) {
             node.prefer_inline = true;
             evals[i] = inline_evals;

@@ -123,6 +123,12 @@ void propose_root_keep_loops_func(std::vector<Proposal> &out,
                                   bool clear_compute_with = false);
 
 // Shared loop-query, sizing, `EditOp` construction, and analytical delta utilities.
+inline const FuncNode *edge_producer_node(const FuncGraphInfo &dag, const EdgeFootprint &ef) {
+    return ef.producer_idx != kInvalidFuncId ?
+               dag.node_at(ef.producer_idx) :
+               dag.node_at(dag.find_node_index(ef.producer_name));
+}
+
 int compute_sliding_fold_factor(int64_t min_rows, int64_t dim_extent, int max_fold);
 
 std::string find_serial_rvar_loop(const FuncNode &node,

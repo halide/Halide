@@ -4,6 +4,7 @@
 
 #include "Config.h"
 #include "analysis/ProxyTrace.h"
+#include "analysis/Recompute.h"
 #include "hardware/Model.h"
 #include "proposals/Builders.h"
 #include "runner/Runner.h"
@@ -433,7 +434,8 @@ PGAS_TEST(custom_tactic_plugs_into_registry) {
         [](const TacticContext &ctx, const ScheduleTree & /*base_tree*/, std::vector<Proposal> &out) {
             for (const FuncNode &fn : ctx.dag.nodes) {
                 if (fn.is_output && !fn.root_bounds.empty()) {
-                    StageScheduleSpec st{0};
+                    StageScheduleSpec st;
+                    st.stage_index = 0;
                     st.splits.push_back(
                         {fn.root_bounds[0].var, "ct_xo", "ct_xi", 8, TailStrategy::GuardWithIf, false});
                     st.reorder_vars = {"ct_xi", "ct_xo", fn.root_bounds[1].var};
@@ -1351,6 +1353,267 @@ PGAS_TEST(universal_hierarchical_tactics_multi_output_transpose_reduction_and_sc
             }
         }
     }
+    return true;
+}
+
+// O(1) `compute_anchored_func_mask` and `compute_attached_host_mask` parity with
+// `nothing_anchored_to` and `has_upstream_attached_producers` across `compute_at`,
+// `store_at`, `compute_with`, `StagingSpec`, and `PrefetchSpec` anchors.
+PGAS_TEST(anchored_func_mask_parity) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "afm_in");
+    in.set_estimates({{0, 128}, {0, 128}});
+    Func f0("afm_f0"), f1("afm_f1"), f2("afm_f2"), f3("afm_f3"), f4("afm_f4"), out("afm_out");
+    f0(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) + 1.0f;
+    f1(x, y) = 0.5f * (f0(x, clamp(y - 1, 0, 127)) + f0(x, clamp(y + 1, 0, 127)));
+    f2(x, y) = f0(x, y) * 2.0f;
+    f3(x, y) = f1(x, y) + f2(x, y);
+    f4(x, y) = f3(x, y) + 0.25f;
+    out(x, y) = f3(x, y) * f4(x, y);
+    out.set_estimates({{0, 128}, {0, 128}});
+
+    Pipeline pipe(out);
+    const FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
+    ScheduleTree tree = safe_root_schedule(dag, cpu_t, cpu_hw);
+
+    auto check_mask_parity = [&]() {
+        const FuncBitSet anchored = compute_anchored_func_mask(dag, tree);
+        const FuncBitSet attached_hosts = compute_attached_host_mask(dag, tree);
+        for (const FuncNode &fn : dag.nodes) {
+            const bool exp_anchored = !nothing_anchored_to(tree, fn.name);
+            const bool exp_attached = has_upstream_attached_producers(tree, fn.name);
+            if (anchored.test(fn.topo_index) != exp_anchored ||
+                attached_hosts.test(fn.topo_index) != exp_attached) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    PGAS_CHECK(check_mask_parity());
+
+    // 1. `compute_at` anchor.
+    const FuncNode *out_n = dag.find_node(out.name());
+    const FuncNode *f3_n = dag.find_node(f3.name());
+    const FuncNode *f1_n = dag.find_node(f1.name());
+    const FuncNode *f2_n = dag.find_node(f2.name());
+    const FuncNode *f0_n = dag.find_node(f0.name());
+    const FuncNode *f4_n = dag.find_node(f4.name());
+    PGAS_CHECK(out_n && f3_n && f1_n && f2_n && f0_n && f4_n);
+    const FuncScheduleSpec *out_s = tree.spec_for(*out_n);
+    PGAS_CHECK(out_s && !out_s->stages.empty() && !out_s->stages[0].reorder_vars.empty());
+    const std::string outer_v = out_s->stages[0].reorder_vars.back();
+    const std::string inner_v =
+        out_s->stages[0].reorder_vars.size() >= 2 ?
+            out_s->stages[0].reorder_vars[out_s->stages[0].reorder_vars.size() - 2] :
+            outer_v;
+
+    PGAS_CHECK(place_compute_at(tree, dag, f4_n->topo_index, out.name(), outer_v,
+                                MemoryType::Stack, false));
+    PGAS_CHECK(check_mask_parity());
+
+    // 2. `store_at` / `compute_at` sliding-window anchor.
+    if (inner_v != outer_v) {
+        PGAS_CHECK(place_sliding_window(tree, dag, f3_n->topo_index, out.name(), outer_v, inner_v,
+                                        "y", 4));
+        PGAS_CHECK(check_mask_parity());
+    }
+
+    // 3. `compute_with` sibling anchor.
+    tree.funcs[static_cast<size_t>(f1_n->topo_index)].compute_with_func = f2.name();
+    tree.funcs[static_cast<size_t>(f1_n->topo_index)].compute_with_var =
+        tree.funcs[static_cast<size_t>(f2_n->topo_index)].stages[0].reorder_vars.back();
+    PGAS_CHECK(check_mask_parity());
+
+    // 4. `StagingSpec` (`WrapEdge` + `compute_with_peer_func`, `SplitCone`, `SelfWrapRoot` with and
+    //    without `MemoryType::Tile` `anchor_func`) and `PrefetchSpec::target_func`.
+    StagingSpec wrap;
+    wrap.kind = StagingKind::WrapEdge;
+    wrap.consumer_funcs = {f1.name()};
+    wrap.anchor_func = f1.name();
+    wrap.compute_at_var = "y";
+    wrap.compute_with_peer_func = f2.name();
+    tree.funcs[static_cast<size_t>(f0_n->topo_index)].stagings.push_back(wrap);
+    PGAS_CHECK(check_mask_parity());
+
+    StagingSpec scone;
+    scone.kind = StagingKind::SplitCone;
+    scone.consumer_funcs = {f2.name()};
+    scone.anchor_func = f2.name();
+    scone.compute_at_var = "y";
+    tree.funcs[static_cast<size_t>(f0_n->topo_index)].stagings.push_back(scone);
+    PGAS_CHECK(check_mask_parity());
+
+    StagingSpec sw_non_tile;
+    sw_non_tile.kind = StagingKind::SelfWrapRoot;
+    sw_non_tile.consumer_funcs = {out.name()};
+    sw_non_tile.compute_at_var = outer_v;
+    sw_non_tile.memory_type = MemoryType::Stack;
+    tree.funcs[static_cast<size_t>(f2_n->topo_index)].stagings.push_back(sw_non_tile);
+    PGAS_CHECK(check_mask_parity());
+
+    StagingSpec sw_tile = sw_non_tile;
+    sw_tile.anchor_func = out.name();
+    sw_tile.memory_type = MemoryType::Tile;
+    tree.funcs[static_cast<size_t>(f2_n->topo_index)].stagings.push_back(sw_tile);
+    PGAS_CHECK(check_mask_parity());
+
+    tree.funcs[static_cast<size_t>(out_n->topo_index)].stages[0].prefetches.push_back(
+        PrefetchSpec{f0.name(), outer_v, outer_v, 2});
+    PGAS_CHECK(check_mask_parity());
+    return true;
+}
+
+// 4D `(d=16, x=112, y=112, n=4)` depthwise-pointwise GPU contraction exercises
+// `TileReduction:ChannelInnerRegTile`, keeping threadgroup size `<= max_workgroup_threads`
+// and lowering cleanly to a Metal GPU module.
+PGAS_TEST(gpu_channel_inner_reg_tile_depthwise_pointwise) {
+    const Target metal_t("arm-64-macos-metal");
+    const HardwareProfile metal_hw = HardwareProfile::probe_for_target(metal_t, false);
+    const TuningConfig tuning;
+    const HardwareModel metal_hm = HardwareModel::from_profile(metal_t, metal_hw, tuning);
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    Var d("d"), x("x"), y("y"), n("n"), c("c");
+    ImageParam input(Float(32), 4, "cir_in");
+    ImageParam dw_filt(Float(32), 3, "cir_dw_filt");
+    ImageParam pw_filt(Float(32), 2, "cir_pw_filt");
+    input.set_estimates({{0, 16}, {0, 114}, {0, 114}, {0, 4}});
+    dw_filt.set_estimates({{0, 16}, {0, 3}, {0, 3}});
+    pw_filt.set_estimates({{0, 16}, {0, 16}});
+
+    RDom r_dw(0, 3, 0, 3, "cir_rdw");
+    Func depthwise("cir_depthwise");
+    depthwise(d, x, y, n) = 0.0f;
+    depthwise(d, x, y, n) += dw_filt(d, r_dw.x, r_dw.y) * input(d, x + r_dw.x, y + r_dw.y, n);
+    depthwise.set_estimates({{0, 16}, {0, 112}, {0, 112}, {0, 4}});
+
+    RDom r_pw(0, 16, "cir_rpw");
+    Func pointwise("cir_pointwise");
+    pointwise(c, x, y, n) = 0.0f;
+    pointwise(c, x, y, n) += pw_filt(r_pw, c) * depthwise(r_pw, x, y, n);
+    pointwise.set_estimates({{0, 16}, {0, 112}, {0, 112}, {0, 4}});
+
+    Pipeline pipe(pointwise);
+    const FuncGraphInfo dag = analyze_func_graph(pipe, metal_t, metal_hw, tuning);
+    ScheduleTree seed = safe_root_schedule(dag, metal_t, metal_hw);
+    const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+        TacticContext{dag, nullptr, metal_t, metal_hm, tuning}.with_baseline(&seed), seed);
+
+    const ScheduleTree *pw_cand = nullptr;
+    const ScheduleTree *dw_cand = nullptr;
+    for (const ScheduleMove &mv : moves) {
+        if (mv.tactic_name != "TileReduction:ChannelInnerRegTile") {
+            continue;
+        }
+        if (mv.target_func == pointwise.name() && pw_cand == nullptr) {
+            pw_cand = &mv.candidate;
+        } else if (mv.target_func == depthwise.name() && dw_cand == nullptr) {
+            dw_cand = &mv.candidate;
+        }
+    }
+    PGAS_CHECK(pw_cand != nullptr);
+    PGAS_CHECK(dw_cand != nullptr);
+
+    const FuncNode *pw_node = dag.find_node(pointwise.name());
+    const FuncScheduleSpec *pw_spec = pw_node ? pw_cand->spec_for(*pw_node) : nullptr;
+    PGAS_CHECK(pw_node && pw_spec && pw_spec->stages.size() == 2);
+    for (const StageScheduleSpec &st : pw_spec->stages) {
+        const SimulatedStage sim = simulate_stage_loops(*pw_node, nullptr, st);
+        PGAS_CHECK(sim.valid);
+        int64_t wg_threads = 1;
+        int gpu_blocks = 0;
+        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+            if (sl.annotation == LoopAnnotation::GPUThread ||
+                sl.annotation == LoopAnnotation::GPULane) {
+                wg_threads *= (std::max<int64_t>)(1, sl.total_extent_est);
+            } else if (sl.annotation == LoopAnnotation::GPUBlock) {
+                ++gpu_blocks;
+            }
+        }
+        PGAS_CHECK(wg_threads >= 16);
+        PGAS_CHECK(wg_threads <= metal_hm.hierarchy.max_workgroup_threads);
+        PGAS_CHECK(gpu_blocks <= 3);
+    }
+
+    pw_cand->apply_to_pipeline(pipe, metal_t);
+    Module mod = pipe.compile_to_module(
+        pipe.infer_arguments(), "cir_depthwise_pointwise_metal",
+        metal_t.with_feature(Target::NoRuntime));
+    PGAS_CHECK(!mod.functions().empty());
+    PGAS_CHECK(mod.functions().front().body.defined());
+    return true;
+}
+
+// Wide multi-buffer 3D CPU stage under a tight `tlb_entries` profile triggers
+// `TuneLoops:TlbStripSplit` with an X-strip split inside `y`.
+PGAS_TEST(cpu_tlb_strip_split_wide_multibuffer) {
+    const Target cpu_t = fixed_cpu_target();
+    HardwareProfile tight_tlb_hw = fixed_cpu_hw();
+    tight_tlb_hw.cache_hierarchy.page_size_bytes = 4096;
+    tight_tlb_hw.cache_hierarchy.tlb_entries = 16;
+    const TuningConfig tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, tight_tlb_hw, tuning);
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    Var x("x"), y("y"), c("c");
+    ImageParam in0(Float(32), 3, "tlb_in0");
+    ImageParam in1(Float(32), 3, "tlb_in1");
+    ImageParam in2(Float(32), 3, "tlb_in2");
+    ImageParam in3(Float(32), 3, "tlb_in3");
+    in0.set_estimates({{0, 4096}, {0, 128}, {0, 4}});
+    in1.set_estimates({{0, 4096}, {0, 128}, {0, 4}});
+    in2.set_estimates({{0, 4096}, {0, 128}, {0, 4}});
+    in3.set_estimates({{0, 4096}, {0, 128}, {0, 4}});
+
+    Func out("tlb_out");
+    out(x, y, c) = (in0(x, y, c) + in1(x, y, c)) * 0.5f +
+                   (in2(x, y, c) - in3(x, y, c)) * 0.25f;
+    out.set_estimates({{0, 4096}, {0, 128}, {0, 4}});
+
+    Pipeline pipe(out);
+    const FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, tight_tlb_hw, tuning);
+    ScheduleTree seed = safe_root_schedule(dag, cpu_t, tight_tlb_hw);
+    const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+        TacticContext{dag, nullptr, cpu_t, cpu_hm, tuning}.with_baseline(&seed), seed);
+
+    const ScheduleTree *tlb_cand = nullptr;
+    for (const ScheduleMove &mv : moves) {
+        if (mv.tactic_name == "TuneLoops:TlbStripSplit" && mv.target_func == out.name()) {
+            tlb_cand = &mv.candidate;
+            break;
+        }
+    }
+    PGAS_CHECK(tlb_cand != nullptr);
+
+    const FuncNode *out_node = dag.find_node(out.name());
+    const FuncScheduleSpec *out_spec = out_node ? tlb_cand->spec_for(*out_node) : nullptr;
+    PGAS_CHECK(out_node && out_spec && !out_spec->stages.empty());
+    PGAS_CHECK(out_spec->tile_x > 0 && out_spec->tile_x <= 512);
+
+    const SimulatedStage sim = simulate_stage_loops(*out_node, nullptr, out_spec->stages[0]);
+    PGAS_CHECK(sim.valid);
+    int strip_outer_pos = -1;
+    int outer_y_pos = -1;
+    for (int k = 0; k < static_cast<int>(sim.inner_to_outer.size()); ++k) {
+        const SimulatedLoop &sl = sim.inner_to_outer[static_cast<size_t>(k)];
+        if (sl.var.find("pg_tlb_xo") == 0) {
+            strip_outer_pos = k;
+        }
+        if (!sl.is_rvar && (sl.origin_dim_mask & (uint32_t{1} << 1)) != 0u) {
+            outer_y_pos = k;
+        }
+    }
+    PGAS_CHECK(strip_outer_pos >= 0 && outer_y_pos > strip_outer_pos);
+
+    tlb_cand->apply_to_pipeline(pipe, cpu_t);
+    Module mod = pipe.compile_to_module(
+        pipe.infer_arguments(), "cpu_tlb_strip_split_test", cpu_t.with_feature(Target::NoRuntime));
+    PGAS_CHECK(!mod.functions().empty());
+    PGAS_CHECK(mod.functions().front().body.defined());
     return true;
 }
 

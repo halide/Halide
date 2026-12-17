@@ -66,7 +66,7 @@ void decide_seed_max_registers(const DecisionCursor &cursor) {
             is_extern_func(node) || node.stages.empty()) {
             continue;
         }
-        const FuncScheduleSpec *spec = cursor.base.find_func(node.name);
+        const FuncScheduleSpec *spec = cursor.spec_for(node);
         if (!spec || spec->placement != PlacementKind::ComputeRoot || spec->max_registers() == seed_cap) {
             continue;
         }
@@ -222,7 +222,7 @@ void decide_cegar_bottleneck_envelope(const DecisionCursor &cursor,
                                       const FuncNode &node,
                                       bool is_primary_bottleneck) {
     const TacticContext &ctx = cursor.ctx;
-    const FuncScheduleSpec *orig = cursor.base.find_func(node.name);
+    const FuncScheduleSpec *orig = cursor.spec_for(node);
     if (orig != nullptr && orig->placement != PlacementKind::ComputeInline && !orig->stages.empty()) {
         if (!orig->never_partition_all && !orig->has_lock(ScheduleLock::Stages) &&
             has_boundary_or_stencil_input(node)) {
@@ -241,8 +241,8 @@ void decide_cegar_bottleneck_envelope(const DecisionCursor &cursor,
                 const uint64_t l1_bytes = tier_budget_bytes(ctx, MemoryTierId::L1D);
                 const int offset = (std::max)(1, ctx.tuning.grammar.cpu_prefetch_offset);
                 for (const std::string &pname : node.producers) {
-                    const FuncNode *pn = ctx.dag.find_node(pname);
-                    const FuncScheduleSpec *ps = pn ? cursor.base.find_func(pn->name) : nullptr;
+                    const FuncNode *pn = cursor.node_by_name(pname);
+                    const FuncScheduleSpec *ps = pn ? cursor.spec_for(*pn) : nullptr;
                     const uint64_t prod_bytes =
                         pn ? static_cast<uint64_t>((std::max)(int64_t{0}, pn->estimated_root_bytes)) : 0;
                     if (!pn || !ps || is_extern_func(*pn) || ps->placement != PlacementKind::ComputeRoot ||
@@ -270,7 +270,7 @@ void decide_cegar_bottleneck_envelope(const DecisionCursor &cursor,
     int root_k_idx = node.topo_index;
     if (orig != nullptr && orig->placement != PlacementKind::ComputeRoot &&
         !orig->compute_at_func.empty()) {
-        if (const FuncNode *rn = ctx.dag.find_node(orig->compute_at_func)) {
+        if (const FuncNode *rn = cursor.node_by_name(orig->compute_at_func)) {
             root_k_idx = rn->topo_index;
         }
     }

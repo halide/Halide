@@ -3,13 +3,15 @@
 #include "pgas_test_util.h"
 
 #include "analysis/ProxyTrace.h"
+#include "estimates/CostAlgebra.h"
 #include "estimates/Estimates.h"
+#include "estimates/Footprint.h"
+#include "estimates/Roofline.h"
 #include "hardware/Model.h"
 #include "proposals/Builders.h"
-#include "search/Capacity.h"
-#include "estimates/Footprint.h"
-#include "search/Pruner.h"
 #include "schedule/Simulation.h"
+#include "search/Capacity.h"
+#include "search/Pruner.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Reduction.h"
 #include "tactics/Tactics.h"
@@ -87,7 +89,7 @@ PGAS_TEST(subgraph_pruning_rfactor_synthesis_and_loop_simulation) {
     // `max_live_ssa_unroll` returns bounded positive unroll factor.
     const FuncNode *c1_n = dag.find_node(c1.name());
     PGAS_CHECK(c1_n != nullptr);
-    const int u_cap = max_live_ssa_unroll(*c1_n, 1, cpu_hw, /*is_gpu=*/false, 0.75);
+    const int u_cap = max_live_ssa_unroll(*c1_n, 1, HardwareModel::from_profile(cpu_t, cpu_hw), 0.75);
     PGAS_CHECK(u_cap >= 1 && u_cap <= 24);
 
     // `simulate_stage_loops` preserves split hierarchy and vector annotations.
@@ -442,6 +444,284 @@ PGAS_TEST(estimates_and_proposal_pipeline) {
     const std::vector<ScheduleMove> moves = run_tactic_pipeline(custom_reg, tctx, base, TacticTrigger::All);
     saw_estimate = !moves.empty() && moves[0].tactic_name == "Test:CapRegs";
     PGAS_CHECK(saw_estimate);
+    return true;
+}
+
+PGAS_TEST(cost_algebra_roofline_parity_and_feature_additivity) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const TuningConfig tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
+
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = load_hw_profile("cuda_sm80.json");
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw, tuning);
+
+    // 1. Verify `derive_roofline_prior_weights` positivity, ordering, and CPU/GPU sync dispatch scaling.
+    const auto cpu_prior = derive_roofline_prior_weights(cpu_hm);
+    const auto gpu_prior = derive_roofline_prior_weights(gpu_hm);
+    for (int k = 0; k < 6; ++k) {
+        PGAS_CHECK(std::isfinite(cpu_prior[k]) && cpu_prior[k] > 0.0);
+        PGAS_CHECK(std::isfinite(gpu_prior[k]) && gpu_prior[k] > 0.0);
+    }
+    PGAS_CHECK(cpu_prior[1] <= cpu_prior[2] && cpu_prior[2] <= cpu_prior[3]);
+    PGAS_CHECK(gpu_prior[1] <= gpu_prior[2] && gpu_prior[2] <= gpu_prior[3]);
+    PGAS_CHECK(std::abs(cpu_prior[0] - 1.0 / cpu_hm.costs.peak_compute_ops_per_ns) <= 1e-12);
+    PGAS_CHECK(std::abs(cpu_prior[4] - cpu_hm.costs.per_task_dispatch_ns) <= 1e-12);
+    PGAS_CHECK(std::abs(gpu_prior[4] - gpu_hm.costs.launch_or_barrier_ns) <= 1e-12);
+
+    // 2. Build a pipeline with ComputeInline, StoreAtComputeAt, and ComputeRoot stages and check
+    //    exact Roofline parity, readonly non-mutation, and StageCostTerms feature additivity.
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "ca_in");
+    in.set_estimates({{0, 512}, {0, 512}});
+    Func clamped("ca_clamped"), blur_x("ca_blur_x"), blur_y("ca_blur_y"), out("ca_out");
+    clamped(x, y) = in(clamp(x, 0, 511), clamp(y, 0, 511)) * 1.25f;
+    blur_x(x, y) = (clamped(x - 1, y) + clamped(x, y) + clamped(x + 1, y)) * 0.333f;
+    blur_y(x, y) = (blur_x(x, y - 1) + blur_x(x, y) + blur_x(x, y + 1)) * 0.333f;
+    out(x, y) = blur_y(x, y) + 1.0f;
+    out.set_estimates({{0, 512}, {0, 512}});
+    Pipeline pipe(out);
+
+    const FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw, tuning);
+    PGAS_CHECK(!dag.subgraphs.empty());
+    const Subgraph &sg = dag.subgraphs[0];
+
+    ScheduleTree tree = safe_root_schedule(dag, cpu_t, cpu_hw);
+    if (FuncScheduleSpec *cs = tree.find_func(clamped.name())) {
+        cs->placement = PlacementKind::ComputeInline;
+        cs->stages.clear();
+    }
+    if (FuncScheduleSpec *bxs = tree.find_func(blur_x.name())) {
+        bxs->placement = PlacementKind::StoreAtComputeAt;
+        bxs->store_at_func = out.name();
+        bxs->store_at_var = "pg_yo";
+        bxs->compute_at_func = out.name();
+        bxs->compute_at_var = "pg_yi";
+    }
+    if (FuncScheduleSpec *bys = tree.find_func(blur_y.name())) {
+        bys->placement = PlacementKind::ComputeAt;
+        bys->compute_at_func = out.name();
+        bys->compute_at_var = "pg_yi";
+        bys->memory_type = MemoryType::Stack;
+    }
+
+    const TraceReport trace;
+    const SubgraphFootprintPlan plan = compute_subgraph_footprints(tree, dag, trace, sg, cpu_hw);
+
+    ScheduleTree ro_probe = tree;
+    for (FuncScheduleSpec &fs : ro_probe.funcs) {
+        fs.est_roofline_ns = -42.0;
+    }
+    const SubgraphCostBreakdown bd_ro = evaluate_subgraph_cost_breakdown_readonly(
+        ro_probe, dag, trace, sg, plan, cpu_hm, tuning.pruner);
+    for (const FuncScheduleSpec &fs : ro_probe.funcs) {
+        PGAS_CHECK(fs.est_roofline_ns == -42.0);
+    }
+
+    ScheduleTree cand_algebra = tree;
+    const SubgraphCostBreakdown bd = evaluate_subgraph_cost_breakdown(
+        cand_algebra, dag, trace, sg, plan, cpu_hm, tuning.pruner, /*annotate_candidate=*/true);
+
+    ScheduleTree cand_hm_rf = tree;
+    double rf_hm_ns = 0.0;
+    evaluate_roofline_lower_bound(cand_hm_rf, dag, trace, sg, plan, cpu_hm, &rf_hm_ns, tuning.pruner);
+
+    ScheduleTree cand_legacy_rf = tree;
+    double rf_legacy_ns = 0.0;
+    evaluate_roofline_lower_bound(cand_legacy_rf, dag, trace, sg, plan, cpu_hw,
+                                  /*is_gpu=*/false, &rf_legacy_ns, cpu_hm.costs, tuning.pruner);
+
+    PGAS_CHECK(bd.roofline_ns > 0.0);
+    PGAS_CHECK(bd.roofline_ns == bd_ro.roofline_ns);
+    PGAS_CHECK(bd.roofline_ns == rf_hm_ns);
+    PGAS_CHECK(bd.roofline_ns == rf_legacy_ns);
+    for (size_t i = 0; i < cand_algebra.funcs.size(); ++i) {
+        PGAS_CHECK(cand_algebra.funcs[i].est_roofline_ns == cand_hm_rf.funcs[i].est_roofline_ns);
+        PGAS_CHECK(cand_algebra.funcs[i].est_roofline_ns == cand_legacy_rf.funcs[i].est_roofline_ns);
+    }
+
+    PGAS_CHECK(bd.per_func.size() == sg.func_indices.size());
+    StageCostTerms summed;
+    for (const StageCostTerms &st : bd.per_func) {
+        const auto feat = st.to_surrogate_features();
+        for (double v : feat) {
+            PGAS_CHECK(std::isfinite(v) && v >= 0.0);
+        }
+        summed += st;
+    }
+    const auto summed_feat = summed.to_surrogate_features();
+    const auto total_feat = bd.total.to_surrogate_features();
+    for (size_t k = 0; k < 6; ++k) {
+        PGAS_CHECK(std::abs(summed_feat[k] - total_feat[k]) <= 1e-9 * (std::max)(1.0, total_feat[k]));
+    }
+    PGAS_CHECK(total_feat[0] > 0.0 && total_feat[1] > 0.0 && total_feat[3] > 0.0);
+
+    // Verify `ScheduleEstimate` populates `FuncEstimate::cost_terms` consistently.
+    const ScheduleEstimate sched_est = estimate_schedule(dag, &trace, tree, cpu_hm, tuning, 0);
+    for (size_t pos = 0; pos < sg.func_indices.size(); ++pos) {
+        const FuncEstimate *fe = sched_est.find(sg.func_indices[pos]);
+        PGAS_CHECK(fe != nullptr);
+        PGAS_CHECK(fe->cost_terms.to_surrogate_features() == bd.per_func[pos].to_surrogate_features());
+    }
+    return true;
+}
+
+PGAS_TEST(footprint_invariance_under_loop_variable_renaming) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    Var x("x"), y("y"), c("c");
+
+    ImageParam in(Float(32), 3, "rn_in");
+    in.set_estimates({{0, 512}, {0, 512}, {0, 3}});
+    Func blur_x("rn_blur_x"), blur_y("rn_blur_y"), out("rn_out");
+    blur_x(x, y, c) = (in(clamp(x - 1, 0, 511), y, c) +
+                       in(clamp(x, 0, 511), y, c) +
+                       in(clamp(x + 1, 0, 511), y, c)) *
+                      0.333f;
+    blur_y(x, y, c) = (blur_x(x, clamp(y - 1, 0, 511), c) +
+                       blur_x(x, clamp(y, 0, 511), c) +
+                       blur_x(x, clamp(y + 1, 0, 511), c)) *
+                      0.333f;
+    out(x, y, c) = blur_y(x, y, c) * 2.0f;
+    out.set_estimates({{0, 512}, {0, 512}, {0, 3}});
+
+    Pipeline pipe(out);
+    const FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw);
+    PGAS_CHECK(!dag.subgraphs.empty());
+    const Subgraph &sg = dag.subgraphs[0];
+    const FuncNode *out_n = dag.find_node(out.name());
+    const FuncNode *bx_n = dag.find_node(blur_x.name());
+    const FuncNode *by_n = dag.find_node(blur_y.name());
+    PGAS_CHECK(out_n != nullptr && bx_n != nullptr && by_n != nullptr);
+    const std::string vx = out_n->root_bounds[0].var;
+    const std::string vy = out_n->root_bounds[1].var;
+    const std::string vc = out_n->root_bounds[2].var;
+
+    auto assert_plans_identical = [&](const ScheduleTree &a, const ScheduleTree &b) -> bool {
+        const SubgraphFootprintPlan pa = compute_subgraph_footprints(a, dag, TraceReport{}, sg, cpu_hw);
+        const SubgraphFootprintPlan pb = compute_subgraph_footprints(b, dag, TraceReport{}, sg, cpu_hw);
+        PGAS_CHECK(pa.by_func.size() == pb.by_func.size());
+        for (int f_idx : sg.func_indices) {
+            const PerFuncFootprint &fa = pa.by_func.at(f_idx);
+            const PerFuncFootprint &fb = pb.by_func.at(f_idx);
+            PGAS_CHECK(fa.alloc_bytes == fb.alloc_bytes);
+            PGAS_CHECK(fa.active_l1_bytes == fb.active_l1_bytes);
+            PGAS_CHECK(fa.recompute_rho == fb.recompute_rho);
+            PGAS_CHECK(fa.req_tx == fb.req_tx && fa.req_ty == fb.req_ty);
+            const FuncNode &fn = dag.nodes[static_cast<size_t>(f_idx)];
+            const FuncScheduleSpec *sa = a.spec_for(fn);
+            const FuncScheduleSpec *sb = b.spec_for(fn);
+            if (sa && sb && sa->placement == PlacementKind::ComputeRoot) {
+                const uint64_t trips_a = estimate_parallel_trips(fn, *sa, fa.tile_x, fa.tile_y, false);
+                const uint64_t trips_b = estimate_parallel_trips(fn, *sb, fb.tile_x, fb.tile_y, false);
+                PGAS_CHECK(trips_a == trips_b && trips_a > 1ULL);
+            }
+        }
+        return true;
+    };
+
+    // Case 1: 2D L2 tile + fused outer parallel loop + StoreAtComputeAt sliding window + inner subtile ComputeAt.
+    auto make_tiled_schedule = [&](const std::string &xo,
+                                   const std::string &xtile,
+                                   const std::string &xti,
+                                   const std::string &xi,
+                                   const std::string &yo,
+                                   const std::string &yi,
+                                   const std::string &par_grid,
+                                   bool with_reorder) {
+        ScheduleTree t = safe_root_schedule(dag, cpu_t, cpu_hw);
+        FuncScheduleSpec *os = t.find_func(out.name());
+        FuncScheduleSpec *bys = t.find_func(blur_y.name());
+        FuncScheduleSpec *bxs = t.find_func(blur_x.name());
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.splits = {
+            {vx, xo, xtile, 128, TailStrategy::ShiftInwards, false},
+            {xtile, xti, xi, 8, TailStrategy::ShiftInwards, false},
+            {vy, yo, yi, 32, TailStrategy::GuardWithIf, false},
+        };
+        if (with_reorder) {
+            ost.reorder_vars = {xi, xti, yi, vc, xo, yo};
+        }
+        ost.fuses = {{xo, yo, par_grid}};
+        ost.bindings = {
+            {xi, LoopAnnotation::Vectorize, false},
+            {par_grid, LoopAnnotation::Parallel, false},
+        };
+        os->tile_x = 128;
+        os->tile_y = 32;
+        os->stages = {ost};
+
+        bxs->placement = PlacementKind::StoreAtComputeAt;
+        bxs->store_at_func = out.name();
+        bxs->store_at_var = par_grid;
+        bxs->compute_at_func = out.name();
+        bxs->compute_at_var = yi;
+
+        bys->placement = PlacementKind::ComputeAt;
+        bys->compute_at_func = out.name();
+        bys->compute_at_var = xti;
+        bys->memory_type = MemoryType::Auto;
+        return t;
+    };
+
+    const ScheduleTree pg_named = make_tiled_schedule(
+        "pg_xo", "pg_xtile", "pg_xti", "pg_xi", "pg_yo", "pg_yi", "pg_tile", /*with_reorder=*/true);
+    const ScheduleTree user_named = make_tiled_schedule(
+        "u_col", "u_sub_w", "u_strip", "u_lane", "u_band", "u_scan", "u_outer_grid", /*with_reorder=*/true);
+    PGAS_CHECK(assert_plans_identical(pg_named, user_named));
+
+    // Also verify empty `reorder_vars` path (`simulate_stage_loops` order without `reorder_vars`).
+    const ScheduleTree pg_no_reorder = make_tiled_schedule(
+        "pg_xo", "pg_xtile", "pg_xti", "pg_xi", "pg_yo", "pg_yi", "pg_fused", /*with_reorder=*/false);
+    const ScheduleTree user_no_reorder = make_tiled_schedule(
+        "u_col", "u_sub_w", "u_strip", "u_lane", "u_band", "u_scan", "u_outer_grid", /*with_reorder=*/false);
+    PGAS_CHECK(assert_plans_identical(pg_no_reorder, user_no_reorder));
+
+    // Case 2: 1D vector-strip inner subtile `ComputeAt` (`pg_xo` vs `u_strip` with `MemoryType::Auto`
+    // and multi-row stencil `blur_x` so `alloc_y > 1` tests inner-subtile `active_l1_bytes == alloc_bytes`).
+    auto make_subtile_schedule = [&](const std::string &xo,
+                                     const std::string &xi,
+                                     const std::string &yo,
+                                     const std::string &yi,
+                                     const std::string &fused_par) {
+        ScheduleTree t = safe_root_schedule(dag, cpu_t, cpu_hw);
+        FuncScheduleSpec *os = t.find_func(out.name());
+        FuncScheduleSpec *bys = t.find_func(blur_y.name());
+        FuncScheduleSpec *bxs = t.find_func(blur_x.name());
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.splits = {
+            {vx, xo, xi, 8, TailStrategy::ShiftInwards, false},
+            {vy, yo, yi, 32, TailStrategy::GuardWithIf, false},
+        };
+        ost.reorder_vars = {xi, xo, yi, yo, vc};
+        ost.fuses = {{yo, vc, fused_par}};
+        ost.bindings = {
+            {xi, LoopAnnotation::Vectorize, false},
+            {fused_par, LoopAnnotation::Parallel, false},
+        };
+        os->tile_x = 8;
+        os->tile_y = 32;
+        os->stages = {ost};
+
+        bys->placement = PlacementKind::ComputeInline;
+        bys->stages.clear();
+
+        bxs->placement = PlacementKind::ComputeAt;
+        bxs->compute_at_func = out.name();
+        bxs->compute_at_var = xo;
+        bxs->memory_type = MemoryType::Auto;
+        return t;
+    };
+
+    const ScheduleTree sub_pg = make_subtile_schedule("pg_xo", "pg_xi", "pg_yo", "pg_yi", "pg_fused");
+    const ScheduleTree sub_user = make_subtile_schedule("u_strip", "u_vec", "u_col", "u_row", "u_outer_grid");
+    PGAS_CHECK(assert_plans_identical(sub_pg, sub_user));
+    const SubgraphFootprintPlan sub_plan = compute_subgraph_footprints(sub_user, dag, TraceReport{}, sg, cpu_hw);
+    const PerFuncFootprint &bx_fp = sub_plan.by_func.at(bx_n->topo_index);
+    PGAS_CHECK(bx_fp.alloc_bytes > 0 && bx_fp.active_l1_bytes == bx_fp.alloc_bytes);
     return true;
 }
 

@@ -4,6 +4,7 @@
 #include "hardware/Model.h"
 #include "synthesis/Synthesis.h"
 #include "synthesis/TensorTiler.h"
+#include "synthesis/Tiling.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -237,10 +238,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
         is_root && has_parallelism_deficit &&
         assoc.associative && assoc.all_binary_self_update &&
         outer_rv.extent_est >= 16) {
-        const int num_slices = clamp_int(cpu_cfg.rfactor_split, 2, 16);
-        const int chunk = clamp_int(
-            static_cast<int>((outer_rv.extent_est + num_slices - 1) / num_slices),
-            2, static_cast<int>(outer_rv.extent_est));
+        const int chunk = compute_rfactor_chunk(outer_rv.extent_est, cpu_cfg.rfactor_split, 2, 16);
         enable_rfactor(st, outer_rv.var, chunk, /*vectorize_intermediate=*/false, used_vars);
         if (!dims.pure_dims.empty() && eff_threads > 1 && dims.pure_dims.back().extent_est >= 4) {
             st.bindings.push_back({dims.pure_dims.back().var, LoopAnnotation::Parallel, false});
@@ -347,14 +345,7 @@ bool try_schedule_cpu_rfactor_reduction(StageScheduleSpec &st,
                                         int eff_threads,
                                         bool has_parallelism_deficit,
                                         std::set<std::string> &used_vars) {
-    size_t best_rf_idx = dims.rvars.size() - 1;
-    if (assoc.commutative) {
-        for (size_t ri = 0; ri < dims.rvars.size(); ++ri) {
-            if (dims.rvars[ri].extent_est > dims.rvars[best_rf_idx].extent_est) {
-                best_rf_idx = ri;
-            }
-        }
-    }
+    const size_t best_rf_idx = select_dominant_rvar_index(dims, assoc.commutative);
     const DimBound &target_rv = dims.rvars[best_rf_idx];
     const bool can_rfactor = assoc.associative && assoc.all_binary_self_update &&
                              target_rv.extent_est >= 8 && has_parallelism_deficit;
@@ -363,22 +354,9 @@ bool try_schedule_cpu_rfactor_reduction(StageScheduleSpec &st,
     }
 
     const bool vec_intm = dims.pure_dims.empty();
-    int chunk = 2;
-    if (vec_intm) {
-        const int slices = clamp_int(cpu_cfg.rfactor_split > 1 ? cpu_cfg.rfactor_split : natural_v,
-                                     2, static_cast<int>((std::min)(target_rv.extent_est, int64_t{32})));
-        chunk = clamp_int(
-            static_cast<int>((target_rv.extent_est + slices - 1) / slices),
-            1, static_cast<int>(target_rv.extent_est));
-        if (chunk < 2 && target_rv.extent_est >= 4) {
-            chunk = 2;
-        }
-    } else {
-        const int slices = clamp_int(cpu_cfg.rfactor_split > 1 ? cpu_cfg.rfactor_split : eff_threads, 2, 32);
-        chunk = clamp_int(
-            static_cast<int>((target_rv.extent_est + slices - 1) / slices),
-            2, static_cast<int>(target_rv.extent_est));
-    }
+    const int req_slices = cpu_cfg.rfactor_split > 1 ? cpu_cfg.rfactor_split :
+                                                       (vec_intm ? natural_v : eff_threads);
+    const int chunk = compute_rfactor_chunk(target_rv.extent_est, req_slices, vec_intm ? 1 : 2, 32);
 
     enable_rfactor(st, target_rv.var, chunk, /*vectorize_intermediate=*/vec_intm, used_vars);
 
@@ -506,7 +484,7 @@ CPUReductionPureSplits split_cpu_reduction_pure_axes(StageScheduleSpec &st,
         ps.xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         ps.xi_var = make_unique_var("pg_xi", used_vars);
         if (ps.use_outer_2d_tile_x) {
-            const int tx_l2 = ((cpu_cfg.tile_x + ps.v_lanes - 1) / ps.v_lanes) * ps.v_lanes;
+            const int tx_l2 = align_up_quantum(cpu_cfg.tile_x, ps.v_lanes);
             std::string xtile = make_unique_var("pg_xtile", used_vars);
             ps.xti_var = make_unique_var("pg_xti", used_vars);
             st.splits.push_back({dx.var, ps.xo_var, xtile, tx_l2, TailStrategy::GuardWithIf, false});
@@ -589,8 +567,7 @@ void partition_cpu_reduction_rvars(StageScheduleSpec &st,
                                    std::vector<std::string> &inner_rvar_loops,
                                    std::vector<std::string> &outer_rvar_loops) {
     const DimBound &dx = dims.pure_dims[ax.vec_dim_idx];
-    const int mux_fold_div = (std::max)(1, sa ? sa->rvar_mux_branch_factor : 1);
-    const int64_t stage_alu_ops = (std::max)(int64_t{1}, ((sa ? sa->ops.total_alu_ops() : int64_t{4}) + mux_fold_div - 1) / mux_fold_div);
+    const int64_t stage_alu_ops = effective_rvar_stage_alu_ops(sa);
     const uint64_t l1_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
                                   hw.cache_hierarchy.l1d_bytes_per_core :
                                   32768ULL;
@@ -617,16 +594,11 @@ void partition_cpu_reduction_rvars(StageScheduleSpec &st,
         const int max_rv_ext = commute_x_inside_rvars ?
                                    gtune.small_rvar_unroll_product_cap :
                                    gtune.small_rvar_unroll_max_extent;
-        if (rv.is_constant && rv.extent_est >= 2 && rv.extent_est <= max_rv_ext &&
-            unrolled_rvar_product * rv.extent_est <= gtune.small_rvar_unroll_product_cap &&
-            static_cast<int64_t>(unrolled_rvar_product) * rv.extent_est * stage_alu_ops <=
-                gtune.max_unrolled_rvar_ast_ops) {
-            const int rf = static_cast<int>(rv.extent_est);
-            const auto [ro, ri] = split_and_unroll(st, rv.var, rf, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
-            inner_rvar_loops.push_back(ri);
-            inner_rvar_loops.push_back(ro);
-            unrolled_rvar_product *= rf;
-        } else if (r == 0 && rv.extent_est >= 16 && cpu_cfg.unroll_x > 1 && unrolled_rvar_product == 1) {
+        if (try_unroll_constant_rvar(st, rv, max_rv_ext, stage_alu_ops, gtune,
+                                     unrolled_rvar_product, inner_rvar_loops, used_vars)) {
+            continue;
+        }
+        if (r == 0 && rv.extent_est >= 16 && cpu_cfg.unroll_x > 1 && unrolled_rvar_product == 1) {
             const auto [ro, ri] = split_and_unroll(st, rv.var, 2, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
             inner_rvar_loops.push_back(ri);
             inner_rvar_loops.push_back(ro);
@@ -763,7 +735,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
                                            const AssocCheckInfo &assoc,
                                            const CPUCandidateConfig &cpu_cfg,
                                            const Target &target,
-                                           const HardwareProfile &hw,
+                                           const HardwareModel &hw_model,
                                            const GrammarConfig &gtune,
                                            int natural_v,
                                            int eff_threads,
@@ -783,15 +755,14 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         (!node.is_output || (sa && sa->reuse_lane_dim == 0)) &&
         apply_cpu_nd_channel_first_tiling(
-            spec, st, node, dims, /*is_update_stage=*/true, target, hw, cpu_cfg, gtune, used_vars)) {
+            spec, st, node, dims, /*is_update_stage=*/true, target, hw_model, cpu_cfg, gtune, used_vars)) {
         return;
     }
 
     // Bound 2D/3D FMA register accumulator product `ux * uy * uc <= floor(register_accum_utilization_cap * R_vec)`.
-    const int max_acc_regs = cpu_acc_reg_cap(hw, gtune);
-    const int64_t rdom_total = compute_rdom_total_extent(dims);
+    const int max_acc_regs = stage_register_accumulator_cap(hw_model, gtune);
     const bool expose_outer_rvar =
-        ((sa && sa->has_rvar_bound_producer && rdom_total >= 8) || cpu_cfg.rvar_chunk > 0);
+        should_expose_outer_rvar_staging(sa, dims, cpu_cfg.rvar_chunk);
     const int rvar_chunk = cpu_cfg.rvar_chunk > 0 ? cpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
 
     const CPUReductionAxes ax = select_cpu_reduction_pure_axes(node, dims, sa, cpu_cfg, gtune, natural_v);
@@ -802,8 +773,8 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     std::vector<std::string> inner_rvar_loops;
     std::vector<std::string> outer_rvar_loops;
     partition_cpu_reduction_rvars(
-        st, dims, sa, ax, ps, expose_outer_rvar, rvar_chunk, hw, cpu_cfg, gtune, used_vars,
-        commute_x_inside_rvars, inner_rvar_loops, outer_rvar_loops);
+        st, dims, sa, ax, ps, expose_outer_rvar, rvar_chunk, hw_model.raw_profile,
+        cpu_cfg, gtune, used_vars, commute_x_inside_rvars, inner_rvar_loops, outer_rvar_loops);
 
     order_and_parallelize_cpu_reduction(
         st, dims, ax, ps, is_root, commute_x_inside_rvars, inner_rvar_loops, outer_rvar_loops,
@@ -823,31 +794,19 @@ void apply_cpu_update_stage(StageScheduleSpec &st,
                             bool is_scatter,
                             const CPUCandidateConfig &cpu_cfg,
                             const Target &target,
-                            const HardwareProfile &hw,
+                            const HardwareModel &hw_model,
                             const GrammarConfig &gtune,
                             int natural_v,
                             int eff_threads,
                             std::set<std::string> &used_vars) {
-    const bool all_static =
-        !node.root_bounds.empty() &&
-        std::all_of(node.root_bounds.begin(), node.root_bounds.end(),
-                    [](const DimBound &db) { return db.is_constant; }) &&
-        std::all_of(node.stages.begin(), node.stages.end(), [](const StageAnalysis &s) {
-            return std::all_of(s.rvars.begin(), s.rvars.end(),
-                               [](const DimBound &rv) { return rv.is_constant; });
-        });
-    if (all_static && spec.placement == PlacementKind::ComputeRoot && eff_threads > 1) {
+    if (has_all_static_bounds(node) && spec.placement == PlacementKind::ComputeRoot && eff_threads > 1) {
         const int64_t tot_ops = total_node_work_ops(node);
-        if (tot_ops < gtune.min_parallel_work_ops && node.estimated_root_bytes < 65536) {
-            TuningConfig model_tuning;
-            model_tuning.grammar = gtune;
-            const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
-            if (!hw_model.costs.parallel_payoff_positive(
-                    eff_threads, tot_ops, (std::max)(int64_t{0}, node.estimated_root_bytes) * 2)) {
-                eff_threads = 1;
-                if (is_directive_allowed(gtune, ScheduleDirective::NeverPartitionAll)) {
-                    spec.never_partition_all = true;
-                }
+        if (tot_ops < gtune.min_parallel_work_ops && node.estimated_root_bytes < 65536 &&
+            !hw_model.costs.parallel_payoff_positive(
+                eff_threads, tot_ops, (std::max)(int64_t{0}, node.estimated_root_bytes) * 2)) {
+            eff_threads = 1;
+            if (is_directive_allowed(gtune, ScheduleDirective::NeverPartitionAll)) {
+                spec.never_partition_all = true;
             }
         }
     }
@@ -855,17 +814,17 @@ void apply_cpu_update_stage(StageScheduleSpec &st,
         apply_cpu_pure_update_stage(st, spec, node, dims, sa, gtune, natural_v, eff_threads, used_vars);
     } else if (is_seq_recurrence) {
         apply_cpu_sequential_recurrence_stage(
-            st, spec, node, dims, cpu_cfg, hw, natural_v, eff_threads, used_vars);
+            st, spec, node, dims, cpu_cfg, hw_model.raw_profile, natural_v, eff_threads, used_vars);
     } else {
         const int reg_unroll_cap = max_live_ssa_unroll(
-            node, stage_index, hw, /*is_gpu=*/false, gtune.register_accum_utilization_cap);
+            node, stage_index, hw_model, gtune.register_accum_utilization_cap);
         const bool deficit = has_cpu_parallelism_deficit(dims, is_scatter, natural_v, eff_threads);
         if (is_scatter) {
             apply_cpu_scatter_update_stage(
                 st, spec, node, dims, assoc, cpu_cfg, eff_threads, reg_unroll_cap, deficit, used_vars);
         } else {
             apply_cpu_associative_reduction_stage(
-                st, spec, node, dims, sa, assoc, cpu_cfg, target, hw, gtune, natural_v, eff_threads, deficit, used_vars);
+                st, spec, node, dims, sa, assoc, cpu_cfg, target, hw_model, gtune, natural_v, eff_threads, deficit, used_vars);
         }
     }
 }

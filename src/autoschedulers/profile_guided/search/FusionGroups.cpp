@@ -4,13 +4,13 @@
 #include "hardware/Calibration.h"
 #include "hardware/Model.h"
 #include "runner/Dispatch.h"
+#include "schedule/RealizationTree.h"
 #include "util/FnvHash.h"
 
 #include <algorithm>
 #include <cmath>
-#include <functional>
 #include <limits>
-#include <set>
+#include <type_traits>
 #include <unordered_set>
 
 namespace Halide {
@@ -19,77 +19,54 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 std::vector<int> group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree) {
-    const int n = static_cast<int>(dag.nodes.size());
-    std::vector<int> sink(n, -2);
-    std::function<int(int, int)> resolve = [&](int i, int depth) -> int {
-        if (sink[i] != -2) {
-            return sink[i];
-        }
-        const FuncNode &node = dag.nodes[i];
-        const FuncScheduleSpec *spec = tree.find_func(node.name);
-        int s = i;
-        if (node.is_output || node.is_extern || spec == nullptr) {
-            s = (spec == nullptr && node.is_wrapper && node.producers.empty()) ? kInlinedIntoGroups : i;
-        } else if (spec->placement == PlacementKind::ComputeInline) {
-            s = kInlinedIntoGroups;
-        } else if (spec->placement == PlacementKind::ComputeAt ||
-                   spec->placement == PlacementKind::StoreAtComputeAt) {
-            const FuncNode *host = dag.find_node(spec->compute_at_func);
-            if (host != nullptr && depth < n) {
-                s = resolve(host->topo_index, depth + 1);
-            }
-        }
-        sink[i] = s;
-        return s;
-    };
-    for (int i = 0; i < n; ++i) {
-        resolve(i, 0);
+    std::vector<FuncId> sinks = resolve_canonical_group_sinks(dag, tree);
+    if constexpr (std::is_same_v<FuncId, int>) {
+        return sinks;
+    } else {
+        return std::vector<int>(sinks.begin(), sinks.end());
     }
-    return sink;
 }
 
 std::vector<Subgraph> partition_into_groups(const FuncGraphInfo &dag, const ScheduleTree &tree) {
-    const std::vector<int> sink = group_sinks(dag, tree);
+    const std::vector<FuncId> sink = resolve_canonical_group_sinks(dag, tree);
+    const size_t n = dag.nodes.size();
     std::vector<Subgraph> groups;
-    for (int s = 0; s < static_cast<int>(dag.nodes.size()); ++s) {
-        if (sink[s] != s) {
+    for (FuncId s = 0; static_cast<size_t>(s) < n; ++s) {
+        if (sink[static_cast<size_t>(s)] != s) {
             continue;
         }
         Subgraph g;
         g.id = static_cast<int>(groups.size());
         g.root_cut_func_indices.push_back(s);
-        std::set<int> funcs;
-        std::set<int> externals;
-        std::vector<int> stack;
-        for (int i = 0; i < static_cast<int>(dag.nodes.size()); ++i) {
-            if (sink[i] == s) {
-                funcs.insert(i);
+        FuncBitSet funcs(n);
+        FuncBitSet externals(n);
+        detail::SmallFuncIdStack stack;
+        for (FuncId i = 0; static_cast<size_t>(i) < n; ++i) {
+            if (sink[static_cast<size_t>(i)] == s) {
+                funcs.set(i);
                 stack.push_back(i);
             }
         }
         while (!stack.empty()) {
-            const int i = stack.back();
-            stack.pop_back();
-            for (const std::string &pname : dag.nodes[i].producers) {
-                const FuncNode *p = dag.find_node(pname);
-                if (p == nullptr) {
-                    continue;
-                }
-                const int pi = p->topo_index;
-                if (sink[pi] == s) {
-                    continue;
-                }
-                if (sink[pi] == kInlinedIntoGroups) {
-                    if (funcs.insert(pi).second) {
-                        stack.push_back(pi);
+            const FuncId i = stack.pop_back();
+            detail::for_each_direct_producer_id(
+                dag, dag.nodes[static_cast<size_t>(i)], [&](FuncId pi) {
+                    const FuncId psink = sink[static_cast<size_t>(pi)];
+                    if (psink == s) {
+                        return;
                     }
-                } else {
-                    externals.insert(sink[pi]);
-                }
-            }
+                    if (psink == kInlinedGroupSink) {
+                        if (!funcs.test(pi)) {
+                            funcs.set(pi);
+                            stack.push_back(pi);
+                        }
+                    } else if (psink >= 0) {
+                        externals.set(psink);
+                    }
+                });
         }
-        g.func_indices.assign(funcs.begin(), funcs.end());
-        g.external_producer_indices.assign(externals.begin(), externals.end());
+        funcs.for_each([&](FuncId id) { g.func_indices.push_back(id); });
+        externals.for_each([&](FuncId id) { g.external_producer_indices.push_back(id); });
         groups.push_back(std::move(g));
     }
     return groups;
@@ -97,7 +74,7 @@ std::vector<Subgraph> partition_into_groups(const FuncGraphInfo &dag, const Sche
 
 int64_t intermediate_sink_bytes(const FuncGraphInfo &dag, const ScheduleTree &tree, int sink_index) {
     const FuncNode &sink = dag.nodes[sink_index];
-    const FuncScheduleSpec *spec = tree.find_func(sink.name);
+    const FuncScheduleSpec *spec = tree.spec_for(sink);
     if (sink.is_output || spec == nullptr) {
         return 0;
     }
@@ -181,15 +158,16 @@ bool measure_group_profile_metrics(const Pipeline &pipeline,
         double work_sum = 0.0;
         std::vector<std::pair<int, double>> active_members;
         for (int f_idx : g.func_indices) {
-            if (f_idx < 0 || f_idx >= static_cast<int>(dag.nodes.size())) {
+            const FuncNode *fnode = dag.node_at(f_idx);
+            if (fnode == nullptr) {
                 continue;
             }
-            const FuncScheduleSpec *fs = tree.find_func(dag.nodes[f_idx].name);
+            const FuncScheduleSpec *fs = tree.spec_for(*fnode);
             if (fs && fs->placement == PlacementKind::ComputeInline) {
                 continue;
             }
             const double w =
-                (std::max)(1.0, static_cast<double>(total_node_work_ops(dag.nodes[f_idx])));
+                (std::max)(1.0, static_cast<double>(total_node_work_ops(*fnode)));
             active_members.emplace_back(f_idx, w);
             work_sum += w;
         }
@@ -294,10 +272,12 @@ uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
     hasher.mix_u64(static_cast<uint64_t>(group.func_indices.size()));
     for (int f_idx : group.func_indices) {
         hasher.mix_i64(f_idx);
-        if (f_idx >= 0 && static_cast<size_t>(f_idx) < dag.nodes.size()) {
-            group_names.insert(dag.nodes[static_cast<size_t>(f_idx)].name);
-        }
-        if (f_idx >= 0 && static_cast<size_t>(f_idx) < tree.funcs.size()) {
+        if (const FuncNode *fnode = dag.node_at(f_idx)) {
+            group_names.insert(fnode->name);
+            if (const FuncScheduleSpec *fs = tree.spec_for(*fnode)) {
+                hasher.mix_u64(single_func_spec_hash(*fs));
+            }
+        } else if (f_idx >= 0 && static_cast<size_t>(f_idx) < tree.funcs.size()) {
             hasher.mix_u64(single_func_spec_hash(tree.funcs[static_cast<size_t>(f_idx)]));
         }
     }
@@ -312,10 +292,16 @@ uint64_t compute_fusion_group_hash(const FuncGraphInfo &dag,
     hasher.mix_u64(static_cast<uint64_t>(group.external_producer_indices.size()));
     for (int ext_idx : group.external_producer_indices) {
         hasher.mix_i64(ext_idx);
-        if (ext_idx < 0 || static_cast<size_t>(ext_idx) >= tree.funcs.size()) {
+        const FuncNode *ext_node = dag.node_at(ext_idx);
+        const FuncScheduleSpec *ext_spec =
+            ext_node != nullptr ? tree.spec_for(*ext_node) :
+                                  (ext_idx >= 0 && static_cast<size_t>(ext_idx) < tree.funcs.size() ?
+                                       &tree.funcs[static_cast<size_t>(ext_idx)] :
+                                       nullptr);
+        if (ext_spec == nullptr) {
             continue;
         }
-        for (const StagingSpec &vn : tree.funcs[static_cast<size_t>(ext_idx)].stagings) {
+        for (const StagingSpec &vn : ext_spec->stagings) {
             bool targets_group = group_names.count(vn.effective_anchor_func()) > 0;
             if (!targets_group) {
                 for (const std::string &cn : vn.consumer_funcs) {
@@ -349,9 +335,11 @@ GroupEvaluator::GroupEvaluator(const Pipeline &pipeline,
                                const FuncGraphInfo &dag,
                                const Target &target,
                                const HardwareModel &hw_model,
-                               const Options &options)
+                               const Options &options,
+                               SurrogateModel *surrogate,
+                               const TraceReport *trace)
     : pipeline_(pipeline), dag_(dag), target_(target), hw_model_(hw_model),
-      group_options_(with_screen_timing(options)) {
+      group_options_(with_screen_timing(options)), surrogate_(surrogate), trace_(trace) {
 }
 
 std::vector<CostEvaluation> GroupEvaluator::evaluate_batch(
@@ -364,6 +352,8 @@ std::vector<CostEvaluation> GroupEvaluator::evaluate_batch(
         return results;
     }
 
+    TraceReport empty_trace;
+    const TraceReport &trace_ref = trace_ != nullptr ? *trace_ : empty_trace;
     const double alloc_ns_per_b = hw_model_.costs.alloc_ns_per_byte;
     const double gpu_launch_ns = hw_model_.caps.is_gpu ? hw_model_.costs.launch_or_barrier_ns : 0.0;
 
@@ -398,7 +388,12 @@ std::vector<CostEvaluation> GroupEvaluator::evaluate_batch(
             entry.succeeded = ok;
             entry.wall_ns = ok ? r[0].wall_time_ns : 0.0;
             cache_[gh] = entry;
-            if (ok) {
+            if (entry.succeeded && entry.wall_ns > 0.0) {
+                if (surrogate_ != nullptr) {
+                    surrogate_->record_subgraph_wall_observation(
+                        cand, dag_, trace_ref, gdag.subgraphs[0], hw_model_,
+                        group_options_.tuning.pruner, entry.wall_ns);
+                }
                 results[ci] = {true, entry.wall_ns};
             }
             continue;
@@ -455,6 +450,11 @@ std::vector<CostEvaluation> GroupEvaluator::evaluate_batch(
                 if (!gr.empty() && is_valid_wall(gr[0])) {
                     entry.succeeded = true;
                     entry.wall_ns = gr[0].wall_time_ns;
+                }
+                if (entry.succeeded && entry.wall_ns > 0.0 && surrogate_ != nullptr) {
+                    surrogate_->record_subgraph_wall_observation(
+                        cand, dag_, trace_ref, gdag.subgraphs[gi], hw_model_,
+                        group_options_.tuning.pruner, entry.wall_ns);
                 }
                 it = cache_.emplace(gh, entry).first;
             }

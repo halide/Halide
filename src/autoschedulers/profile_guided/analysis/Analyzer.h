@@ -5,6 +5,7 @@
 #include "HalidePlugin.h"
 #include "analysis/Algebra.h"
 #include "hardware/Profile.h"
+#include "util/FuncBitSet.h"
 
 #include <cstdint>
 #include <map>
@@ -40,6 +41,8 @@ struct DimBound {
 };
 
 struct EdgeFootprint {
+    FuncId producer_idx = kInvalidFuncId;
+    FuncId consumer_idx = kInvalidFuncId;
     std::string producer_name;
     std::string consumer_name;
     int consumer_stage = 0;
@@ -129,6 +132,8 @@ struct FuncNode {
     std::vector<StageAnalysis> stages;
     std::vector<std::string> producers;
     std::vector<std::string> consumers;
+    std::vector<FuncId> producer_indices;
+    std::vector<FuncId> consumer_indices;
     std::vector<EdgeFootprint> incoming_edges;
 
     bool is_structural_cut = false;
@@ -161,6 +166,14 @@ struct Subgraph {
     std::vector<int> func_indices;           // Indices into FuncGraphInfo::nodes in topological order
     std::vector<int> root_cut_func_indices;  // Sink structural-cut / output Func indices
     std::vector<int> external_producer_indices;
+
+    FuncBitSet member_mask() const {
+        FuncBitSet mask;
+        for (int idx : func_indices) {
+            mask.set(idx);
+        }
+        return mask;
+    }
 };
 
 // Memo of direct producer-footprint queries (`Internal::box_required` + `simplify`, the dominant
@@ -181,15 +194,46 @@ struct FuncGraphInfo {
     std::set<std::pair<std::string, int>> structural_buffer_dims;
     std::shared_ptr<BoxQueryCache> box_cache = std::make_shared<BoxQueryCache>();
 
+    FuncId find_node_index(const std::string &name) const {
+        if (auto it = name_to_index.find(name); it != name_to_index.end()) {
+            const int idx = it->second;
+            if (idx >= 0 && static_cast<size_t>(idx) < nodes.size()) {
+                return static_cast<FuncId>(idx);
+            }
+        }
+        if (name_to_index.size() < nodes.size() && !name.empty()) {
+            for (size_t i = 0; i < nodes.size(); ++i) {
+                if (nodes[i].name == name) {
+                    return static_cast<FuncId>(i);
+                }
+            }
+        }
+        return kInvalidFuncId;
+    }
+
+    const FuncNode *node_at(FuncId id) const {
+        return (id >= 0 && static_cast<size_t>(id) < nodes.size()) ?
+                   &nodes[static_cast<size_t>(id)] :
+                   nullptr;
+    }
+
+    FuncNode *node_at(FuncId id) {
+        return (id >= 0 && static_cast<size_t>(id) < nodes.size()) ?
+                   &nodes[static_cast<size_t>(id)] :
+                   nullptr;
+    }
+
     const FuncNode *find_node(const std::string &name) const {
-        auto it = name_to_index.find(name);
-        return it == name_to_index.end() ? nullptr : &nodes[it->second];
+        return node_at(find_node_index(name));
     }
 
     FuncNode *find_node(const std::string &name) {
-        auto it = name_to_index.find(name);
-        return it == name_to_index.end() ? nullptr : &nodes[it->second];
+        return node_at(find_node_index(name));
     }
+
+    // Populates `name_to_index`, `topo_index`, ascending `producer_indices` / `consumer_indices`,
+    // and `EdgeFootprint::{producer_idx, consumer_idx}` across `nodes` (idempotent).
+    void rebuild_index_links();
 };
 
 // Target- and hardware-independent static program analysis (Layer 1).

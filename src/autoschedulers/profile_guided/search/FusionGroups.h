@@ -12,6 +12,7 @@
 #include "runner/Runner.h"
 #include "schedule/Schedule.h"
 #include "search/Diagnostics.h"
+#include "search/Surrogate.h"
 
 #include <cstdint>
 #include <map>
@@ -76,7 +77,9 @@ public:
                    const FuncGraphInfo &dag,
                    const Target &target,
                    const HardwareModel &hw_model,
-                   const Options &options);
+                   const Options &options,
+                   SurrogateModel *surrogate = nullptr,
+                   const TraceReport *trace = nullptr);
 
     // Returns one estimate per candidate: the sum of its groups' isolated times plus intermediate
     // allocation cost (and launch cost per extra group on GPU), timing only uncached groups.
@@ -106,6 +109,8 @@ private:
     const Target &target_;
     const HardwareModel &hw_model_;
     Options group_options_;
+    SurrogateModel *surrogate_ = nullptr;
+    const TraceReport *trace_ = nullptr;
     std::unordered_map<uint64_t, CachedGroupEntry> cache_;
     int cache_hits_ = 0;
     int cache_misses_ = 0;

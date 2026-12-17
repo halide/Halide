@@ -854,4 +854,271 @@ PGAS_TEST(algebra_reuse_decoupling_injective_scatter_and_host_only_fp64) {
     return true;
 }
 
+PGAS_TEST(func_bitset_inline_overflow_algebra_and_scans) {
+    FuncBitSet empty_bs;
+    PGAS_CHECK(empty_bs.empty() && !empty_bs.any() && empty_bs.count() == 0);
+    empty_bs.set(-1);
+    empty_bs.reset(-7);
+    PGAS_CHECK(!empty_bs.test(-1) && !empty_bs.test(0) && !empty_bs.test(700) && empty_bs.empty());
+
+    // Inline storage boundary bits (`<= 576` bits: 0, 63, 64, 534, 575).
+    FuncBitSet inline_bs;
+    const std::vector<FuncId> inline_ids = {0, 63, 64, 534, 575};
+    for (FuncId id : inline_ids) {
+        inline_bs.set(id);
+    }
+    PGAS_CHECK(inline_bs.any() && !inline_bs.empty() && inline_bs.count() == inline_ids.size());
+    for (FuncId id : inline_ids) {
+        PGAS_CHECK(inline_bs.test(id));
+    }
+    PGAS_CHECK(!inline_bs.test(1) && !inline_bs.test(62) && !inline_bs.test(574) && !inline_bs.test(576));
+
+    std::vector<FuncId> asc;
+    inline_bs.for_each([&](FuncId id) { asc.push_back(id); });
+    PGAS_CHECK(asc == inline_ids);
+
+    std::vector<FuncId> desc;
+    inline_bs.for_each_reverse([&](FuncId id) { desc.push_back(id); });
+    const std::vector<FuncId> expected_desc(inline_ids.rbegin(), inline_ids.rend());
+    PGAS_CHECK(desc == expected_desc);
+
+    // Dynamic overflow (`> 576` bits), set algebra (`|=`, `&=`, `-=`), and trailing-zero equality.
+    FuncBitSet over_bs(600);
+    over_bs.set(64);
+    over_bs.set(576);
+    over_bs.set(700);
+    PGAS_CHECK(over_bs.count() == 3 && over_bs.test(576) && over_bs.test(700));
+
+    FuncBitSet union_bs = inline_bs;
+    union_bs |= over_bs;
+    PGAS_CHECK(union_bs.count() == 7 && union_bs.test(0) && union_bs.test(575) &&
+               union_bs.test(576) && union_bs.test(700));
+
+    FuncBitSet inter_bs = inline_bs;
+    inter_bs &= over_bs;
+    PGAS_CHECK(inter_bs.count() == 1 && inter_bs.test(64) && !inter_bs.test(700));
+
+    FuncBitSet diff_bs = union_bs;
+    diff_bs -= over_bs;
+    PGAS_CHECK(diff_bs.count() == 4 && !diff_bs.test(64) && !diff_bs.test(576) && !diff_bs.test(700));
+
+    // Resetting dynamic overflow bits preserves logical equality with inline-only bitsets.
+    FuncBitSet trimmed = union_bs;
+    trimmed.reset(576);
+    trimmed.reset(700);
+    PGAS_CHECK(trimmed == inline_bs);
+
+    FuncBitSet all_576 = FuncBitSet::all(576);
+    FuncBitSet all_600 = FuncBitSet::all(600);
+    PGAS_CHECK(all_576.count() == 576 && all_576.test(0) && all_576.test(575) && !all_576.test(576));
+    PGAS_CHECK(all_600.count() == 600 && all_600.test(599) && !all_600.test(600));
+
+    // Early-stop `bool` return on forward and reverse bit-scans.
+    std::vector<FuncId> stopped_fwd;
+    union_bs.for_each([&](FuncId id) -> bool {
+        stopped_fwd.push_back(id);
+        return id < 534;
+    });
+    PGAS_CHECK((stopped_fwd == std::vector<FuncId>{0, 63, 64, 534}));
+
+    std::vector<FuncId> stopped_rev;
+    union_bs.for_each_reverse([&](FuncId id) -> bool {
+        stopped_rev.push_back(id);
+        return id > 534;
+    });
+    PGAS_CHECK((stopped_rev == std::vector<FuncId>{700, 576, 575, 534}));
+    return true;
+}
+
+PGAS_TEST(resolved_graph_indices_and_cone_combinators) {
+    Var x("x"), y("y");
+    ImageParam ext_in(Float(32), 2, "cone_ext_in");
+    ext_in.set_estimates({{0, 64}, {0, 64}});
+
+    Func f0("cone_f0"), f1("cone_f1"), f2("cone_f2"), f3("cone_f3"), out("cone_out");
+    f0(x, y) = ext_in(clamp(x, 0, 63), clamp(y, 0, 63)) + 1.0f;
+    f1(x, y) = f0(x, y) * 2.0f;
+    f2(x, y) = f0(x + 1, y) * 3.0f;
+    f3(x, y) = f2(x, y) + f1(x, y);  // Intentionally calls `f2` before `f1`
+    out(x, y) = f3(x, y) * 0.5f;
+    out.set_estimates({{0, 64}, {0, 64}});
+
+    Pipeline p(out);
+    FuncGraphInfo dag = analyze_program_graph(p);
+    const FuncId i0 = dag.find_node_index(f0.name());
+    const FuncId i1 = dag.find_node_index(f1.name());
+    const FuncId i2 = dag.find_node_index(f2.name());
+    const FuncId i3 = dag.find_node_index(f3.name());
+    const FuncId io = dag.find_node_index(out.name());
+    PGAS_CHECK(i0 >= 0 && i1 >= 0 && i2 >= 0 && i3 >= 0 && io >= 0);
+    PGAS_CHECK(dag.find_node_index(ext_in.name()) == kInvalidFuncId);
+    PGAS_CHECK(dag.node_at(kInvalidFuncId) == nullptr &&
+               dag.node_at(static_cast<FuncId>(dag.nodes.size())) == nullptr);
+
+    const FuncNode *n0 = dag.node_at(i0);
+    const FuncNode *n3 = dag.node_at(i3);
+    PGAS_CHECK(n0 != nullptr && n3 != nullptr);
+    // `ImageParam` calls lower through Halide's `_im` wrapper `FuncNode`, which itself has no producers.
+    PGAS_CHECK(n0->producer_indices.size() == 1);
+    const FuncNode *in_wrap = dag.node_at(n0->producer_indices[0]);
+    PGAS_CHECK(in_wrap != nullptr && in_wrap->is_wrapper && in_wrap->producer_indices.empty());
+    PGAS_CHECK(n0->consumer_indices.size() == 2 && n0->consumer_indices[0] < n0->consumer_indices[1]);
+    PGAS_CHECK(n3->producer_indices.size() == 2 && n3->producer_indices[0] < n3->producer_indices[1]);
+    for (const EdgeFootprint &ef : n3->incoming_edges) {
+        PGAS_CHECK(ef.consumer_idx == i3);
+        PGAS_CHECK(ef.producer_idx == i1 || ef.producer_idx == i2);
+    }
+
+    // Producer cone from `out` stopping at `{f1, f2}` visits `{out, f3}` and never crosses to `f0`.
+    FuncBitSet prod_seeds, prod_stop, prod_visited;
+    prod_seeds.set(io);
+    prod_stop.set(i1);
+    prod_stop.set(i2);
+    for_each_in_producer_cone(dag, prod_seeds, prod_stop, [&](FuncId id, const FuncNode &) {
+        prod_visited.set(id);
+    });
+    PGAS_CHECK(prod_visited.count() == 2 && prod_visited.test(io) && prod_visited.test(i3) &&
+               !prod_visited.test(i0));
+
+    // Consumer cone from `f0` stopping at `{f3}` visits `{f0, f1, f2}` and stops before `f3` / `out`.
+    FuncBitSet cons_seeds, cons_stop, cons_visited;
+    cons_seeds.set(i0);
+    cons_stop.set(i3);
+    for_each_in_consumer_cone(dag, cons_seeds, cons_stop, [&](const FuncNode &n) {
+        cons_visited.set(n.topo_index);
+    });
+    PGAS_CHECK(cons_visited.count() == 3 && cons_visited.test(i0) && cons_visited.test(i1) &&
+               cons_visited.test(i2) && !cons_visited.test(i3) && !cons_visited.test(io));
+
+    // Topological & reverse-topological folds + `Subgraph::member_mask()`.
+    partition_for_hardware(fixed_cpu_target(), fixed_cpu_hw(), TuningConfig{}, dag);
+    PGAS_CHECK(!dag.subgraphs.empty());
+    const FuncBitSet sg_mask = dag.subgraphs[0].member_mask();
+    PGAS_CHECK(sg_mask.count() == dag.subgraphs[0].func_indices.size());
+
+    const FuncBitSet all_nodes = FuncBitSet::all(dag.nodes.size());
+    const auto fwd_ids = fold_topological(
+        dag, all_nodes, std::vector<FuncId>{}, [](std::vector<FuncId> acc, FuncId id) {
+            acc.push_back(id);
+            return acc;
+        });
+    const auto rev_ids = fold_reverse_topological(
+        dag, all_nodes, std::vector<FuncId>{}, [](std::vector<FuncId> acc, const FuncNode &n) {
+            acc.push_back(static_cast<FuncId>(n.topo_index));
+            return acc;
+        });
+    PGAS_CHECK(fwd_ids.size() == dag.nodes.size() && rev_ids.size() == dag.nodes.size());
+    PGAS_CHECK(std::is_sorted(fwd_ids.begin(), fwd_ids.end()));
+    PGAS_CHECK(std::equal(fwd_ids.begin(), fwd_ids.end(), rev_ids.rbegin()));
+
+    // Synthetic hand-built `FuncGraphInfo` fallback before & after `rebuild_index_links()`.
+    FuncGraphInfo synth;
+    synth.nodes.resize(2);
+    synth.nodes[0].name = "syn_a";
+    synth.nodes[0].consumers = {"syn_b"};
+    synth.nodes[1].name = "syn_b";
+    synth.nodes[1].producers = {"ext_buf", "syn_a"};
+    EdgeFootprint ext_ef, fn_ef;
+    ext_ef.producer_name = "ext_buf";
+    fn_ef.producer_name = "syn_a";
+    synth.nodes[1].incoming_edges = {ext_ef, fn_ef};
+
+    FuncBitSet s_seeds, s_seen;
+    s_seeds.set(1);
+    for_each_in_producer_cone(synth, s_seeds, FuncBitSet{}, [&](FuncId id) { s_seen.set(id); });
+    PGAS_CHECK(s_seen.count() == 2 && s_seen.test(0) && s_seen.test(1));
+
+    synth.rebuild_index_links();
+    PGAS_CHECK(synth.nodes[1].producer_indices == std::vector<FuncId>{0});
+    PGAS_CHECK(synth.nodes[0].consumer_indices == std::vector<FuncId>{1});
+    PGAS_CHECK(synth.nodes[1].incoming_edges[0].producer_idx == kInvalidFuncId);
+    PGAS_CHECK(synth.nodes[1].incoming_edges[1].producer_idx == 0);
+    PGAS_CHECK(synth.nodes[1].incoming_edges[1].consumer_idx == 1);
+    return true;
+}
+
+PGAS_TEST(effective_read_edges_compose_inline_and_split_cone) {
+    Var x("x"), y("y");
+    ImageParam raw_in(Float(32), 2, "eff_raw_in");
+    raw_in.set_estimates({{0, 128}, {0, 128}});
+
+    Func stage_in("eff_in"), mid("eff_mid"), out("eff_out");
+    stage_in(x, y) = raw_in(clamp(x, 0, 127), clamp(y, 0, 127)) * 2.0f;
+    mid(x, y) = stage_in(x - 1, y) + stage_in(x + 1, y);
+    out(x, y) = mid(x, y - 2) + mid(x, y + 2);
+    out.set_estimates({{0, 128}, {0, 128}});
+
+    FuncGraphInfo dag = analyze_program_graph(Pipeline(out));
+    const FuncId in_idx = dag.find_node_index(stage_in.name());
+    const FuncId mid_idx = dag.find_node_index(mid.name());
+    const FuncId out_idx = dag.find_node_index(out.name());
+    PGAS_CHECK(in_idx >= 0 && mid_idx >= 0 && out_idx >= 0);
+
+    ScheduleTree tree;
+    for (const FuncNode &n : dag.nodes) {
+        FuncScheduleSpec fs;
+        fs.func_index = n.topo_index;
+        fs.func_name = n.name;
+        fs.placement = (n.topo_index == mid_idx) ? PlacementKind::ComputeInline : PlacementKind::ComputeRoot;
+        tree.funcs.push_back(std::move(fs));
+    }
+    PGAS_CHECK(tree.spec_at(mid_idx) == &tree.funcs[static_cast<size_t>(mid_idx)]);
+    PGAS_CHECK(tree.spec_for(*dag.node_at(mid_idx)) == &tree.funcs[static_cast<size_t>(mid_idx)]);
+    PGAS_CHECK(tree.spec_at(kInvalidFuncId) == nullptr);
+
+    // 1. `mid` is `ComputeInline`: effective read of `out` composes `in -> mid -> out` (`3 x 5` stencil).
+    const std::vector<EffectiveReadEdge> inl_edges = collect_effective_read_edges(dag, tree, out_idx);
+    PGAS_CHECK(inl_edges.size() == 1);
+    PGAS_CHECK(inl_edges[0].producer_idx == in_idx && inl_edges[0].consumer_idx == out_idx);
+    PGAS_CHECK(inl_edges[0].consumer_stage == 0 && !inl_edges[0].via_split_cone);
+    PGAS_CHECK(inl_edges[0].call_site_count == 4);
+    PGAS_CHECK(inl_edges[0].relation.dims.size() == 2);
+    PGAS_CHECK(inl_edges[0].relation.dims[0].min_offset == -1 &&
+               inl_edges[0].relation.dims[0].max_offset == 1 &&
+               inl_edges[0].relation.dims[0].stencil_span() == 3);
+    PGAS_CHECK(inl_edges[0].relation.dims[1].min_offset == -2 &&
+               inl_edges[0].relation.dims[1].max_offset == 2 &&
+               inl_edges[0].relation.dims[1].stencil_span() == 5);
+
+    // 2. `mid` is `ComputeRoot`: effective read stops at `mid` (`1 x 5` stencil, `!via_split_cone`).
+    tree.spec_at(mid_idx)->placement = PlacementKind::ComputeRoot;
+    const std::vector<EffectiveReadEdge> root_edges = collect_effective_read_edges(dag, tree, out_idx);
+    PGAS_CHECK(root_edges.size() == 1);
+    PGAS_CHECK(root_edges[0].producer_idx == mid_idx && !root_edges[0].via_split_cone);
+    PGAS_CHECK(root_edges[0].call_site_count == 2);
+    PGAS_CHECK(root_edges[0].relation.dims.size() == 2 &&
+               root_edges[0].relation.dims[0].stencil_span() == 1 &&
+               root_edges[0].relation.dims[1].stencil_span() == 5);
+
+    // 3. `mid` is `ComputeInline` with a `SplitCone` targeting `out`: stops at `mid` (`via_split_cone`).
+    FuncScheduleSpec *mid_spec = tree.spec_at(mid_idx);
+    mid_spec->placement = PlacementKind::ComputeInline;
+    StagingSpec sc;
+    sc.kind = StagingKind::SplitCone;
+    sc.consumer_funcs = {out.name()};
+    sc.anchor_func = out.name();
+    sc.compute_at_var = "y";
+    mid_spec->stagings.push_back(std::move(sc));
+
+    const std::vector<EffectiveReadEdge> clone_edges = collect_effective_read_edges(dag, tree, out_idx);
+    PGAS_CHECK(clone_edges.size() == 1);
+    PGAS_CHECK(clone_edges[0].producer_idx == mid_idx && clone_edges[0].via_split_cone);
+    PGAS_CHECK(clone_edges[0].relation.dims.size() == 2 &&
+               clone_edges[0].relation.dims[0].stencil_span() == 1 &&
+               clone_edges[0].relation.dims[1].stencil_span() == 5);
+
+    // Reordered `ScheduleTree::funcs` exercises `spec_at` / `spec_for` fallback paths.
+    std::reverse(tree.funcs.begin(), tree.funcs.end());
+    PGAS_CHECK(tree.spec_at(mid_idx)->func_name == mid.name());
+    PGAS_CHECK(tree.spec_for(*dag.node_at(mid_idx))->func_name == mid.name());
+    int visited_count = 0;
+    for_each_effective_read_edge(dag, tree, out_idx, [&](const EffectiveReadEdge &e) -> bool {
+        ++visited_count;
+        PGAS_CHECK(e.producer_idx == mid_idx && e.via_split_cone);
+        return false;
+    });
+    PGAS_CHECK(visited_count == 1);
+    return true;
+}
+
 }  // namespace

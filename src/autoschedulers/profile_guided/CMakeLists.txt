@@ -29,6 +29,7 @@ add_library(
 add_library(
     pgas_core OBJECT
     analysis/ProxyTrace.cpp
+    estimates/CostAlgebra.cpp
     estimates/Estimates.cpp
     estimates/Footprint.cpp
     estimates/Roofline.cpp
@@ -45,6 +46,7 @@ add_library(
     schedule/Cache.cpp
     schedule/Emitter.cpp
     schedule/Explainer.cpp
+    schedule/RealizationTree.cpp
     schedule/Simulation.cpp
     search/Capacity.cpp
     search/Diagnostics.cpp

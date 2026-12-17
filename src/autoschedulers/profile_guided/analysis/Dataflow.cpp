@@ -449,6 +449,36 @@ int64_t total_node_work_ops(const FuncNode &node) {
     return (std::max)(total, node.estimated_root_points);
 }
 
+namespace {
+
+FuncId resolve_node_id(const FuncGraphInfo &dag, const FuncNode &node) {
+    if (const FuncNode *cand = dag.node_at(node.topo_index);
+        cand == &node || (cand != nullptr && !node.name.empty() && cand->name == node.name)) {
+        return static_cast<FuncId>(node.topo_index);
+    }
+    return dag.find_node_index(node.name);
+}
+
+bool edge_matches_producer(const EdgeFootprint &edge, FuncId prod_id, const std::string &prod_name) {
+    if (edge.producer_idx != kInvalidFuncId && prod_id != kInvalidFuncId) {
+        return edge.producer_idx == prod_id;
+    }
+    return !prod_name.empty() && edge.producer_name == prod_name;
+}
+
+const FuncNode *sole_producer_node(const FuncGraphInfo &dag, const FuncNode &node) {
+    if (node.producer_indices.size() == 1 &&
+        (node.producers.empty() || node.producers.size() == 1)) {
+        return dag.node_at(node.producer_indices[0]);
+    }
+    if (node.producers.size() == 1) {
+        return dag.find_node(node.producers[0]);
+    }
+    return nullptr;
+}
+
+}  // namespace
+
 bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
                                     const FuncNode &node,
                                     int64_t alu_ops,
@@ -466,13 +496,14 @@ bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
             }
         }
     }
-    if (node.producers.empty() && node.estimated_root_points > 256) {
+    const bool has_producers = !node.producer_indices.empty() || !node.producers.empty();
+    if (!has_producers && node.estimated_root_points > 256) {
         return true;
     }
     // Derived boundary wrappers (e.g. `BoundaryConditions::repeat_edge` or `select(in_bounds,
     // input(...), 0)`) contain only index clamping/predicates (`Min`/`Max`/`Select`/`Cast`) and no
     // floating-point or multiplicative pixel math (`Mul`/`Div`), unlike color conversions (`gray`).
-    if (!node.producers.empty() && node.func.get_contents().defined() && node.func.has_pure_definition()) {
+    if (has_producers && node.func.get_contents().defined() && node.func.has_pure_definition()) {
         bool has_pixel_math = false;
         for (const Expr &val : node.func.definition().values()) {
             if (!val.defined()) {
@@ -480,13 +511,11 @@ bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
             }
             visit_with(
                 val,
-                [&](auto *self, const Mul *op) {
+                [&](auto *, const Mul *) {
                     has_pixel_math = true;
-                    (void)op;
                 },
-                [&](auto *self, const Div *op) {
+                [&](auto *, const Div *) {
                     has_pixel_math = true;
-                    (void)op;
                 },
                 [&](auto *self, const Add *op) {
                     if (op->type.is_float()) {
@@ -502,8 +531,8 @@ bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
     }
     const FuncNode *cur = &node;
     int64_t chain_ops = alu_ops;
-    for (int hop = 0; hop < 4 && cur->producers.size() == 1; ++hop) {
-        const FuncNode *p = dag.find_node(cur->producers[0]);
+    for (int hop = 0; hop < 4; ++hop) {
+        const FuncNode *p = sole_producer_node(dag, *cur);
         if (!p || !can_inline_func(*p)) {
             return false;
         }
@@ -511,7 +540,7 @@ bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
         if (chain_ops > max_ops) {
             return false;
         }
-        if (p->producers.empty()) {
+        if (p->producer_indices.empty() && p->producers.empty()) {
             return true;
         }
         cur = p;
@@ -520,53 +549,67 @@ bool is_pure_input_boundary_wrapper(const FuncGraphInfo &dag,
 }
 
 bool all_outgoing_edges_pointwise(const FuncGraphInfo &dag, const FuncNode &producer) {
-    for (const std::string &cname : producer.consumers) {
-        const FuncNode *cnode = dag.find_node(cname);
+    const FuncId prod_id = resolve_node_id(dag, producer);
+    bool all_pw = true;
+    detail::for_each_direct_consumer_id(dag, producer, [&](FuncId cid) {
+        if (!all_pw) {
+            return;
+        }
+        const FuncNode *cnode = dag.node_at(cid);
         if (!cnode) {
-            continue;
+            return;
         }
         for (const EdgeFootprint &edge : cnode->incoming_edges) {
-            if (edge.producer_name == producer.name) {
+            if (edge_matches_producer(edge, prod_id, producer.name)) {
                 if (!edge.is_pointwise || edge.has_data_dependent_gather ||
                     edge.is_downsample || edge.is_upsample) {
-                    return false;
+                    all_pw = false;
+                    return;
                 }
             }
         }
-    }
-    return true;
+    });
+    return all_pw;
 }
 
 bool any_outgoing_edge_has_gather(const FuncGraphInfo &dag, const FuncNode &producer) {
-    for (const std::string &cname : producer.consumers) {
-        const FuncNode *cnode = dag.find_node(cname);
+    const FuncId prod_id = resolve_node_id(dag, producer);
+    bool found = false;
+    detail::for_each_direct_consumer_id(dag, producer, [&](FuncId cid) {
+        if (found) {
+            return;
+        }
+        const FuncNode *cnode = dag.node_at(cid);
         if (!cnode) {
-            continue;
+            return;
         }
         for (const EdgeFootprint &edge : cnode->incoming_edges) {
-            if (edge.producer_name == producer.name && edge.has_data_dependent_gather) {
-                return true;
+            if (edge_matches_producer(edge, prod_id, producer.name) &&
+                edge.has_data_dependent_gather) {
+                found = true;
+                return;
             }
         }
-    }
-    return false;
+    });
+    return found;
 }
 
 int64_t max_outgoing_stencil_span(const FuncGraphInfo &dag, const FuncNode &producer, int dim_index) {
+    const FuncId prod_id = resolve_node_id(dag, producer);
     int64_t max_span = 1;
-    for (const std::string &cname : producer.consumers) {
-        const FuncNode *cnode = dag.find_node(cname);
+    detail::for_each_direct_consumer_id(dag, producer, [&](FuncId cid) {
+        const FuncNode *cnode = dag.node_at(cid);
         if (!cnode) {
-            continue;
+            return;
         }
         for (const EdgeFootprint &edge : cnode->incoming_edges) {
-            if (edge.producer_name == producer.name &&
+            if (edge_matches_producer(edge, prod_id, producer.name) &&
                 dim_index >= 0 &&
                 dim_index < static_cast<int>(edge.stencil_span_per_dim.size())) {
                 max_span = (std::max)(max_span, edge.stencil_span_per_dim[dim_index]);
             }
         }
-    }
+    });
     return max_span;
 }
 
@@ -1024,32 +1067,35 @@ std::vector<int64_t> compute_exact_producer_box_extents(
     }
 
     const int span = c_idx - p_idx + 1;
-    std::vector<bool> active(span, false);
+    FuncBitSet active(static_cast<size_t>(span));
     std::vector<std::vector<int64_t>> boxes(span);
-    active[span - 1] = true;
+    active.set(span - 1);
     boxes[span - 1] = consumer_box_extents;
 
     for (int v = c_idx; v > p_idx; --v) {
         const int v_slot = v - p_idx;
-        if (!active[v_slot]) {
+        if (!active.test(v_slot)) {
             continue;
         }
         const FuncNode &v_node = dag.nodes[v];
         const auto *v_rvar_extents = (v == c_idx) ? fixed_rvar_extents : nullptr;
-        for (const std::string &u_name : v_node.producers) {
-            const FuncNode *u_node = dag.find_node(u_name);
-            if (u_node == nullptr || u_node->topo_index < p_idx || u_node->topo_index >= v) {
-                continue;
+        detail::for_each_direct_producer_id(dag, v_node, [&](FuncId u_id) {
+            if (u_id < p_idx || u_id >= v) {
+                return;
+            }
+            const FuncNode *u_node = dag.node_at(u_id);
+            if (u_node == nullptr) {
+                return;
             }
             bool edge_ok = false;
             std::vector<int64_t> u_box = compute_direct_producer_box_extents(
                 dag, *u_node, v_node, boxes[v_slot], v_rvar_extents, &edge_ok);
             if (!edge_ok) {
-                continue;
+                return;
             }
-            const int u_slot = u_node->topo_index - p_idx;
-            if (!active[u_slot]) {
-                active[u_slot] = true;
+            const int u_slot = u_id - p_idx;
+            if (!active.test(u_slot)) {
+                active.set(u_slot);
                 boxes[u_slot] = std::move(u_box);
             } else {
                 if (boxes[u_slot].size() < u_box.size()) {
@@ -1059,9 +1105,9 @@ std::vector<int64_t> compute_exact_producer_box_extents(
                     boxes[u_slot][d] = (std::max)(boxes[u_slot][d], u_box[d]);
                 }
             }
-        }
+        });
     }
-    if (active[0] && !boxes[0].empty()) {
+    if (active.test(0) && !boxes[0].empty()) {
         if (direct_matched) {
             for (size_t d = 0; d < boxes[0].size() && d < direct_res.size(); ++d) {
                 boxes[0][d] = (std::max)(boxes[0][d], direct_res[d]);
@@ -1137,7 +1183,9 @@ PipelineWork compute_pipeline_work(const FuncGraphInfo &dag) {
             work.output_bytes += saturating_mul_i64(node.estimated_root_points, node.bytes_per_point);
         }
         for (const EdgeFootprint &e : node.incoming_edges) {
-            const FuncNode *producer = dag.find_node(e.producer_name);
+            const FuncNode *producer = e.producer_idx != kInvalidFuncId ?
+                                           dag.node_at(e.producer_idx) :
+                                           dag.find_node(e.producer_name);
             if (producer == nullptr ||
                 std::find(e.data_dependent_dims.begin(), e.data_dependent_dims.end(), true) ==
                     e.data_dependent_dims.end()) {
@@ -1411,28 +1459,28 @@ bool has_crossed_io_or_edge_stride1(const FuncGraphInfo &dag, const FuncNode &no
     }
 
     std::vector<int> upstream_img_s1;
-    std::set<int> visited_nodes;
-    std::vector<const FuncNode *> stack{&node};
-    while (!stack.empty()) {
-        const FuncNode *cur = stack.back();
-        stack.pop_back();
-        if (cur == nullptr || !visited_nodes.insert(cur->topo_index).second) {
-            continue;
-        }
-        if (!cur->is_extern && cur->func.get_contents().defined()) {
-            if (cur->func.has_pure_definition()) {
-                collect_image_calls_in_def(cur->func.definition(), nullptr, &upstream_img_s1);
+    auto collect_node_img_s1 = [&](const FuncNode &cur) {
+        if (!cur.is_extern && cur.func.get_contents().defined()) {
+            if (cur.func.has_pure_definition()) {
+                collect_image_calls_in_def(cur.func.definition(), nullptr, &upstream_img_s1);
             }
-            for (const Definition &upd : cur->func.updates()) {
+            for (const Definition &upd : cur.func.updates()) {
                 collect_image_calls_in_def(upd, nullptr, &upstream_img_s1);
             }
         }
-        for (const std::string &pname : cur->producers) {
-            if (const FuncNode *pn = dag.find_node(pname)) {
-                stack.push_back(pn);
-            }
-        }
+    };
+
+    FuncBitSet seeds;
+    const FuncId self_id = resolve_node_id(dag, node);
+    if (self_id != kInvalidFuncId && dag.node_at(self_id) == &node) {
+        seeds.set(self_id);
+    } else {
+        collect_node_img_s1(node);
+        detail::for_each_direct_producer_id(dag, node, [&](FuncId pid) {
+            seeds.set(pid);
+        });
     }
+    for_each_in_producer_cone(dag, seeds, FuncBitSet{}, collect_node_img_s1);
 
     if (out_s1 >= 0) {
         for (int img_s1 : upstream_img_s1) {
@@ -1449,16 +1497,19 @@ bool is_zero_alu_alias(const FuncGraphInfo &dag,
                        bool allow_gpu_shared_hub_producer) {
     if (node.stages.size() != 1 || !node.stages[0].is_pure ||
         node.stages[0].ops.total_alu_ops() != 0 || node.stages[0].ops.loads != 1 ||
-        node.producers.size() != 1 || node.incoming_edges.size() != 1) {
+        node.incoming_edges.size() != 1) {
         return false;
     }
-    const FuncNode *pnode = dag.find_node(node.producers[0]);
+    const FuncNode *pnode = sole_producer_node(dag, node);
     if (!pnode) {
         return false;
     }
+    const size_t num_consumers = !pnode->consumer_indices.empty() ?
+                                     pnode->consumer_indices.size() :
+                                     pnode->consumers.size();
     const bool materialized_producer =
         (pnode->stages.size() >= 2 || pnode->is_structural_cut || !can_inline_func(*pnode) ||
-         (allow_gpu_shared_hub_producer && pnode->consumers.size() >= 2));
+         (allow_gpu_shared_hub_producer && num_consumers >= 2));
     if (!materialized_producer) {
         return false;
     }
@@ -1476,85 +1527,124 @@ bool is_zero_alu_alias(const FuncGraphInfo &dag,
 }
 
 bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &node) {
-    for (const std::string &cn : node.consumers) {
-        if (const FuncNode *cnode = dag.find_node(cn)) {
+    const FuncId prod_id = resolve_node_id(dag, node);
+    bool found = false;
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        if (found) {
+            return;
+        }
+        if (const FuncNode *cnode = dag.node_at(cid)) {
             for (const EdgeFootprint &ef : cnode->incoming_edges) {
-                if (ef.producer_name == node.name &&
+                if (edge_matches_producer(ef, prod_id, node.name) &&
                     (ef.is_downsample || ef.is_upsample || !ef.is_pointwise)) {
-                    return true;
+                    found = true;
+                    return;
                 }
             }
         }
-    }
-    return false;
+    });
+    return found;
 }
 
 bool is_spatially_thread_private(const FuncGraphInfo &dag, const FuncNode &node) {
-    for (const std::string &cname : node.consumers) {
-        const FuncNode *cn = dag.find_node(cname);
+    const FuncId prod_id = resolve_node_id(dag, node);
+    bool ok = true;
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        if (!ok) {
+            return;
+        }
+        const FuncNode *cn = dag.node_at(cid);
         if (!cn) {
-            continue;
+            return;
         }
         for (const EdgeFootprint &ef : cn->incoming_edges) {
-            if (ef.producer_name != node.name) {
+            if (!edge_matches_producer(ef, prod_id, node.name)) {
                 continue;
             }
             if (ef.has_data_dependent_gather || ef.is_upsample || ef.is_downsample || !ef.is_pointwise) {
-                return false;
+                ok = false;
+                return;
             }
         }
-    }
-    return true;
+    });
+    return ok;
+}
+
+bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
+                                     const FuncNode &producer,
+                                     const FuncBitSet &sg_mask) {
+    const FuncId prod_id = resolve_node_id(dag, producer);
+    bool any = false;
+    bool all_pw = true;
+    detail::for_each_direct_consumer_id(dag, producer, [&](FuncId cid) {
+        if (!all_pw || !sg_mask.test(cid)) {
+            return;
+        }
+        const FuncNode *cnode = dag.node_at(cid);
+        if (!cnode) {
+            return;
+        }
+        for (const EdgeFootprint &ef : cnode->incoming_edges) {
+            if (!edge_matches_producer(ef, prod_id, producer.name)) {
+                continue;
+            }
+            any = true;
+            if (!ef.is_pointwise) {
+                all_pw = false;
+                return;
+            }
+        }
+    });
+    return any && all_pw;
 }
 
 bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
                                      const FuncNode &producer,
                                      const std::set<int> &sg_set) {
-    bool any = false;
-    for (const std::string &cname : producer.consumers) {
-        const FuncNode *cnode = dag.find_node(cname);
-        if (!cnode || sg_set.count(cnode->topo_index) == 0) {
-            continue;
-        }
-        for (const EdgeFootprint &ef : cnode->incoming_edges) {
-            if (ef.producer_name != producer.name) {
-                continue;
-            }
-            any = true;
-            if (!ef.is_pointwise) {
-                return false;
-            }
-        }
+    FuncBitSet sg_mask(dag.nodes.size());
+    for (int idx : sg_set) {
+        sg_mask.set(idx);
     }
-    return any;
+    return all_in_subgraph_edges_pointwise(dag, producer, sg_mask);
 }
 
 bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
                                       const FuncNode &node,
                                       double sparse_inline_max_work_ratio) {
-    if (sparse_inline_max_work_ratio <= 0.0 || node.consumers.empty() ||
+    const bool no_consumers = node.consumer_indices.empty() && node.consumers.empty();
+    if (sparse_inline_max_work_ratio <= 0.0 || no_consumers ||
         node.estimated_root_points < 64) {
         return false;
     }
+    const FuncId prod_id = resolve_node_id(dag, node);
     double total_evals = 0.0;
-    for (const std::string &cname : node.consumers) {
-        const FuncNode *cnode = dag.find_node(cname);
+    bool eligible = true;
+    detail::for_each_direct_consumer_id(dag, node, [&](FuncId cid) {
+        if (!eligible) {
+            return;
+        }
+        const FuncNode *cnode = dag.node_at(cid);
         if (!cnode || is_extern_func(*cnode)) {
-            return false;
+            eligible = false;
+            return;
         }
         int sites = 0;
         for (const EdgeFootprint &ef : cnode->incoming_edges) {
-            if (ef.producer_name != node.name) {
+            if (!edge_matches_producer(ef, prod_id, node.name)) {
                 continue;
             }
             const StageAnalysis *csa = find_stage_analysis(*cnode, ef.consumer_stage);
             if (csa && !csa->rvars.empty()) {
-                return false;
+                eligible = false;
+                return;
             }
             sites += (std::max)(1, ef.call_site_count);
         }
         total_evals += static_cast<double>((std::max)(1, sites)) *
                        static_cast<double>((std::max<int64_t>)(1, cnode->estimated_root_points));
+    });
+    if (!eligible) {
+        return false;
     }
     return total_evals <= sparse_inline_max_work_ratio *
                               static_cast<double>((std::max<int64_t>)(1, node.estimated_root_points));
@@ -1573,20 +1663,21 @@ std::vector<const FuncNode *> find_gather_consumers(
     const FuncGraphInfo &dag,
     const FuncNode &producer,
     const std::set<std::pair<std::string, std::string>> &sparse_gather_edges) {
+    const FuncId prod_id = resolve_node_id(dag, producer);
     std::vector<int64_t> prod_exts;
     prod_exts.reserve(producer.root_bounds.size());
     for (const DimBound &db : producer.root_bounds) {
         prod_exts.push_back(db.extent_est);
     }
     std::vector<const FuncNode *> result;
-    for (const std::string &cname : producer.consumers) {
-        const FuncNode *cn = dag.find_node(cname);
+    detail::for_each_direct_consumer_id(dag, producer, [&](FuncId cid) {
+        const FuncNode *cn = dag.node_at(cid);
         if (!cn) {
-            continue;
+            return;
         }
         bool edge_gathers = sparse_gather_edges.count({producer.name, cn->name}) > 0;
         for (const EdgeFootprint &ef : cn->incoming_edges) {
-            if (ef.producer_name != producer.name) {
+            if (!edge_matches_producer(ef, prod_id, producer.name)) {
                 continue;
             }
             if (ef.has_data_dependent_gather) {
@@ -1608,28 +1699,97 @@ std::vector<const FuncNode *> find_gather_consumers(
         if (edge_gathers) {
             result.push_back(cn);
         }
-    }
+    });
     return result;
 }
 
 std::vector<int> collect_clone_candidates(const FuncGraphInfo &dag, const FuncNode &focus_node) {
     std::vector<int> candidate_indices = {focus_node.topo_index};
-    std::set<int> seen_cand = {focus_node.topo_index};
-    for (const std::string &pname : focus_node.producers) {
-        if (const FuncNode *pn = dag.find_node(pname)) {
-            if (seen_cand.insert(pn->topo_index).second) {
-                candidate_indices.push_back(pn->topo_index);
-            }
-            for (const std::string &gpname : pn->producers) {
-                if (const FuncNode *gpn = dag.find_node(gpname)) {
-                    if (seen_cand.insert(gpn->topo_index).second) {
-                        candidate_indices.push_back(gpn->topo_index);
-                    }
+    FuncBitSet seen_cand(dag.nodes.size());
+    seen_cand.set(focus_node.topo_index);
+
+    auto for_each_ordered_producer = [&](const FuncNode &n, auto &&visit_prod) {
+        if (!n.incoming_edges.empty()) {
+            for (const EdgeFootprint &ef : n.incoming_edges) {
+                const FuncId pid = ef.producer_idx != kInvalidFuncId ?
+                                       ef.producer_idx :
+                                       dag.find_node_index(ef.producer_name);
+                if (const FuncNode *pn = dag.node_at(pid)) {
+                    visit_prod(pid, *pn);
                 }
             }
+            return;
         }
-    }
+        detail::for_each_direct_producer_id(dag, n, [&](FuncId pid) {
+            if (const FuncNode *pn = dag.node_at(pid)) {
+                visit_prod(pid, *pn);
+            }
+        });
+    };
+
+    for_each_ordered_producer(focus_node, [&](FuncId pid, const FuncNode &pn) {
+        if (!seen_cand.test(pid)) {
+            seen_cand.set(pid);
+            candidate_indices.push_back(pid);
+        }
+        for_each_ordered_producer(pn, [&](FuncId gpid, const FuncNode &) {
+            if (!seen_cand.test(gpid)) {
+                seen_cand.set(gpid);
+                candidate_indices.push_back(gpid);
+            }
+        });
+    });
     return candidate_indices;
+}
+
+bool has_directed_path(const FuncGraphInfo &dag, FuncId src_idx, FuncId dst_idx) {
+    if (src_idx < 0 || dst_idx < 0 || src_idx > dst_idx ||
+        static_cast<size_t>(dst_idx) >= dag.nodes.size()) {
+        return false;
+    }
+    if (src_idx == dst_idx) {
+        return true;
+    }
+    FuncBitSet seeds(dag.nodes.size());
+    seeds.set(dst_idx);
+    bool found = false;
+    for_each_in_producer_cone(dag, seeds, FuncBitSet{}, [&](FuncId uid) -> bool {
+        if (uid == src_idx) {
+            found = true;
+            return false;
+        }
+        return true;
+    });
+    return found;
+}
+
+bool share_upstream_producer(const FuncGraphInfo &dag, FuncId func_a, FuncId func_b) {
+    if (func_a < 0 || func_b < 0 ||
+        static_cast<size_t>(func_a) >= dag.nodes.size() ||
+        static_cast<size_t>(func_b) >= dag.nodes.size()) {
+        return false;
+    }
+    FuncBitSet seeds_a(dag.nodes.size()), cone_a(dag.nodes.size());
+    seeds_a.set(func_a);
+    for_each_in_producer_cone(dag, seeds_a, FuncBitSet{}, [&](FuncId uid) {
+        if (uid != func_a) {
+            cone_a.set(uid);
+        }
+    });
+    if (cone_a.empty()) {
+        return false;
+    }
+    FuncBitSet seeds_b(dag.nodes.size());
+    seeds_b.set(func_b);
+    bool shared = false;
+    for_each_in_producer_cone(dag, seeds_b, FuncBitSet{}, [&](FuncId uid) -> bool {
+        if (uid != func_b && cone_a.test(uid)) {
+            shared = true;
+            return false;
+        }
+        return true;
+    });
+    return shared;
 }
 
 const FuncNode *find_amx_rhs_operand(const FuncGraphInfo &dag, const FuncNode &prod_node) {
@@ -1637,7 +1797,9 @@ const FuncNode *find_amx_rhs_operand(const FuncGraphInfo &dag, const FuncNode &p
         if (ef.consumer_stage != 1 || ef.relation.dims.size() != 2) {
             continue;
         }
-        const FuncNode *cand_p = dag.find_node(ef.producer_name);
+        const FuncNode *cand_p = ef.producer_idx != kInvalidFuncId ?
+                                     dag.node_at(ef.producer_idx) :
+                                     dag.find_node(ef.producer_name);
         if (!cand_p || is_extern_func(*cand_p) || cand_p->stages.size() != 1 ||
             !cand_p->stages[0].rvars.empty() || cand_p->root_bounds.size() != 2) {
             continue;
@@ -1656,17 +1818,25 @@ const FuncNode *find_mma_epilogue_node(const FuncGraphInfo &dag,
                                        const FuncNode &prod_node,
                                        int min_tile_n,
                                        int min_tile_m) {
-    if (prod_node.is_output || prod_node.consumers.size() != 1) {
+    if (prod_node.is_output) {
         return nullptr;
     }
-    const FuncNode *epilogue = dag.find_node(prod_node.consumers[0]);
+    const FuncNode *epilogue = nullptr;
+    if (prod_node.consumer_indices.size() == 1 &&
+        (prod_node.consumers.empty() || prod_node.consumers.size() == 1)) {
+        epilogue = dag.node_at(prod_node.consumer_indices[0]);
+    } else if (prod_node.consumers.size() == 1) {
+        epilogue = dag.find_node(prod_node.consumers[0]);
+    }
     if (!epilogue || is_extern_func(*epilogue) || epilogue->stages.size() != 1 ||
         !epilogue->stages[0].rvars.empty() || epilogue->root_bounds.size() != 2) {
         return nullptr;
     }
+    const FuncId prod_id = resolve_node_id(dag, prod_node);
     bool is_identity_edge = false;
     for (const EdgeFootprint &ef : epilogue->incoming_edges) {
-        if (ef.producer_name == prod_node.name && ef.relation.is_pointwise_identity()) {
+        if (edge_matches_producer(ef, prod_id, prod_node.name) &&
+            ef.relation.is_pointwise_identity()) {
             is_identity_edge = true;
             break;
         }

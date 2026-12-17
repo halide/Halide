@@ -5,13 +5,16 @@
 #include "Config.h"
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
+#include "estimates/CostAlgebra.h"
+#include "estimates/Footprint.h"
 #include "hardware/Model.h"
-#include "search/Pruner.h"
 #include "runner/Dispatch.h"
 #include "schedule/Cache.h"
 #include "schedule/Emitter.h"
+#include "search/Capacity.h"
 #include "search/Diagnostics.h"
 #include "search/FusionGroups.h"
+#include "search/Pruner.h"
 #include "search/Search.h"
 #include "search/Surrogate.h"
 #include "search/Verifier.h"
@@ -476,6 +479,362 @@ PGAS_TEST(memoized_group_evaluator_reuses_untouched_groups) {
 
     EquivalenceResult eq = verify_numerical_equivalence(pipe, merged_last, dag, host_t, opts);
     PGAS_CHECK(eq.equivalent);
+    return true;
+}
+
+PGAS_TEST(check_subgraph_capacities_readonly_and_violations) {
+    const TuningConfig tuning;
+    const TraceReport empty_trace;
+
+    auto assert_tree_untouched = [](const ScheduleTree &before, const ScheduleTree &after) -> bool {
+        PGAS_CHECK(before.structural_hash() == after.structural_hash());
+        PGAS_CHECK(before.to_json() == after.to_json());
+        return true;
+    };
+
+    // 1. GPU threadgroup limit (`GpuThreads`) and shared-memory limit (`GpuSharedMemory`).
+    {
+        const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+        HardwareProfile gpu_hw = load_hw_profile("cuda_sm80.json");
+        gpu_hw.gpu.max_threads_per_threadgroup = 256;
+        gpu_hw.gpu.threadgroup_memory_bytes = 8192;
+        const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw, tuning);
+
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "cap_gpu_in");
+        in.set_estimates({{0, 256}, {0, 256}});
+        Func prod("cap_gpu_prod"), out("cap_gpu_out");
+        prod(x, y) = in(clamp(x, 0, 255), clamp(y, 0, 255)) * 2.0f;
+        out(x, y) = prod(x, y) + 1.0f;
+        out.set_estimates({{0, 256}, {0, 256}});
+        Pipeline pipe(out);
+        const FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, gpu_hw, tuning);
+        PGAS_CHECK(!dag.subgraphs.empty());
+        const Subgraph &sg = dag.subgraphs[0];
+        const FuncNode *out_n = dag.find_node(out.name());
+        const FuncNode *prod_n = dag.find_node(prod.name());
+        PGAS_CHECK(out_n != nullptr && prod_n != nullptr);
+
+        // `GpuThreads`: 32 x 16 = 512 > 256 max_threads_per_threadgroup.
+        ScheduleTree thr_cand = safe_root_schedule(dag, cuda_t, gpu_hw);
+        FuncScheduleSpec *os = thr_cand.spec_for(*out_n);
+        PGAS_CHECK(os != nullptr);
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.splits = {{"x", "bx", "tx", 32, TailStrategy::GuardWithIf, false},
+                      {"y", "by", "ty", 16, TailStrategy::GuardWithIf, false}};
+        ost.reorder_vars = {"tx", "ty", "bx", "by"};
+        ost.bindings = {{"tx", LoopAnnotation::GPUThread, false},
+                        {"ty", LoopAnnotation::GPUThread, false},
+                        {"bx", LoopAnnotation::GPUBlock, false},
+                        {"by", LoopAnnotation::GPUBlock, false}};
+        os->stages = {ost};
+        const ScheduleTree thr_snapshot = thr_cand;
+        const SubgraphFootprintPlan thr_plan =
+            compute_subgraph_footprints(thr_cand, dag, empty_trace, sg, gpu_hw);
+        const auto thr_v = check_subgraph_capacities(thr_cand, dag, sg, thr_plan, gpu_hm, 0, tuning);
+        PGAS_CHECK(thr_v.has_value());
+        PGAS_CHECK(thr_v->kind == RejectKind::GpuThreads);
+        PGAS_CHECK(thr_v->func_idx == out_n->topo_index);
+        PGAS_CHECK(thr_v->observed == 512 && thr_v->budget == 256);
+        PGAS_CHECK(!thr_v->reason.empty());
+        PGAS_CHECK(assert_tree_untouched(thr_snapshot, thr_cand));
+
+        // `GpuSharedMemory`: 16 KB GPUShared stage > 8 KB threadgroup_memory_bytes.
+        ScheduleTree sh_cand = safe_root_schedule(dag, cuda_t, gpu_hw);
+        FuncScheduleSpec *sh_os = sh_cand.spec_for(*out_n);
+        FuncScheduleSpec *sh_ps = sh_cand.spec_for(*prod_n);
+        PGAS_CHECK(sh_os != nullptr && sh_ps != nullptr);
+        StageScheduleSpec sh_ost;
+        sh_ost.stage_index = 0;
+        sh_ost.splits = {{"x", "bx", "tx", 64, TailStrategy::GuardWithIf, false},
+                         {"y", "by", "ty", 4, TailStrategy::GuardWithIf, false}};
+        sh_ost.reorder_vars = {"tx", "ty", "bx", "by"};
+        sh_ost.bindings = {{"tx", LoopAnnotation::GPUThread, false},
+                           {"ty", LoopAnnotation::GPUThread, false},
+                           {"bx", LoopAnnotation::GPUBlock, false},
+                           {"by", LoopAnnotation::GPUBlock, false}};
+        sh_os->tile_x = 64;
+        sh_os->tile_y = 64;
+        sh_os->stages = {sh_ost};
+        sh_ps->placement = PlacementKind::ComputeAt;
+        sh_ps->compute_at_func = out.name();
+        sh_ps->compute_at_var = "bx";
+        sh_ps->memory_type = MemoryType::GPUShared;
+        sh_ps->stages.clear();
+        const ScheduleTree sh_snapshot = sh_cand;
+        const SubgraphFootprintPlan sh_plan =
+            compute_subgraph_footprints(sh_cand, dag, empty_trace, sg, gpu_hw);
+        const auto sh_v = check_subgraph_capacities(sh_cand, dag, sg, sh_plan, gpu_hm, 0, tuning);
+        PGAS_CHECK(sh_v.has_value());
+        PGAS_CHECK(sh_v->kind == RejectKind::GpuSharedMemory);
+        PGAS_CHECK(sh_v->func_idx == out_n->topo_index);
+        PGAS_CHECK(sh_v->observed > sh_v->budget && sh_v->budget == 8192);
+        PGAS_CHECK(assert_tree_untouched(sh_snapshot, sh_cand));
+    }
+
+    // 2. CPU `TlbThrashing` and `MemoryLimit` (strictly read-only, even with oversized Stack).
+    {
+        const Target cpu_t = fixed_cpu_target();
+        HardwareProfile cpu_hw = fixed_cpu_hw();
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "cap_cpu_in");
+        in.set_estimates({{0, 1024}, {0, 1024}});
+        Func mid("cap_cpu_mid"), out("cap_cpu_out");
+        mid(x, y) = in(clamp(x, 0, 1023), clamp(y, 0, 1023)) * 2.0f;
+        out(x, y) = mid(x, y) + 1.0f;
+        out.set_estimates({{0, 1024}, {0, 1024}});
+        Pipeline pipe(out);
+        const FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw, tuning);
+        PGAS_CHECK(!dag.subgraphs.empty());
+        const Subgraph &sg = dag.subgraphs[0];
+        const FuncNode *out_n = dag.find_node(out.name());
+        const FuncNode *mid_n = dag.find_node(mid.name());
+        PGAS_CHECK(out_n != nullptr && mid_n != nullptr);
+
+        ScheduleTree base = safe_root_schedule(dag, cpu_t, cpu_hw);
+        const SubgraphFootprintPlan base_plan =
+            compute_subgraph_footprints(base, dag, empty_trace, sg, cpu_hw);
+
+        // `MemoryLimit`: intermediate root buffer `mid` (4 MB) exceeds tight 1024-byte limit.
+        const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
+        const ScheduleTree mem_snapshot = base;
+        const auto mem_v =
+            check_subgraph_capacities(base, dag, sg, base_plan, cpu_hm, /*memory_limit_bytes=*/1024, tuning);
+        PGAS_CHECK(mem_v.has_value());
+        PGAS_CHECK(mem_v->kind == RejectKind::MemoryLimit);
+        PGAS_CHECK(mem_v->observed > 1024 && mem_v->budget == 1024);
+        PGAS_CHECK(assert_tree_untouched(mem_snapshot, base));
+
+        // `TlbThrashing`: tight 1-entry TLB reports `TlbThrashing` without mutating `base`.
+        HardwareProfile tight_tlb_hw = cpu_hw;
+        tight_tlb_hw.cache_hierarchy.tlb_entries = 1;
+        const HardwareModel tight_tlb_hm = HardwareModel::from_profile(cpu_t, tight_tlb_hw, tuning);
+        ScheduleTree tlb_cand = base;
+        if (FuncScheduleSpec *ms = tlb_cand.spec_for(*mid_n)) {
+            ms->est_tlb_pages = 777;
+        }
+        const ScheduleTree tlb_snapshot = tlb_cand;
+        const auto tlb_v =
+            check_subgraph_capacities(tlb_cand, dag, sg, base_plan, tight_tlb_hm, 0, tuning);
+        PGAS_CHECK(tlb_v.has_value());
+        PGAS_CHECK(tlb_v->kind == RejectKind::TlbThrashing);
+        PGAS_CHECK(std::find(sg.func_indices.begin(), sg.func_indices.end(), tlb_v->func_idx) !=
+                   sg.func_indices.end());
+        PGAS_CHECK(tlb_v->observed > tlb_v->budget && tlb_v->budget >= 1);
+        PGAS_CHECK(assert_tree_untouched(tlb_snapshot, tlb_cand));
+
+        // `annotate_subgraph_capacity_metrics` stamps L1/L2/TLB estimates without structural changes.
+        ScheduleTree annotated = base;
+        annotate_subgraph_capacity_metrics(annotated, dag, sg, base_plan, cpu_hm, tuning);
+        PGAS_CHECK(annotated.structural_hash() == base.structural_hash());
+        const FuncScheduleSpec *ann_out = annotated.spec_for(*out_n);
+        PGAS_CHECK(ann_out != nullptr && ann_out->est_l1_bytes > 0 &&
+                   ann_out->est_l2_bytes > 0 && ann_out->est_tlb_pages > 0);
+    }
+
+    return true;
+}
+
+PGAS_TEST(surrogate_subgraph_wall_observations_activate_gp) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const TuningConfig tuning;
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
+
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "sg_obs_in");
+    in.set_estimates({{0, 512}, {0, 512}});
+    Func blur("sg_obs_blur"), out("sg_obs_out");
+    blur(x, y) = (in(clamp(x - 1, 0, 511), y) + in(x, y) + in(clamp(x + 1, 0, 511), y)) * 0.333f;
+    out(x, y) = (blur(x, clamp(y - 1, 0, 511)) + blur(x, y) + blur(x, clamp(y + 1, 0, 511))) * 0.333f;
+    out.set_estimates({{0, 512}, {0, 512}});
+    Pipeline pipe(out);
+
+    const FuncGraphInfo dag = analyze_func_graph(pipe, cpu_t, cpu_hw, tuning);
+    PGAS_CHECK(!dag.subgraphs.empty());
+    const Subgraph &sg = dag.subgraphs[0];
+    const FuncNode *out_n = dag.find_node(out.name());
+    const FuncNode *blur_n = dag.find_node(blur.name());
+    PGAS_CHECK(out_n != nullptr && blur_n != nullptr);
+
+    SurrogateModel surrogate(cpu_hm);
+    for (double w : surrogate.prior_weights()) {
+        PGAS_CHECK(std::isfinite(w) && w > 0.0);
+    }
+
+    const TraceReport empty_trace;
+    struct Variant {
+        int tx;
+        int ty;
+        int unroll;
+        double wall_ns;
+    };
+    const Variant variants[] = {
+        {16, 8, 1, 4.2e5},
+        {32, 16, 1, 3.1e5},
+        {32, 32, 2, 2.2e5},
+        {64, 32, 2, 2.4e5},
+        {64, 64, 4, 3.6e5},
+    };
+
+    for (const Variant &v : variants) {
+        ScheduleTree cand = safe_root_schedule(dag, cpu_t, cpu_hw);
+        if (FuncScheduleSpec *bs = cand.spec_for(*blur_n)) {
+            bs->placement = PlacementKind::ComputeInline;
+            bs->stages.clear();
+        }
+        FuncScheduleSpec *os = cand.spec_for(*out_n);
+        PGAS_CHECK(os != nullptr);
+        os->tile_x = v.tx;
+        os->tile_y = v.ty;
+        os->unroll_factor = v.unroll;
+        surrogate.record_subgraph_wall_observation(
+            cand, dag, empty_trace, sg, cpu_hm, tuning.pruner, v.wall_ns);
+    }
+
+    PGAS_CHECK(surrogate.num_observations() == 5);
+    PGAS_CHECK(surrogate.num_func_observations(out_n->name) == 5);
+
+    surrogate.fit(tuning.search.nnls_ridge_lambda, SurrogateMode::Hybrid);
+    for (double w : surrogate.weights()) {
+        PGAS_CHECK(std::isfinite(w) && w >= 0.0);
+    }
+
+    // Score a new candidate variant of the sink Func via `CostAlgebra` features and verify GP activation.
+    ScheduleTree probe = safe_root_schedule(dag, cpu_t, cpu_hw);
+    if (FuncScheduleSpec *bs = probe.spec_for(*blur_n)) {
+        bs->placement = PlacementKind::ComputeInline;
+        bs->stages.clear();
+    }
+    FuncScheduleSpec *probe_os = probe.spec_for(*out_n);
+    PGAS_CHECK(probe_os != nullptr);
+    probe_os->tile_x = 48;
+    probe_os->tile_y = 32;
+    probe_os->unroll_factor = 2;
+
+    const SubgraphFootprintPlan plan =
+        compute_subgraph_footprints(probe, dag, empty_trace, sg, cpu_hw);
+    const SubgraphCostBreakdown bd =
+        evaluate_subgraph_cost_breakdown_readonly(probe, dag, empty_trace, sg, plan, cpu_hm, tuning.pruner);
+    const auto feat = SurrogateModel::extract_features_from_cost_terms(bd.total);
+    PGAS_CHECK(feat == bd.total.to_surrogate_features());
+
+    bool used_gp = false;
+    const double score_ns =
+        surrogate.predict_func_candidate_score_ns(out_n->name, *probe_os, feat, &used_gp);
+    PGAS_CHECK(used_gp);
+    PGAS_CHECK(std::isfinite(score_ns) && score_ns >= 0.0);
+
+    // Verify `extract_features_from_cost_terms` counter overrides when `FuncProfileMetrics` is present.
+    FuncProfileMetrics meas;
+    meas.bytes_loaded = 100000;
+    meas.bytes_stored = 50000;
+    meas.parallel_tasks = 32;
+    meas.num_allocs = 2;
+    meas.scalar_loads = 10;
+    meas.gathers = 5;
+    const auto meas_feat = SurrogateModel::extract_features_from_cost_terms(bd.total, &meas);
+    PGAS_CHECK(std::abs((meas_feat[1] + meas_feat[2] + meas_feat[3]) - 150000.0) < 1e-6);
+    PGAS_CHECK(std::abs(meas_feat[4] - 40.0) < 1e-9);
+    PGAS_CHECK(std::abs(meas_feat[5] - 30.0) < 1e-9);
+
+    return true;
+}
+
+PGAS_TEST(wrap_edge_gpu_threadgroup_cap_clamped_against_3d_host) {
+    const Target gpu_t("arm-64-macos-metal");
+    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_t, /*allow_host_probe=*/false);
+    gpu_hw.gpu.max_threads_per_threadgroup = 1024;
+    gpu_hw.gpu.max_threadgroup_dim_z = 64;
+    gpu_hw.gpu.threadgroup_memory_bytes = 32768;
+    const TuningConfig tuning;
+    const HardwareModel gpu_hm = HardwareModel::from_profile(gpu_t, gpu_hw, tuning);
+
+    Var d("d"), x("x"), y("y");
+    ImageParam filt(Float(32), 2, "we_filt");  // Intentionally omit estimates to stress `_im` wrapper
+    ImageParam act(Float(32), 3, "we_act");
+    act.set_estimates({{0, 32}, {0, 64}, {0, 64}});
+    RDom r(0, 32, "we_r");
+    Func pw("we_pw"), out("we_out");
+    pw(d, x, y) = 0.0f;
+    pw(d, x, y) += filt(d, r) * act(r, x, y);
+    out(d, x, y) = max(0.0f, pw(d, x, y));
+    out.set_estimates({{0, 16}, {0, 64}, {0, 64}});
+    Pipeline pipe(out);
+
+    const FuncGraphInfo dag = analyze_func_graph(pipe, gpu_t, gpu_hw, tuning);
+    PGAS_CHECK(!dag.subgraphs.empty());
+    const Subgraph &sg = dag.subgraphs[0];
+    const FuncNode *out_n = dag.find_node(out.name());
+    const FuncNode *pw_n = dag.find_node(pw.name());
+    const FuncNode *filt_n = dag.find_node("we_filt_im");
+    PGAS_CHECK(out_n != nullptr && pw_n != nullptr && filt_n != nullptr);
+
+    ScheduleTree cand = safe_root_schedule(dag, gpu_t, gpu_hw);
+    // Configure `out` with 3D GPU threads `(16, 2, 8) = 256` (`<= 1024`).
+    FuncScheduleSpec *os = cand.spec_for(*out_n);
+    PGAS_CHECK(os != nullptr);
+    StageScheduleSpec ost;
+    ost.stage_index = 0;
+    ost.splits = {
+        {"d", "pg_co", "pg_tx", 16, TailStrategy::GuardWithIf, false},
+        {"x", "pg_bx", "pg_s0f", 16, TailStrategy::GuardWithIf, false},
+        {"pg_s0f", "pg_ty", "pg_txi", 8, TailStrategy::GuardWithIf, false},
+        {"y", "pg_by", "pg_s1f", 16, TailStrategy::GuardWithIf, false},
+        {"pg_s1f", "pg_tz", "pg_tyi", 2, TailStrategy::GuardWithIf, false},
+    };
+    ost.reorder_vars = {"pg_txi", "pg_tyi", "pg_tx", "pg_ty", "pg_tz", "pg_bx", "pg_by", "pg_co"};
+    ost.bindings = {
+        {"pg_txi", LoopAnnotation::Unroll, false},
+        {"pg_tyi", LoopAnnotation::Unroll, false},
+        {"pg_tx", LoopAnnotation::GPUThread, false},
+        {"pg_ty", LoopAnnotation::GPUThread, false},
+        {"pg_tz", LoopAnnotation::GPUThread, false},
+        {"pg_bx", LoopAnnotation::GPUBlock, false},
+        {"pg_by", LoopAnnotation::GPUBlock, false},
+        {"pg_co", LoopAnnotation::GPUBlock, false},
+    };
+    os->stages = {ost};
+
+    if (FuncScheduleSpec *pws = cand.spec_for(*pw_n)) {
+        pws->placement = PlacementKind::ComputeAt;
+        pws->compute_at_func = out_n->name;
+        pws->compute_at_var = "pg_tx";
+        pws->memory_type = MemoryType::Register;
+        pws->stages.clear();
+    }
+
+    // Attach a `(bx=4, by=16)` `WrapEdge` `.in()` at `out.pg_bx`: combined `max(16,4)*max(2,16)*8 = 2048 > 1024`.
+    FuncScheduleSpec *fs = cand.spec_for(*filt_n);
+    PGAS_CHECK(fs != nullptr);
+    StagingSpec vn;
+    vn.kind = StagingKind::WrapEdge;
+    vn.consumer_funcs = {pw_n->name};
+    vn.anchor_func = out_n->name;
+    vn.compute_at_var = "pg_bx";
+    vn.memory_type = MemoryType::GPUShared;
+    vn.bx = 4;
+    vn.by = 16;
+    vn.vec_lanes = 4;
+    vn.est_bytes = 2048;
+    fs->stagings = {vn};
+
+    const TraceReport empty_trace;
+    const SubgraphFootprintPlan raw_plan =
+        compute_subgraph_footprints(cand, dag, empty_trace, sg, gpu_hw);
+    const auto raw_v = check_subgraph_capacities(cand, dag, sg, raw_plan, gpu_hm, 0, tuning);
+    PGAS_CHECK(raw_v.has_value() && raw_v->kind == RejectKind::GpuThreads);
+    PGAS_CHECK(raw_v->observed == 2048 && raw_v->budget == 1024);
+
+    // `legalize_schedule` clamps `vn.by` from 16 to 8 (`16 * 8 * 8 = 1024 <= 1024`).
+    legalize_schedule(cand, dag, &empty_trace, gpu_t, gpu_hw, tuning);
+    PGAS_CHECK(!fs->stagings.empty() && fs->stagings[0].by == 8);
+    const SubgraphFootprintPlan leg_plan =
+        compute_subgraph_footprints(cand, dag, empty_trace, sg, gpu_hw);
+    const auto leg_v = check_subgraph_capacities(cand, dag, sg, leg_plan, gpu_hm, 0, tuning);
+    PGAS_CHECK(!leg_v.has_value());
+
     return true;
 }
 

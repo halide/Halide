@@ -3,6 +3,9 @@
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
+#include "analysis/ProxyTrace.h"
+#include "estimates/CostAlgebra.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "runner/Runner.h"
 #include "schedule/Schedule.h"
@@ -44,6 +47,7 @@ private:
     std::vector<StageObservation> observations_;
 
 public:
+    explicit SurrogateModel(const HardwareModel &hw_model);
     explicit SurrogateModel(const HardwareProfile &hw);
 
     static FeatureVec compute_roofline_prior(const HardwareProfile &hw);
@@ -54,6 +58,19 @@ public:
                                        const FuncProfileMetrics *metrics,
                                        const HardwareProfile &hw,
                                        const EvaluatedFuncState *eval_state = nullptr);
+
+    static FeatureVec extract_features_from_cost_terms(const StageCostTerms &terms,
+                                                       const FuncProfileMetrics *metrics = nullptr);
+
+    // Records an un-profiled subgraph/group wall-clock measurement against `CostAlgebra` cost
+    // terms and the primary sink Func's 4D numeric tile/unroll coordinates.
+    void record_subgraph_wall_observation(const ScheduleTree &cand,
+                                          const FuncGraphInfo &dag,
+                                          const TraceReport &trace,
+                                          const Subgraph &sg,
+                                          const HardwareModel &hw_model,
+                                          const PrunerConfig &ptune,
+                                          double measured_wall_ns);
 
     void add_observation(const FeatureVec &x,
                          double measured_time_ns,

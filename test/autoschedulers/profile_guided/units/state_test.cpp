@@ -5,9 +5,12 @@
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
-#include "search/Pruner.h"
+#include "schedule/RealizationTree.h"
 #include "schedule/Simulation.h"
+#include "search/FusionGroups.h"
+#include "search/Pruner.h"
 #include "synthesis/Candidates.h"
+#include "tactics/TacticSupport.h"
 
 namespace {
 
@@ -173,6 +176,499 @@ PGAS_TEST(schedule_state_rdom_compute_and_transitive_inline_ops) {
                                  total_node_alu_ops(dag.nodes[bi]) +
                                  total_node_alu_ops(dag.nodes[ci]);
     PGAS_CHECK(diag.funcs[ci].realized_ast_ops == expected_ops);
+    return true;
+}
+
+PGAS_TEST(canonical_group_sinks_parity_across_inline_root_extern_and_wrappers) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw);
+    Var x("x"), y("y");
+
+    ImageParam in(Float(32), 2, "cgs_in");
+    in.set_estimates({{0, 64}, {0, 64}});
+    Func clamped = BoundaryConditions::repeat_edge(in, {{0, 64}, {0, 64}});
+
+    Func inl("cgs_inl"), root_mid("cgs_root_mid"), ext("cgs_ext");
+    Func nested_a("cgs_nested_a"), nested_b("cgs_nested_b"), out1("cgs_out1"), out2("cgs_out2");
+
+    inl(x, y) = clamped(x, y) * 2.0f;
+    root_mid(x, y) = inl(x, y) + 1.0f;
+    ext.define_extern("cgs_dummy_extern", {root_mid}, Float(32), 2);
+    nested_a(x, y) = ext(x, y) * 0.5f;
+    nested_b(x, y) = nested_a(x, clamp(y - 1, 0, 63)) + nested_a(x, y);
+    out1(x, y) = nested_b(x, y) + 3.0f;
+    out2(x, y) = root_mid(x, y) * 4.0f;
+    out1.set_estimates({{0, 64}, {0, 64}});
+    out2.set_estimates({{0, 64}, {0, 64}});
+
+    Pipeline p({out1, out2});
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+
+    int im_wrap_idx = -1;
+    for (const FuncNode &fn : dag.nodes) {
+        if (fn.is_wrapper && fn.producers.empty()) {
+            im_wrap_idx = fn.topo_index;
+            break;
+        }
+    }
+    PGAS_CHECK(im_wrap_idx >= 0);
+
+    const int inl_idx = dag.find_node(inl.name())->topo_index;
+    const int root_mid_idx = dag.find_node(root_mid.name())->topo_index;
+    const int ext_idx = dag.find_node(ext.name())->topo_index;
+    const int nested_a_idx = dag.find_node(nested_a.name())->topo_index;
+    const int nested_b_idx = dag.find_node(nested_b.name())->topo_index;
+    const int out1_idx = dag.find_node(out1.name())->topo_index;
+    const int out2_idx = dag.find_node(out2.name())->topo_index;
+
+    ScheduleTree tree = generate_baseline_schedule(dag, cpu_t, cpu_hw);
+    tree.funcs[im_wrap_idx].placement = PlacementKind::ComputeInline;
+    tree.funcs[im_wrap_idx].clear_anchors();
+    tree.funcs[inl_idx].placement = PlacementKind::ComputeInline;
+    tree.funcs[inl_idx].clear_anchors();
+    tree.funcs[root_mid_idx].placement = PlacementKind::ComputeRoot;
+    tree.funcs[root_mid_idx].clear_anchors();
+
+    // Even if an `extern` Func's spec is non-root, its canonical sink must remain itself.
+    tree.funcs[ext_idx].placement = PlacementKind::ComputeAt;
+    tree.funcs[ext_idx].compute_at_func = out1.name();
+    tree.funcs[ext_idx].compute_at_var = "y";
+
+    // Two-hop transitive chain: `nested_a -> nested_b -> out1`.
+    tree.funcs[nested_b_idx].placement = PlacementKind::StoreAtComputeAt;
+    tree.funcs[nested_b_idx].store_at_func = out1.name();
+    tree.funcs[nested_b_idx].store_at_var = "y";
+    tree.funcs[nested_b_idx].compute_at_func = out1.name();
+    tree.funcs[nested_b_idx].compute_at_var = "y";
+
+    tree.funcs[nested_a_idx].placement = PlacementKind::ComputeAt;
+    tree.funcs[nested_a_idx].compute_at_func = nested_b.name();
+    tree.funcs[nested_a_idx].compute_at_var = "y";
+
+    tree.funcs[out1_idx].placement = PlacementKind::ComputeRoot;
+    tree.funcs[out1_idx].compute_with_func = out2.name();
+    tree.funcs[out1_idx].compute_with_var = "y";
+    tree.funcs[out2_idx].placement = PlacementKind::ComputeRoot;
+
+    const std::vector<FuncId> canon = resolve_canonical_group_sinks(dag, tree);
+    const std::vector<int> fg_sinks = group_sinks(dag, tree);
+    const std::vector<int> rh_sinks = root_host_indices(dag, tree);
+    PGAS_CHECK(canon.size() == dag.nodes.size());
+    PGAS_CHECK(fg_sinks.size() == canon.size() && rh_sinks.size() == canon.size());
+    for (size_t i = 0; i < canon.size(); ++i) {
+        PGAS_CHECK(fg_sinks[i] == canon[i]);
+        PGAS_CHECK(rh_sinks[i] == canon[i]);
+    }
+    PGAS_CHECK(canon[im_wrap_idx] == kInlinedGroupSink);
+    PGAS_CHECK(canon[inl_idx] == kInlinedGroupSink);
+    PGAS_CHECK(canon[root_mid_idx] == root_mid_idx);
+    PGAS_CHECK(canon[ext_idx] == ext_idx);
+    PGAS_CHECK(canon[nested_b_idx] == out1_idx);
+    PGAS_CHECK(canon[nested_a_idx] == out1_idx);
+    PGAS_CHECK(canon[out1_idx] == out1_idx);
+    PGAS_CHECK(canon[out2_idx] == out2_idx);
+
+    const RealizationTree rt = build_realization_tree(dag, nullptr, tree, cpu_hm);
+    const FusionGroupNode *g1 = rt.group_for_func(out1_idx);
+    const FusionGroupNode *g2 = rt.group_for_func(out2_idx);
+    PGAS_CHECK(g1 != nullptr && g2 != nullptr);
+    PGAS_CHECK(g1->compute_with_peers == std::vector<FuncId>{out2_idx});
+    PGAS_CHECK(g2->compute_with_peers == std::vector<FuncId>{out1_idx});
+
+    // Sparse `ScheduleTree` omitting `_im` wrapper and `ext`, plus a broken `ComputeAt` cycle.
+    ScheduleTree sparse_tree;
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if (fs.func_index == im_wrap_idx || fs.func_index == ext_idx) {
+            continue;
+        }
+        FuncScheduleSpec copy = fs;
+        if (copy.func_index == nested_a_idx) {
+            copy.compute_at_func = nested_b.name();
+        } else if (copy.func_index == nested_b_idx) {
+            copy.compute_at_func = nested_a.name();
+        }
+        sparse_tree.funcs.push_back(std::move(copy));
+    }
+    const std::vector<FuncId> sparse_canon = resolve_canonical_group_sinks(dag, sparse_tree);
+    const std::vector<int> sparse_fg = group_sinks(dag, sparse_tree);
+    const std::vector<int> sparse_rh = root_host_indices(dag, sparse_tree);
+    for (size_t i = 0; i < sparse_canon.size(); ++i) {
+        PGAS_CHECK(sparse_fg[i] == sparse_canon[i]);
+        PGAS_CHECK(sparse_rh[i] == sparse_canon[i]);
+    }
+    PGAS_CHECK(sparse_canon[im_wrap_idx] == kInlinedGroupSink);
+    PGAS_CHECK(sparse_canon[ext_idx] == ext_idx);
+    PGAS_CHECK(sparse_canon[nested_a_idx] >= 0 && sparse_canon[nested_b_idx] >= 0);
+    return true;
+}
+
+PGAS_TEST(realization_tree_visitor_loop_provenance_staging_and_edges) {
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "rtv_in");
+    ImageParam wgt(Float(32), 2, "rtv_wgt");
+    in.set_estimates({{0, 64}, {0, 64}});
+    wgt.set_estimates({{0, 16}, {0, 64}});
+
+    Func src("rtv_src"), inl_blur("rtv_inl_blur"), clone_cons("rtv_clone_cons");
+    Func lane_acc("rtv_lane_acc"), conv("rtv_conv"), out("rtv_out");
+    RDom rk(0, 16, "rk");
+
+    src(x, y) = in(clamp(x, 0, 63), clamp(y, 0, 63)) * 1.25f;
+    inl_blur(x, y) = src(x - 1, y) + src(x + 1, y);
+    clone_cons(x, y) = src(x, y) + 2.0f;
+    lane_acc(x, y) = inl_blur(x, y) * 0.5f;
+    conv(x, y) = 0.0f;
+    conv(x, y) += lane_acc(x, y) * wgt(rk, clamp(y, 0, 63));
+    out(x, y) = conv(x, y) + clone_cons(x, y);
+    out.set_estimates({{0, 64}, {0, 64}});
+
+    Pipeline p(out);
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw);
+    FuncGraphInfo dag = analyze_func_graph(p, cuda_t, gpu_hw);
+
+    const int src_idx = dag.find_node(src.name())->topo_index;
+    const int inl_idx = dag.find_node(inl_blur.name())->topo_index;
+    const int clone_cons_idx = dag.find_node(clone_cons.name())->topo_index;
+    const int lane_acc_idx = dag.find_node(lane_acc.name())->topo_index;
+    const int conv_idx = dag.find_node(conv.name())->topo_index;
+    const int out_idx = dag.find_node(out.name())->topo_index;
+
+    ScheduleTree tree = safe_root_schedule(dag, cuda_t, gpu_hw);
+    tree.funcs[inl_idx].placement = PlacementKind::ComputeInline;
+    tree.funcs[inl_idx].stages.clear();
+    tree.funcs[inl_idx].clear_anchors();
+
+    // Configure `conv` stage 0 with single-dim split+refuse (`origin_dim == 0, mask == 0x1`)
+    // and multi-dim fuse (`origin_dim == -1, mask == 0x3`), plus `GPULane` and `GPUThread`.
+    {
+        StageScheduleSpec s0;
+        s0.stage_index = 0;
+        s0.splits.push_back({"x", "blk_x", "sub_x", 32, TailStrategy::GuardWithIf, false});
+        s0.splits.push_back({"sub_x", "re_xo", "re_xi", 8, TailStrategy::GuardWithIf, false});
+        s0.splits.push_back({"y", "blk_y", "thr_y", 8, TailStrategy::GuardWithIf, false});
+        s0.fuses.push_back({"re_xi", "re_xo", "lane_x"});
+        s0.fuses.push_back({"blk_x", "blk_y", "grid_xy"});
+        s0.reorder_vars = {"lane_x", "thr_y", "grid_xy"};
+        s0.bindings = {{"lane_x", LoopAnnotation::GPULane, false},
+                       {"thr_y", LoopAnnotation::GPUThread, false},
+                       {"grid_xy", LoopAnnotation::GPUBlock, false}};
+
+        StageScheduleSpec s1;
+        s1.stage_index = 1;
+        s1.splits.push_back({"x", "u_bx", "u_lx", 32, TailStrategy::GuardWithIf, false});
+        s1.splits.push_back({"y", "u_by", "u_ty", 8, TailStrategy::GuardWithIf, false});
+        s1.splits.push_back({"rk", "r_step", "r_unr", 4, TailStrategy::GuardWithIf, true});
+        s1.reorder_vars = {"r_unr", "u_lx", "u_ty", "r_step", "u_bx", "u_by"};
+        s1.bindings = {{"r_unr", LoopAnnotation::Unroll, true},
+                       {"u_lx", LoopAnnotation::GPULane, false},
+                       {"u_ty", LoopAnnotation::GPUThread, false},
+                       {"u_bx", LoopAnnotation::GPUBlock, false},
+                       {"u_by", LoopAnnotation::GPUBlock, false}};
+
+        tree.funcs[conv_idx].placement = PlacementKind::ComputeRoot;
+        tree.funcs[conv_idx].stages = {s0, s1};
+    }
+
+    // Attach `lane_acc` inside `conv.lane_x` (`WarpCooperative`, `Register`).
+    tree.funcs[lane_acc_idx].placement = PlacementKind::ComputeAt;
+    tree.funcs[lane_acc_idx].compute_at_func = conv.name();
+    tree.funcs[lane_acc_idx].compute_at_var = "lane_x";
+    tree.funcs[lane_acc_idx].memory_type = MemoryType::Register;
+    tree.funcs[lane_acc_idx].stages = {StageScheduleSpec{}};
+
+    // Configure `clone_cons` on CPU-like serial/vector loops with `SMEStreaming` to test scopes/roles.
+    {
+        StageScheduleSpec cs0;
+        cs0.stage_index = 0;
+        cs0.splits.push_back({"y", "c_yo", "c_yi", 16, TailStrategy::GuardWithIf, false});
+        cs0.splits.push_back({"x", "c_xo", "c_xi", 4, TailStrategy::GuardWithIf, false});
+        cs0.reorder_vars = {"c_xi", "c_xo", "c_yi", "c_yo"};
+        cs0.bindings = {{"c_xi", LoopAnnotation::Vectorize, false}};
+        add_target_directive(cs0.target_directives,
+                             TargetDirective{TargetDirectiveKind::SMEStreaming, "c_yo", 0});
+        tree.funcs[clone_cons_idx].placement = PlacementKind::ComputeRoot;
+        tree.funcs[clone_cons_idx].stages = {cs0};
+    }
+
+    // Add `WrapEdge` (`GPUSharedAsync` into `lane_acc` at `conv.grid_xy`, 16x16 > 32x8 on dim 1)
+    // and `SplitCone` (`Stack` into `clone_cons` at `c_yi`) on `src`.
+    {
+        StagingSpec wrap;
+        wrap.kind = StagingKind::WrapEdge;
+        wrap.consumer_funcs = {lane_acc.name()};
+        wrap.anchor_func = conv.name();
+        wrap.compute_at_var = "grid_xy";
+        wrap.memory_type = MemoryType::GPUSharedAsync;
+        wrap.bx = 16;
+        wrap.by = 16;
+        wrap.est_bytes = 2048;
+
+        StagingSpec split_cone;
+        split_cone.kind = StagingKind::SplitCone;
+        split_cone.consumer_funcs = {clone_cons.name()};
+        split_cone.anchor_func = clone_cons.name();
+        split_cone.compute_at_var = "c_yi";
+        split_cone.memory_type = MemoryType::Stack;
+        split_cone.est_bytes = 256;
+
+        tree.funcs[src_idx].stagings = {wrap, split_cone};
+    }
+
+    // Verify `simulate_stage_loops` and `stage_scope_path` loop provenance directly.
+    const SimulatedStage sim0 =
+        simulate_stage_loops(dag.nodes[conv_idx], nullptr, tree.funcs[conv_idx].stages[0]);
+    PGAS_CHECK(sim0.valid && sim0.inner_to_outer.size() == 3);
+    const auto scope0 = stage_scope_path(dag.nodes[conv_idx], sim0, {});
+    PGAS_CHECK(scope0.size() == 3);
+    PGAS_CHECK(scope0[0].var_name == "grid_xy" && scope0[0].origin_dim == -1 &&
+               scope0[0].origin_dim_mask == 0x3u);
+    PGAS_CHECK(scope0[1].var_name == "thr_y" && scope0[1].origin_dim == 1 &&
+               scope0[1].origin_dim_mask == 0x2u);
+    PGAS_CHECK(scope0[2].var_name == "lane_x" && scope0[2].origin_dim == 0 &&
+               scope0[2].origin_dim_mask == 0x1u);
+
+    const RealizationTree rt = build_realization_tree(dag, nullptr, tree, gpu_hm);
+
+    size_t visited_groups = 0;
+    size_t visited_instances = 0;
+    size_t visited_loops = 0;
+    size_t visited_edges = 0;
+    bool saw_wrap_edge_inst = false;
+    bool saw_split_cone_inst = false;
+    bool saw_split_cone_edge = false;
+    bool saw_composed_blur_edge = false;
+
+    bool visitor_checks_ok = true;
+    auto vcheck = [&](bool cond, int line) {
+        if (!cond) {
+            std::cerr << "VISITOR CHECK FAILED at " << __FILE__ << ":" << line << "\n";
+            visitor_checks_ok = false;
+        }
+    };
+
+    visit_realization_tree(
+        rt,
+        [&](const FusionGroupNode &gn) {
+            ++visited_groups;
+            if (gn.sink_func == conv_idx) {
+                vcheck(gn.uses_gpu, __LINE__);
+                vcheck(gn.inlined_members.test(inl_idx), __LINE__);
+                vcheck(gn.realized_members.test(conv_idx) && gn.realized_members.test(lane_acc_idx), __LINE__);
+                vcheck(gn.max_gpu_threads[0] == 32 && gn.max_gpu_threads[1] == 16 &&
+                           gn.max_gpu_threads[2] == 1,
+                       __LINE__);
+                vcheck(gn.peak_shared_bytes >= 2048, __LINE__);
+            }
+        },
+        [&](const StageInstanceNode &sn) {
+            ++visited_instances;
+            if (sn.func_id == lane_acc_idx && sn.kind == StageInstanceKind::PureStage) {
+                vcheck(sn.memory_tier == MemoryTierId::Register, __LINE__);
+                vcheck(sn.active_scope == ExecutionScope::WarpCooperative, __LINE__);
+            }
+            if (sn.func_id == src_idx && sn.kind == StageInstanceKind::WrapEdge) {
+                saw_wrap_edge_inst = true;
+                vcheck(sn.memory_tier == MemoryTierId::GPUSharedAsync, __LINE__);
+                vcheck(sn.active_scope == ExecutionScope::BlockOrCore, __LINE__);
+                vcheck(sn.gpu_threads == (std::array<int, 3>{16, 16, 1}), __LINE__);
+            }
+            if (sn.func_id == src_idx && sn.kind == StageInstanceKind::SplitCone) {
+                saw_split_cone_inst = true;
+                vcheck(sn.memory_tier == MemoryTierId::CPUStack, __LINE__);
+                vcheck(sn.active_scope == ExecutionScope::ClusterStreaming, __LINE__);
+            }
+        },
+        [&](const LoopLevelNode &ln) {
+            ++visited_loops;
+            if (ln.owner_func == conv_idx && ln.stage_index == 0) {
+                if (ln.var_name == "grid_xy") {
+                    vcheck(ln.origin_dim == -1 && ln.origin_dim_mask == 0x3u, __LINE__);
+                    vcheck(ln.touches_pure_dim(0) && ln.touches_pure_dim(1), __LINE__);
+                    vcheck(ln.exec_scope == ExecutionScope::BlockOrCore, __LINE__);
+                    vcheck(ln.role == LoopRole::GridOuter, __LINE__);
+                } else if (ln.var_name == "thr_y") {
+                    vcheck(ln.origin_dim == 1 && ln.origin_dim_mask == 0x2u, __LINE__);
+                    vcheck(ln.exec_scope == ExecutionScope::Thread, __LINE__);
+                    vcheck(ln.role == LoopRole::SubgroupOrLane, __LINE__);
+                } else if (ln.var_name == "lane_x") {
+                    vcheck(ln.origin_dim == 0 && ln.origin_dim_mask == 0x1u, __LINE__);
+                    vcheck(ln.exec_scope == ExecutionScope::WarpCooperative, __LINE__);
+                    vcheck(ln.role == LoopRole::SubgroupOrLane, __LINE__);
+                }
+            }
+            if (ln.owner_func == conv_idx && ln.stage_index == 1) {
+                if (ln.var_name == "r_step") {
+                    vcheck(ln.is_rvar && ln.origin_dim == -1 && ln.origin_dim_mask == 0u, __LINE__);
+                    vcheck(ln.step_extent == 4 && ln.role == LoopRole::ReductionOuter, __LINE__);
+                } else if (ln.var_name == "r_unr") {
+                    vcheck(ln.is_rvar && ln.role == LoopRole::VectorOrUnroll, __LINE__);
+                }
+            }
+            if (ln.owner_func == clone_cons_idx && ln.stage_index == 0) {
+                if (ln.var_name == "c_yo") {
+                    vcheck(ln.exec_scope == ExecutionScope::ClusterStreaming, __LINE__);
+                    vcheck(ln.role == LoopRole::TileOuter, __LINE__);
+                } else if (ln.var_name == "c_yi") {
+                    vcheck(ln.role == LoopRole::SubtileInner, __LINE__);
+                } else if (ln.var_name == "c_xo") {
+                    vcheck(ln.role == LoopRole::SubtileInner, __LINE__);
+                } else if (ln.var_name == "c_xi") {
+                    vcheck(ln.exec_scope == ExecutionScope::ThreadSIMD, __LINE__);
+                    vcheck(ln.role == LoopRole::VectorOrUnroll, __LINE__);
+                }
+            }
+        },
+        [&](const ResolvedEdgeNode &en) {
+            ++visited_edges;
+            if (en.producer_func == src_idx && en.consumer_func == clone_cons_idx) {
+                saw_split_cone_edge = en.via_split_cone;
+                vcheck(en.source_tier == MemoryTierId::CPUStack, __LINE__);
+                vcheck(!en.req_box.empty() && en.reuse_ratio > 0.0, __LINE__);
+            }
+            if (en.producer_func == src_idx && en.consumer_func == lane_acc_idx) {
+                saw_composed_blur_edge = true;
+                vcheck(!en.via_split_cone, __LINE__);
+                vcheck(en.source_tier == MemoryTierId::GPUSharedAsync, __LINE__);
+                vcheck(!en.relation.dims.empty() && en.relation.dims[0].stencil_span() == 3, __LINE__);
+            }
+        });
+
+    PGAS_CHECK(visitor_checks_ok);
+
+    PGAS_CHECK(visited_groups == rt.groups.size());
+    PGAS_CHECK(visited_instances == rt.instances.size());
+    PGAS_CHECK(visited_loops == rt.loops.size());
+    PGAS_CHECK(visited_edges == rt.edges.size());
+    PGAS_CHECK(saw_wrap_edge_inst && saw_split_cone_inst);
+    PGAS_CHECK(saw_split_cone_edge && saw_composed_blur_edge);
+
+    // Single-lambda `visit_realization_tree` invocation must skip unhandled node types cleanly.
+    size_t loop_only_count = 0;
+    visit_realization_tree(rt, [&](const LoopLevelNode &) { ++loop_only_count; });
+    PGAS_CHECK(loop_only_count == rt.loops.size());
+    (void)out_idx;
+    return true;
+}
+
+PGAS_TEST(realization_tree_arbitrary_loop_names_and_schedule_query_invalidation) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw);
+    Var u("u"), v("v");
+
+    Buffer<uint16_t, 2> raw_in(256, 128);
+    raw_in.fill(64);
+    Func lut("sq_lut"), mid("sq_mid"), out("sq_out");
+    lut(u) = cast<float>(clamp(u, 0, 1023)) * 0.25f;
+    mid(u, v) = raw_in(clamp(u, 0, 255), clamp(v, 0, 127)) + uint16_t{2};
+    out(u, v) = lut(clamp(cast<int>(mid(u, v)) + cast<int>(mid(clamp(u + 1, 0, 255), v)), 0, 1023));
+    out.set_estimates({{0, 256}, {0, 128}});
+
+    Pipeline p(out);
+    FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+    PGAS_CHECK(dag.subgraphs.size() >= 2);
+
+    const FuncId lut_id = dag.find_node_index(lut.name());
+    const FuncId mid_id = dag.find_node_index(mid.name());
+    const FuncId out_id = dag.find_node_index(out.name());
+    PGAS_CHECK(lut_id >= 0 && mid_id >= 0 && out_id >= 0);
+
+    const Subgraph &lut_sg = dag.subgraphs[static_cast<size_t>(dag.nodes[lut_id].subgraph_id)];
+    const Subgraph &out_sg = dag.subgraphs[static_cast<size_t>(dag.nodes[out_id].subgraph_id)];
+    PGAS_CHECK(lut_sg.id != out_sg.id);
+
+    ScheduleTree tree = safe_root_schedule(dag, cpu_t, cpu_hw);
+
+    // 1. 1D Y-strip + inner U-subtile using custom names with zero "xo"/"tile"/"bx" substrings.
+    {
+        StageScheduleSpec st;
+        st.stage_index = 0;
+        st.splits.push_back({"v", "my_ custom_strip", "row_walk", 32, TailStrategy::ShiftInwards, false});
+        st.splits.push_back({"u", "u_sub_x", "lane_pack", 8, TailStrategy::ShiftInwards, false});
+        st.reorder_vars = {"lane_pack", "u_sub_x", "row_walk", "my_ custom_strip"};
+        st.bindings = {{"lane_pack", LoopAnnotation::Vectorize, false},
+                       {"my_ custom_strip", LoopAnnotation::Parallel, false}};
+        tree.funcs[out_id].placement = PlacementKind::ComputeRoot;
+        tree.funcs[out_id].stages = {st};
+    }
+
+    tree.funcs[mid_id].placement = PlacementKind::ComputeAt;
+    tree.funcs[mid_id].compute_at_func = out.name();
+    tree.funcs[mid_id].compute_at_var = "u_sub_x";
+    tree.funcs[mid_id].memory_type = MemoryType::Stack;
+
+    ScheduleQuery query(dag, nullptr, tree, cpu_hm);
+    const RealizationTree *rt_ptr1 = &query.realization_tree();
+    const RealizationTree *rt_ptr2 = &query.realization_tree();
+    const ScheduleSimulation *sim_ptr1 = &query.simulation();
+    const ScheduleSimulation *sim_ptr2 = &query.simulation();
+    const SubgraphFootprintPlan *lut_fp_ptr1 = &query.footprints(lut_sg);
+    const SubgraphFootprintPlan *out_fp_ptr1 = &query.footprints(out_sg);
+    PGAS_CHECK(rt_ptr1 == rt_ptr2 && sim_ptr1 == sim_ptr2);
+    PGAS_CHECK(&query.footprints(lut_sg) == lut_fp_ptr1);
+    PGAS_CHECK(&query.footprints(out_sg) == out_fp_ptr1);
+
+    PGAS_CHECK(!rt_ptr1->is_dim_tiled_at_or_outside(out_id, "my_ custom_strip", 0, 256));
+    PGAS_CHECK(!rt_ptr1->is_dim_tiled_at_or_outside(out_id, "row_walk", 0, 256));
+    PGAS_CHECK(rt_ptr1->is_dim_tiled_at_or_outside(out_id, "my_ custom_strip", 1, 128));
+    PGAS_CHECK(rt_ptr1->is_dim_tiled_at_or_outside(out_id, "u_sub_x", 0, 256));
+    PGAS_CHECK(!rt_ptr1->is_dim_tiled_at_or_outside(out_id, "__root", 0, 256));
+
+    PGAS_CHECK(!rt_ptr1->is_inner_subtile_loop(out_id, "my_ custom_strip", 0, 256));
+    PGAS_CHECK(!rt_ptr1->is_inner_subtile_loop(out_id, "my_ custom_strip", 1, 128));
+    PGAS_CHECK(!rt_ptr1->is_inner_subtile_loop(out_id, "row_walk", 0, 256));
+    PGAS_CHECK(rt_ptr1->is_inner_subtile_loop(out_id, "u_sub_x", 0, 256));
+
+    PGAS_CHECK(query.group_sink_of(mid_id) == out_id);
+    PGAS_CHECK(query.has_anchored_children(out_id));
+    PGAS_CHECK(query.anchored_children_of(out_id) == std::vector<FuncId>{mid_id});
+    PGAS_CHECK(!query.has_anchored_children(mid_id));
+    const std::vector<ScopeEntry> lca = query.lca_scope_path(mid_id);
+    PGAS_CHECK(lca.size() == 4);
+    PGAS_CHECK(lca[0].var_name == "my_ custom_strip" && lca[0].origin_dim == 1);
+    PGAS_CHECK(lca[2].var_name == "u_sub_x" && lca[2].origin_dim == 0 && lca[2].origin_dim_mask == 0x1u);
+
+    // Empty `dirty_funcs` must preserve all memoized slots without invalidation.
+    query.invalidate_dirty_funcs(FuncBitSet{});
+    PGAS_CHECK(&query.realization_tree() == rt_ptr1);
+    PGAS_CHECK(&query.footprints(lut_sg) == lut_fp_ptr1);
+    PGAS_CHECK(&query.footprints(out_sg) == out_fp_ptr1);
+
+    // 2. Edit `out` + `mid` in `out_sg` to a 2D fused outer strip (`fuse(v_coarse, u_coarse)`) and
+    //    `ComputeRoot` on `mid`; `lut_sg` footprint cache must remain intact while `out_sg` refreshes!
+    {
+        StageScheduleSpec st2d;
+        st2d.stage_index = 0;
+        st2d.splits.push_back({"u", "u_coarse", "u_rem", 64, TailStrategy::ShiftInwards, false});
+        st2d.splits.push_back({"u_rem", "u_sub_x", "lane_pack", 8, TailStrategy::ShiftInwards, false});
+        st2d.splits.push_back({"v", "v_coarse", "row_walk", 32, TailStrategy::ShiftInwards, false});
+        st2d.fuses.push_back({"v_coarse", "u_coarse", "my_ custom_strip"});
+        st2d.reorder_vars = {"lane_pack", "u_sub_x", "row_walk", "my_ custom_strip"};
+        st2d.bindings = {{"lane_pack", LoopAnnotation::Vectorize, false},
+                         {"my_ custom_strip", LoopAnnotation::Parallel, false}};
+        tree.funcs[out_id].stages = {st2d};
+    }
+    tree.funcs[mid_id] = build_safe_root_func_spec(dag.nodes[mid_id], nullptr, cpu_t, cpu_hw);
+
+    FuncBitSet dirty;
+    dirty.set(mid_id);
+    dirty.set(out_id);
+    query.invalidate_dirty_funcs(dirty);
+
+    PGAS_CHECK(&query.footprints(lut_sg) == lut_fp_ptr1);
+    PGAS_CHECK(query.footprints(out_sg).by_func.at(mid_id).root_host_idx == mid_id);
+    PGAS_CHECK(query.group_sink_of(mid_id) == mid_id);
+    PGAS_CHECK(!query.has_anchored_children(out_id));
+    PGAS_CHECK(query.anchored_children_of(out_id).empty());
+
+    const RealizationTree &rt2d = query.realization_tree();
+    PGAS_CHECK(rt2d.is_dim_tiled_at_or_outside(out_id, "my_ custom_strip", 0, 256));
+    PGAS_CHECK(rt2d.is_dim_tiled_at_or_outside(out_id, "row_walk", 0, 256));
+    PGAS_CHECK(!rt2d.is_inner_subtile_loop(out_id, "my_ custom_strip", 0, 256));
+    PGAS_CHECK(rt2d.is_inner_subtile_loop(out_id, "u_sub_x", 0, 256));
     return true;
 }
 

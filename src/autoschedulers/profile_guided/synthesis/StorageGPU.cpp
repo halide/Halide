@@ -3,6 +3,7 @@
 #include "analysis/Dataflow.h"
 #include "analysis/Fusion.h"
 #include "hardware/Model.h"
+#include "schedule/Simulation.h"
 #include "synthesis/TensorTiler.h"
 #include "util/SaturatingMath.h"
 
@@ -31,17 +32,10 @@ bool is_unrolled(const StageScheduleSpec &stage, const std::string &var) {
     return false;
 }
 
-// Extends `vars` with the operands of every `stage` fuse whose fused loop is in `vars`
-// (three passes cover fuse chains up to three levels deep).
-void close_over_fuses(std::set<std::string> &vars, const StageScheduleSpec &stage) {
-    for (int pass = 0; pass < 3; ++pass) {
-        for (const FuseDirective &fd : stage.fuses) {
-            if (vars.count(fd.fused_var)) {
-                vars.insert(fd.var1);
-                vars.insert(fd.var2);
-            }
-        }
-    }
+bool is_gpu_parallel_annotation(LoopAnnotation ann) {
+    return ann == LoopAnnotation::GPUBlock ||
+           ann == LoopAnnotation::GPUThread ||
+           ann == LoopAnnotation::GPULane;
 }
 
 }  // namespace
@@ -207,7 +201,8 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
 }
 
 // Extracts per-thread consumer subtile extents and tracks which dimensions have compile-time
-// constant upper bounds (`root_bounds[d].is_constant` or split/bound by a constant factor).
+// constant upper bounds via `simulate_stage_loops` loop provenance (`SimulatedLoop::origin_dim_mask`
+// and `GPUBlock`/`GPUThread`/`GPULane` annotations).
 void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
                                          const FuncScheduleSpec &cspec,
                                          const std::vector<int64_t> &outer_box,
@@ -233,85 +228,100 @@ void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
     }
 
     const StageScheduleSpec &st0 = cspec.stages[0];
-    if (cspec.placement == PlacementKind::ComputeAt &&
-        cspec.memory_type == MemoryType::Register) {
-        // A `ComputeAt(..., GPUThread)` `Register` consumer already runs per thread; its per-thread
-        // box comes from its own `bound_extents` / unrolled splits rather than block `outer_box`.
-        for (size_t d = 0; d < cnode.root_bounds.size() && d < c_tbox_out.size(); ++d) {
-            const std::string &vname = cnode.root_bounds[d].var;
-            bool resolved = false;
-            for (const BoundExtentSpec &be : cspec.bound_extents) {
-                if (be.dim_var == vname && be.extent >= 1) {
-                    c_tbox_out[d] = be.extent;
-                    c_dim_const_out[d] = true;
-                    resolved = true;
-                    break;
-                }
-            }
-            if (!resolved) {
-                for (const SplitDirective &sp : st0.splits) {
-                    if (!sp.is_rvar && sp.old_var == vname && sp.factor >= 1 &&
-                        is_unrolled(st0, sp.inner_var)) {
-                        c_tbox_out[d] = sp.factor;
-                        c_dim_const_out[d] = true;
-                        resolved = true;
-                        break;
-                    }
-                }
-            }
-            if (!resolved && c_tbox_out[d] <= 1) {
-                c_dim_const_out[d] = true;
-            }
-        }
+    const SimulatedStage sim = simulate_stage_loops(cnode, nullptr, st0);
+    if (!sim.valid) {
         return;
     }
 
-    std::set<std::string> parallel_vars;
-    for (const LoopBinding &lb : st0.bindings) {
-        if (lb.annotation == LoopAnnotation::GPUBlock ||
-            lb.annotation == LoopAnnotation::GPUThread ||
-            lb.annotation == LoopAnnotation::GPULane) {
-            parallel_vars.insert(lb.var);
-        }
-    }
-    close_over_fuses(parallel_vars, st0);
+    const bool is_nested_reg =
+        (cspec.placement == PlacementKind::ComputeAt &&
+         cspec.memory_type == MemoryType::Register);
 
     for (size_t d = 0; d < cnode.root_bounds.size() && d < c_tbox_out.size(); ++d) {
         const std::string &vname = cnode.root_bounds[d].var;
-        if (parallel_vars.count(vname)) {
-            c_tbox_out[d] = 1;
-            c_dim_const_out[d] = true;
+        int64_t box_d = (std::max)(int64_t{1}, c_tbox_out[d]);
+        bool box_d_const = c_dim_const_out[d];
+
+        if (cspec.placement != PlacementKind::ComputeRoot) {
+            for (const BoundExtentSpec &be : cspec.bound_extents) {
+                if (be.dim_var == vname && be.extent >= 1) {
+                    box_d = is_nested_reg ?
+                                static_cast<int64_t>(be.extent) :
+                                (std::min)(box_d, static_cast<int64_t>(be.extent));
+                    box_d_const = true;
+                    break;
+                }
+            }
+        }
+
+        if (d >= 32) {
+            c_tbox_out[d] = box_d;
+            c_dim_const_out[d] = box_d_const;
             continue;
         }
-        for (const SplitDirective &sp : st0.splits) {
-            if (sp.is_rvar || sp.old_var != vname) {
+        const uint32_t bit = uint32_t{1} << d;
+
+        bool saw_gpu_parallel = false;
+        int64_t max_dim_step = 1;
+        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+            if (sl.is_rvar || (sl.origin_dim_mask & bit) == 0u) {
                 continue;
             }
-            if (parallel_vars.count(sp.inner_var)) {
-                c_tbox_out[d] = 1;
-                c_dim_const_out[d] = true;
-                break;
+            if (is_gpu_parallel_annotation(sl.annotation)) {
+                saw_gpu_parallel = true;
             }
-            if (parallel_vars.count(sp.outer_var)) {
-                int sub_ext = sp.factor;
-                for (const SplitDirective &sp2 : st0.splits) {
-                    if (sp2.is_rvar || sp2.old_var != sp.inner_var) {
-                        continue;
-                    }
-                    if (parallel_vars.count(sp2.outer_var)) {
-                        sub_ext = sp2.factor;
-                        break;
-                    }
-                    if (parallel_vars.count(sp2.inner_var)) {
-                        sub_ext = (sp.factor + (std::max)(1, sp2.factor) - 1) / (std::max)(1, sp2.factor);
+            max_dim_step = (std::max)(max_dim_step, (std::max)(int64_t{1}, sl.step_extent));
+        }
+
+        if (is_nested_reg && !saw_gpu_parallel) {
+            // A thread-local `Register` consumer (`ComputeAt` inside a host `GPUThread`) has no
+            // `GPUThread` loops of its own; if `bound_extents` omitted `vname`, recover its
+            // constant unrolled subtile span directly from `sim`.
+            if (!box_d_const) {
+                for (const SimulatedLoop &sl : sim.inner_to_outer) {
+                    if (!sl.is_rvar && sl.origin_dim_mask == bit &&
+                        sl.annotation == LoopAnnotation::Unroll && sl.total_extent_est >= 1) {
+                        box_d = saturating_mul_i64((std::max)(int64_t{1}, sl.step_extent),
+                                                   sl.total_extent_est);
+                        box_d_const = true;
                         break;
                     }
                 }
-                c_tbox_out[d] = (std::max)(1, sub_ext);
-                c_dim_const_out[d] = true;
-                break;
+            }
+            c_tbox_out[d] = (std::max)(int64_t{1}, box_d);
+            c_dim_const_out[d] = box_d_const || c_tbox_out[d] <= 1;
+            continue;
+        }
+
+        if (!saw_gpu_parallel) {
+            c_tbox_out[d] = (std::max)(int64_t{1}, box_d);
+            c_dim_const_out[d] = box_d_const || c_tbox_out[d] <= 1;
+            continue;
+        }
+
+        int64_t span_offset = 0;
+        bool all_const = true;
+        for (const SimulatedLoop &sl : sim.inner_to_outer) {
+            if (sl.is_rvar || (sl.origin_dim_mask & bit) == 0u ||
+                is_gpu_parallel_annotation(sl.annotation)) {
+                continue;
+            }
+            const int64_t step = (std::max)(int64_t{1}, sl.step_extent);
+            const bool is_outermost_on_dim = (step == max_dim_step);
+            const int64_t trips =
+                is_outermost_on_dim ?
+                    ((box_d + step - 1) / step) :
+                    (std::max)(int64_t{1}, sl.total_extent_est);
+            const bool loop_const =
+                is_outermost_on_dim ? (box_d_const || trips <= 1) : sl.constant_extent;
+            all_const = all_const && loop_const;
+            if (trips > 1) {
+                const int64_t term = saturating_mul_i64_half_max(trips - 1, step);
+                span_offset = (std::min)(std::numeric_limits<int64_t>::max() / 2, span_offset + term);
             }
         }
+        c_tbox_out[d] = (std::max)(int64_t{1}, 1 + span_offset);
+        c_dim_const_out[d] = all_const;
     }
 }
 
@@ -488,10 +498,10 @@ void try_attach_stencil_register_load_stage_in(const FuncGraphInfo &dag,
         for (int k = cnode.topo_index - 1; k >= node.topo_index; --k) {
             const FuncNode &kn = dag.nodes[static_cast<size_t>(k)];
             std::vector<int64_t> req;
-            for (const std::string &cname : kn.consumers) {
-                const FuncNode *cn = dag.find_node(cname);
+            detail::for_each_direct_consumer_id(dag, kn, [&](FuncId cid) {
+                const FuncNode *cn = dag.node_at(cid);
                 if (!cn || cn->topo_index <= k || box_of[static_cast<size_t>(cn->topo_index)].empty()) {
-                    continue;
+                    return;
                 }
                 const std::vector<int64_t> c_req = compute_exact_producer_box_extents(
                     dag, kn, *cn, box_of[static_cast<size_t>(cn->topo_index)]);
@@ -502,7 +512,7 @@ void try_attach_stencil_register_load_stage_in(const FuncGraphInfo &dag,
                         req[d] = (std::max)(req[d], c_req[d]);
                     }
                 }
-            }
+            });
             if (!req.empty()) {
                 box_of[static_cast<size_t>(k)] = std::move(req);
             }
@@ -619,8 +629,7 @@ StagingSpec synthesize_edge_staging_spec(const HardwareModel &hw_model,
             pnode, target, hw_model.raw_profile, e0, hbx, hby,
             wrap.bx, wrap.by, wrap.vec_lanes);
         const int raw_align = compute_coprime_stride_modulus(
-            pnode, pbox, /*is_gpu_shared=*/true, wrap.vec_lanes,
-            hw_model.raw_profile, tuning.grammar);
+            pnode, pbox, MemoryTierId::GPUShared, wrap.vec_lanes, hw_model, tuning.grammar);
         wrap.align_modulus =
             (wrap.vec_lanes >= 2 || (raw_align > 1 && (raw_align & (raw_align - 1)) == 0)) ?
                 raw_align :

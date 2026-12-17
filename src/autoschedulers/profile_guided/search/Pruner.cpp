@@ -26,30 +26,31 @@ namespace ProfileGuided {
 namespace {
 
 // Checks that all subgraph Func indices are valid, present in `candidate`, and do not inline
-// output, extern, or multi-stage update Funcs. Writes `*rejection` on failure.
-bool validate_subgraph_specs(const ScheduleTree &candidate,
-                             const FuncGraphInfo &dag,
-                             const Subgraph &sg,
-                             Rejection *rejection) {
+// output, extern, or multi-stage update Funcs.
+std::optional<CapacityViolation> validate_subgraph_specs(const ScheduleTree &candidate,
+                                                         const FuncGraphInfo &dag,
+                                                         const Subgraph &sg) {
     for (int f_idx : sg.func_indices) {
-        if (f_idx < 0 || static_cast<size_t>(f_idx) >= dag.nodes.size()) {
-            *rejection = {RejectKind::InvalidSubgraph, "Invalid Func index in subgraph"};
-            return false;
+        const FuncNode *node_ptr = dag.node_at(f_idx);
+        if (node_ptr == nullptr) {
+            return CapacityViolation{
+                RejectKind::InvalidSubgraph, kInvalidFuncId, 0, 0, "Invalid Func index in subgraph"};
         }
-        const FuncNode &node = dag.nodes[f_idx];
-        const FuncScheduleSpec *spec = find_spec(candidate, node);
+        const FuncNode &node = *node_ptr;
+        const FuncScheduleSpec *spec = candidate.spec_for(node);
         if (!spec) {
-            *rejection = {RejectKind::InvalidSubgraph, "Missing FuncScheduleSpec for '" + node.name + "'"};
-            return false;
+            return CapacityViolation{
+                RejectKind::InvalidSubgraph, static_cast<FuncId>(f_idx), 0, 0,
+                "Missing FuncScheduleSpec for '" + node.name + "'"};
         }
         if (spec->placement == PlacementKind::ComputeInline &&
             (node.is_output || node.is_extern || node.stages.size() > 1)) {
-            *rejection = {RejectKind::IllegalInline,
-                          "Illegal ComputeInline on output, extern, or update Func '" + node.name + "'"};
-            return false;
+            return CapacityViolation{
+                RejectKind::IllegalInline, static_cast<FuncId>(f_idx), 0, 0,
+                "Illegal ComputeInline on output, extern, or update Func '" + node.name + "'"};
         }
     }
-    return true;
+    return std::nullopt;
 }
 
 }  // namespace
@@ -70,15 +71,14 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
                                           const FuncGraphInfo &dag,
                                           const TraceReport &trace,
                                           int subgraph_id,
-                                          const Target &target,
-                                          const HardwareProfile &hw,
+                                          const HardwareModel &hw_model,
                                           uint64_t memory_limit_bytes,
                                           const TuningConfig &tuning) {
     PruneDecision decision;
-    auto reject = [&](Rejection &&rejection) {
+    auto reject = [&](CapacityViolation &&violation) {
         decision.feasible = false;
-        decision.reject_kind = rejection.kind;
-        decision.reject_reason = std::move(rejection.reason);
+        decision.reject_kind = violation.kind;
+        decision.reject_reason = std::move(violation.reason);
         return decision;
     };
     Subgraph fallback_sg;
@@ -87,35 +87,30 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
         return decision;
     }
 
-    Rejection rejection;
-    if (!validate_subgraph_specs(candidate, dag, *sg, &rejection)) {
-        return reject(std::move(rejection));
+    if (auto spec_err = validate_subgraph_specs(candidate, dag, *sg)) {
+        return reject(std::move(*spec_err));
     }
 
-    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
-    const bool is_gpu = candidate_uses_gpu(candidate, *sg, dag, hw_model);
+    const HardwareProfile &hw = hw_model.raw_profile;
     SubgraphFootprintPlan plan = compute_subgraph_footprints(candidate, dag, trace, *sg, hw);
     const PrunerConfig &ptune = tuning.pruner;
-    const uint64_t page_sz = static_cast<uint64_t>(
-        hw.cache_hierarchy.page_size_bytes > 0 ? hw.cache_hierarchy.page_size_bytes : kDefaultPageSizeBytes);
 
     // Pre-populate L1, L2, TLB, and Roofline annotations so rejected candidates still carry
-    // complete diagnostic metrics for soft-bound fallback ranking.
-    Rejection r1_rejection;
-    Rejection r2_rejection;
-    const bool r1_ok = evaluate_l1_and_gpu_shared(
-        candidate, dag, *sg, plan, hw, is_gpu, &r1_rejection, tuning);
-    const bool r2_ok = evaluate_l2_and_memory_limit(
-        candidate, dag, *sg, plan, hw, is_gpu, memory_limit_bytes, &r2_rejection, tuning);
-    annotate_subgraph_tlb_pages(candidate, dag, *sg, plan, page_sz);
+    // complete diagnostic metrics for soft-bound fallback ranking without structural mutation.
+    annotate_subgraph_capacity_metrics(candidate, dag, *sg, plan, hw_model, tuning);
     evaluate_roofline_lower_bound(
-        candidate, dag, trace, *sg, plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs, ptune);
+        candidate, dag, trace, *sg, plan, hw_model, &decision.roofline_lower_bound_ns, ptune);
 
-    if (!r1_ok) {
-        return reject(std::move(r1_rejection));
+    auto violation = check_subgraph_capacities(
+        candidate, dag, *sg, plan, hw_model, memory_limit_bytes, tuning);
+    if (!violation.has_value()) {
+        demote_oversized_stack_allocations(candidate, dag, *sg, plan, hw_model, tuning);
+        decision.feasible = true;
+        return decision;
     }
-    if (!r2_ok) {
-        return reject(std::move(r2_rejection));
+
+    if (violation->kind != RejectKind::TlbThrashing) {
+        return reject(std::move(*violation));
     }
 
     // Run TLB repair and post-repair verification on a working copy so a candidate that fails
@@ -123,29 +118,37 @@ PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
     ScheduleTree working = candidate;
     SubgraphFootprintPlan working_plan = plan;
     bool tlb_repaired = false;
-    if (!evaluate_and_repair_tlb_pages(working, dag, *sg, working_plan, trace, hw, is_gpu,
-                                       &tlb_repaired, &rejection, ptune)) {
-        return reject(std::move(rejection));
+    if (auto rep_violation = try_repair_subgraph_tlb_pages(
+            working, dag, *sg, working_plan, trace, hw_model, &tlb_repaired, ptune)) {
+        return reject(std::move(*rep_violation));
     }
 
-    if (tlb_repaired) {
-        if (!evaluate_l1_and_gpu_shared(working, dag, *sg, working_plan, hw, is_gpu, &rejection, tuning) ||
-            !evaluate_l2_and_memory_limit(working, dag, *sg, working_plan, hw, is_gpu, memory_limit_bytes,
-                                          &rejection, tuning) ||
-            !evaluate_register_unroll_cap(working, dag, *sg, hw, is_gpu, &rejection, tuning)) {
-            return reject(std::move(rejection));
-        }
-        evaluate_roofline_lower_bound(
-            working, dag, trace, *sg, working_plan, hw, is_gpu, &decision.roofline_lower_bound_ns, hw_model.costs,
-            ptune);
-        candidate = std::move(working);
-        decision.repaired_tlb = true;
-    } else if (!evaluate_register_unroll_cap(working, dag, *sg, hw, is_gpu, &rejection, tuning)) {
-        return reject(std::move(rejection));
+    if (auto post_violation = check_subgraph_capacities(
+            working, dag, *sg, working_plan, hw_model, memory_limit_bytes, tuning)) {
+        return reject(std::move(*post_violation));
     }
 
+    demote_oversized_stack_allocations(working, dag, *sg, working_plan, hw_model, tuning);
+    annotate_subgraph_capacity_metrics(working, dag, *sg, working_plan, hw_model, tuning);
+    evaluate_roofline_lower_bound(
+        working, dag, trace, *sg, working_plan, hw_model, &decision.roofline_lower_bound_ns, ptune);
+    candidate = std::move(working);
+    decision.repaired_tlb = tlb_repaired;
     decision.feasible = true;
     return decision;
+}
+
+PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
+                                          const FuncGraphInfo &dag,
+                                          const TraceReport &trace,
+                                          int subgraph_id,
+                                          const Target &target,
+                                          const HardwareProfile &hw,
+                                          uint64_t memory_limit_bytes,
+                                          const TuningConfig &tuning) {
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
+    return evaluate_and_prune_subgraph(
+        candidate, dag, trace, subgraph_id, hw_model, memory_limit_bytes, tuning);
 }
 
 namespace {
@@ -256,11 +259,12 @@ DiversitySignature compute_diversity_signature(const ScheduleTree &candidate,
     std::ostringstream fine;
 
     for (int f_idx : sg.func_indices) {
-        if (f_idx < 0 || static_cast<size_t>(f_idx) >= dag.nodes.size()) {
+        const FuncNode *node_ptr = dag.node_at(f_idx);
+        if (node_ptr == nullptr) {
             continue;
         }
-        const FuncNode &node = dag.nodes[f_idx];
-        const FuncScheduleSpec *spec = find_spec(candidate, node);
+        const FuncNode &node = *node_ptr;
+        const FuncScheduleSpec *spec = candidate.spec_for(node);
         if (!spec) {
             continue;
         }
@@ -490,10 +494,8 @@ int compute_gpu_block_tiebreak_score(const ScheduleTree &candidate,
     const int sink_idx = !sg->root_cut_func_indices.empty() ?
                              sg->root_cut_func_indices.back() :
                              sg->func_indices.back();
-    if (sink_idx < 0 || static_cast<size_t>(sink_idx) >= dag.nodes.size()) {
-        return 0;
-    }
-    const FuncScheduleSpec *spec = find_spec(candidate, dag.nodes[static_cast<size_t>(sink_idx)]);
+    const FuncNode *sink_node = dag.node_at(sink_idx);
+    const FuncScheduleSpec *spec = sink_node ? candidate.spec_for(*sink_node) : nullptr;
     if (!spec || spec->stages.empty()) {
         return 0;
     }
@@ -529,6 +531,7 @@ std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     int subgraph_id,
     const Target &target,
     const HardwareProfile &hw,
+    const HardwareModel &hw_model,
     int k,
     uint64_t memory_limit_bytes,
     const TuningConfig &tuning) {
@@ -539,7 +542,7 @@ std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     std::vector<std::pair<double, ScheduleTree>> soft_pool;
     for (auto &cand : unique_inputs) {
         const PruneDecision dec = evaluate_and_prune_subgraph(
-            cand, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+            cand, dag, trace, subgraph_id, hw_model, memory_limit_bytes, tuning);
         if (!is_hard_reject(dec.reject_kind) &&
             std::isfinite(dec.roofline_lower_bound_ns) &&
             dec.roofline_lower_bound_ns > 0.0) {
@@ -558,7 +561,7 @@ std::vector<ScheduleTree> build_soft_bounded_fallback_candidates(
     ScheduleTree baseline = generate_baseline_schedule(dag, target, hw, tuning);
     if (!baseline.funcs.empty()) {
         (void)evaluate_and_prune_subgraph(
-            baseline, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+            baseline, dag, trace, subgraph_id, hw_model, memory_limit_bytes, tuning);
     }
     if (!baseline.funcs.empty() || fallback_out.empty()) {
         fallback_out.push_back(std::move(baseline));
@@ -660,7 +663,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
     for (auto &cand : unique_inputs) {
         const PruneDecision dec = evaluate_and_prune_subgraph(
-            cand, dag, trace, subgraph_id, target, hw, memory_limit_bytes, tuning);
+            cand, dag, trace, subgraph_id, hw_model, memory_limit_bytes, tuning);
 
         if (!dec.feasible) {
             const std::string tag = dec.reject_reason.substr(0, dec.reject_reason.find(':'));
@@ -703,7 +706,7 @@ std::vector<ScheduleTree> filter_and_rank_candidates(std::vector<ScheduleTree> c
         }
         return build_soft_bounded_fallback_candidates(
             unique_inputs, dag, trace, subgraph_id,
-            target, hw, k, memory_limit_bytes, tuning);
+            target, hw, hw_model, k, memory_limit_bytes, tuning);
     }
 
     std::sort(feasible.begin(), feasible.end(),

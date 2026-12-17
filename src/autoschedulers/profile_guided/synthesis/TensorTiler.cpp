@@ -2,6 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "hardware/Model.h"
+#include "synthesis/Reduction.h"
 #include "synthesis/Rewrites.h"
 #include "synthesis/Synthesis.h"
 #include "synthesis/Tiling.h"
@@ -18,7 +19,7 @@ namespace ProfileGuided {
 
 TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                                              const StageDimsInfo &dims,
-                                             const HardwareProfile &hw,
+                                             const HardwareModel &hw_model,
                                              const GPUCandidateConfig &gpu_cfg,
                                              const GrammarConfig &gtune) {
     TensorTilePlan plan;
@@ -26,16 +27,13 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
         return plan;
     }
 
-    const int warp = gpu_warp(hw);
+    const int warp = (std::max)(16, hw_model.hierarchy.subgroup_width);
     const int max_wg = (std::min)(gtune.portable_gpu_max_workgroup * 4,
-                                  hw.gpu.max_threads_per_threadgroup > 0 ?
-                                      hw.gpu.max_threads_per_threadgroup :
+                                  hw_model.raw_profile.gpu.max_threads_per_threadgroup > 0 ?
+                                      hw_model.hierarchy.max_workgroup_threads :
                                       256);
-    const int avail_regs = hw.gpu.max_registers_per_thread > 0 ?
-                               (std::min)(96, hw.gpu.max_registers_per_thread) :
-                               64;
-    const int acc_cap = clamp_int(
-        static_cast<int>(std::floor(gtune.register_accum_utilization_cap * avail_regs)), 4, 64);
+    const int acc_cap = stage_register_accumulator_cap(
+        hw_model, gtune, /*reg_utilization_cap=*/-1.0, /*max_gpu_regs=*/96, /*min_acc=*/4, /*max_acc=*/64);
     const int max_rdim = (std::max)(2, gtune.max_register_tile_dim);
 
     // Select reuse lane axis (`c` in `(c, x, y, n)` or `d` in `(d, x, y, b)`, including `extent >= 16`
@@ -304,8 +302,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
                                        bool is_root_stage,
                                        bool is_update_stage,
                                        const std::vector<int64_t> *compute_box_extents,
-                                       const Target &target,
-                                       const HardwareProfile &hw,
+                                       const HardwareModel &hw_model,
                                        const GPUCandidateConfig &gpu_cfg,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars) {
@@ -315,12 +312,12 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
         return false;
     }
 
-    TensorTilePlan plan = solve_gpu_nd_contraction_plan(node, dims, hw, gpu_cfg, gtune);
+    TensorTilePlan plan = solve_gpu_nd_contraction_plan(node, dims, hw_model, gpu_cfg, gtune);
     if (!plan.valid || plan.spatial_dims.size() < 2) {
         return false;
     }
 
-    const int warp = gpu_warp(hw);
+    const int warp = (std::max)(16, hw_model.hierarchy.subgroup_width);
     const int lane_idx = plan.lane_dim;
     const int sp0 = plan.spatial_dims[0];
     const int sp1 = plan.spatial_dims[1];
@@ -397,7 +394,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
     const bool use_lanes =
         (gpu_cfg.use_gpu_lanes && lane_thr == warp &&
          ty_var.empty() && tz_var.empty() &&
-         HardwareCapabilities::gpu_lanes_supported(target, hw));
+         hw_model.caps.supports_gpu_lanes);
     const LoopAnnotation tx_ann = use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread;
 
     st.reorder_vars.push_back(tx_var);
@@ -458,6 +455,237 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
     spec.tile_x = spec.tile_extents[0];
     spec.tile_y = spec.tile_extents.size() >= 2 ? spec.tile_extents[1] : 1;
     spec.unroll_factor = cx * cy;
+    return true;
+}
+
+bool synthesize_gpu_channel_inner_reg_tile(FuncScheduleSpec &spec,
+                                           const FuncNode &node,
+                                           const TraceReport *trace,
+                                           const HardwareModel &hw_model,
+                                           const GrammarConfig &gtune) {
+    if (!hw_model.caps.is_gpu || is_extern_func(node) || node.stages.empty() ||
+        node.stages.size() > 2 || !node.stages[0].is_pure || is_pure_undef_stage(node, 0)) {
+        return false;
+    }
+    const bool has_contraction_update = (node.stages.size() == 2);
+    AssocCheckInfo assoc;
+    if (has_contraction_update) {
+        if (node.stages[1].is_pure || node.stages[1].has_scatter_store ||
+            node.stages[1].has_sequential_self_dep) {
+            return false;
+        }
+        assoc = check_update_associativity(node, 1);
+        if (!assoc.associative) {
+            return false;
+        }
+    }
+
+    const StageDimsInfo d0 = extract_stage_dims(node, trace, 0);
+    if (d0.pure_dims.size() < 3) {
+        return false;
+    }
+    StageDimsInfo d1;
+    if (has_contraction_update) {
+        d1 = extract_stage_dims(node, trace, 1);
+        if (d1.pure_dims.size() != d0.pure_dims.size() || d1.rvars.empty()) {
+            return false;
+        }
+        for (size_t k = 0; k < d0.pure_dims.size(); ++k) {
+            if (d0.pure_dims[k].var != d1.pure_dims[k].var) {
+                return false;
+            }
+        }
+    }
+
+    const int64_t ext_d = d0.pure_dims[0].extent_est;
+    const int64_t ext_x = d0.pure_dims[1].extent_est;
+    const int64_t ext_y = d0.pure_dims[2].extent_est;
+    if (ext_d < 8 || ext_d > 128 || ext_x < 16 || ext_y < 16) {
+        return false;
+    }
+
+    const int warp_width = (std::max)(4, hw_model.hierarchy.subgroup_width);
+    const int wg_cap = (std::min)(256, effective_workgroup_thread_cap(hw_model, gtune));
+    const int max_dim_z = (std::max)(1, hw_model.hierarchy.max_workgroup_dim_z);
+    int dt = static_cast<int>((std::min<int64_t>)(ext_d, (std::max)(4, (std::min)(16, warp_width / 2))));
+    dt = (std::min)(dt, wg_cap);
+    const int rem_wg = (std::max)(1, wg_cap / (std::max)(1, dt));
+    const int ty = (std::min)({2, max_dim_z, static_cast<int>(ext_y / 2), rem_wg});
+    const int tx = (std::min)({(dt <= 8 ? 8 : 4),
+                               static_cast<int>(ext_x / 2),
+                               (std::max)(1, rem_wg / (std::max)(1, ty))});
+    if (dt < 4 || tx < 1 || ty < 1 || dt * tx * ty > wg_cap || ty > max_dim_z) {
+        return false;
+    }
+
+    std::set<std::string> used_vars = collect_all_func_var_names(node, trace);
+    auto emit_pure_tile = [&](StageScheduleSpec &st,
+                              const char *pfx,
+                              std::string &db_out,
+                              std::string &dt_out,
+                              std::string &xb_out,
+                              std::string &xt_out,
+                              std::string &xi_out,
+                              std::string &yb_out,
+                              std::string &yt_out,
+                              std::string &yi_out) {
+        const std::string p(pfx);
+        db_out = make_unique_var(p + "db", used_vars);
+        dt_out = make_unique_var(p + "dt", used_vars);
+        st.splits.push_back({d0.pure_dims[0].var, db_out, dt_out, dt, TailStrategy::GuardWithIf, false});
+
+        if (tx >= 2) {
+            xb_out = make_unique_var(p + "xb", used_vars);
+            const std::string xf = make_unique_var(p + "xf", used_vars);
+            xt_out = make_unique_var(p + "xt", used_vars);
+            xi_out = make_unique_var(p + "xi", used_vars);
+            st.splits.push_back({d0.pure_dims[1].var, xb_out, xf, tx * 2, TailStrategy::GuardWithIf, false});
+            st.splits.push_back({xf, xt_out, xi_out, 2, TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({xi_out, LoopAnnotation::Unroll, false});
+        } else {
+            std::tie(xb_out, xi_out) =
+                split_and_unroll(st, d0.pure_dims[1].var, 2, (p + "xb").c_str(), (p + "xi").c_str(), used_vars);
+        }
+
+        if (ty >= 2) {
+            yb_out = make_unique_var(p + "yb", used_vars);
+            const std::string yf = make_unique_var(p + "yf", used_vars);
+            yt_out = make_unique_var(p + "yt", used_vars);
+            yi_out = make_unique_var(p + "yi", used_vars);
+            st.splits.push_back({d0.pure_dims[2].var, yb_out, yf, ty * 2, TailStrategy::GuardWithIf, false});
+            st.splits.push_back({yf, yt_out, yi_out, 2, TailStrategy::GuardWithIf, false});
+            st.bindings.push_back({yi_out, LoopAnnotation::Unroll, false});
+        } else {
+            std::tie(yb_out, yi_out) =
+                split_and_unroll(st, d0.pure_dims[2].var, 2, (p + "yb").c_str(), (p + "yi").c_str(), used_vars);
+        }
+    };
+
+    // Stage 0 (pure initialization).
+    StageScheduleSpec st0;
+    st0.stage_index = 0;
+    std::string db0, dt0, xb0, xt0, xi0, yb0, yt0, yi0;
+    emit_pure_tile(st0, "pg_", db0, dt0, xb0, xt0, xi0, yb0, yt0, yi0);
+    st0.reorder_vars = {xi0, yi0, dt0};
+    if (!xt0.empty()) {
+        st0.reorder_vars.push_back(xt0);
+    }
+    if (!yt0.empty()) {
+        st0.reorder_vars.push_back(yt0);
+    }
+    st0.reorder_vars.push_back(db0);
+    st0.reorder_vars.push_back(xb0);
+    std::vector<std::string> extra0 = {yb0};
+    st0.reorder_vars.push_back(yb0);
+    for (size_t k = 3; k < d0.pure_dims.size(); ++k) {
+        extra0.push_back(d0.pure_dims[k].var);
+        st0.reorder_vars.push_back(d0.pure_dims[k].var);
+    }
+    st0.bindings.push_back({dt0, LoopAnnotation::GPUThread, false});
+    if (!xt0.empty()) {
+        st0.bindings.push_back({xt0, LoopAnnotation::GPUThread, false});
+    }
+    if (!yt0.empty()) {
+        st0.bindings.push_back({yt0, LoopAnnotation::GPUThread, false});
+    }
+    st0.bindings.push_back({db0, LoopAnnotation::GPUBlock, false});
+    st0.bindings.push_back({xb0, LoopAnnotation::GPUBlock, false});
+    bind_extra_block_dims(st0, extra0, used_vars);
+
+    if (!has_contraction_update) {
+        spec.never_partition_all = true;
+        spec.stages = {std::move(st0)};
+        spec.tile_extents.assign(d0.pure_dims.size(), 1);
+        spec.tile_extents[0] = dt;
+        spec.tile_extents[1] = tx * 2;
+        spec.tile_extents[2] = ty * 2;
+        spec.tile_x = dt;
+        spec.tile_y = tx * 2;
+        spec.unroll_factor = 4;
+        return true;
+    }
+
+    // Stage 1 (associative contraction update).
+    StageScheduleSpec st1;
+    st1.stage_index = 1;
+    std::string db1, dt1, xb1, xt1, xi1, yb1, yt1, yi1;
+    emit_pure_tile(st1, "pg_u", db1, dt1, xb1, xt1, xi1, yb1, yt1, yi1);
+
+    const size_t dom_ri = select_dominant_rvar_index(d1, assoc.commutative);
+    const bool split_dom_rv = (d1.rvars[dom_ri].extent_est >= 8);
+    std::string ro_var;
+    std::vector<std::string> inner_rvars;
+    for (size_t ri_idx = 0; ri_idx < d1.rvars.size(); ++ri_idx) {
+        const DimBound &rv = d1.rvars[ri_idx];
+        if (split_dom_rv && ri_idx == dom_ri) {
+            const int r_chunk = (std::min)(static_cast<int>(rv.extent_est),
+                                           (node.has_nonwrapper_rvar_producer && rv.extent_est >= 16) ? 8 : 4);
+            ro_var = make_unique_var("pg_ro", used_vars);
+            const std::string ri_var = make_unique_var("pg_ri", used_vars);
+            st1.splits.push_back({rv.var, ro_var, ri_var, r_chunk, TailStrategy::GuardWithIf, true});
+            if (r_chunk <= gtune.max_register_tile_dim &&
+                (d1.rvars.size() == 1 || r_chunk <= 4)) {
+                st1.bindings.push_back({ri_var, LoopAnnotation::Unroll, true});
+            }
+            inner_rvars.push_back(ri_var);
+        } else if (rv.is_constant && rv.extent_est >= 2 && rv.extent_est <= 3 &&
+                   d1.rvars.size() <= 3) {
+            const auto [sub_o, sub_i] =
+                split_and_unroll(st1, rv.var, static_cast<int>(rv.extent_est), "pg_ro", "pg_ri",
+                                 used_vars, /*is_rvar=*/true);
+            inner_rvars.push_back(sub_i);
+            inner_rvars.push_back(sub_o);
+        } else {
+            inner_rvars.push_back(rv.var);
+        }
+    }
+
+    st1.reorder_vars.push_back(xi1);
+    st1.reorder_vars.push_back(yi1);
+    for (const std::string &rv_v : inner_rvars) {
+        st1.reorder_vars.push_back(rv_v);
+    }
+    if (!ro_var.empty() && !node.has_nonwrapper_rvar_producer) {
+        st1.reorder_vars.push_back(ro_var);
+    }
+    st1.reorder_vars.push_back(dt1);
+    if (!xt1.empty()) {
+        st1.reorder_vars.push_back(xt1);
+    }
+    if (!yt1.empty()) {
+        st1.reorder_vars.push_back(yt1);
+    }
+    if (!ro_var.empty() && node.has_nonwrapper_rvar_producer) {
+        st1.reorder_vars.push_back(ro_var);
+    }
+    st1.reorder_vars.push_back(db1);
+    st1.reorder_vars.push_back(xb1);
+    std::vector<std::string> extra1 = {yb1};
+    st1.reorder_vars.push_back(yb1);
+    for (size_t k = 3; k < d1.pure_dims.size(); ++k) {
+        extra1.push_back(d1.pure_dims[k].var);
+        st1.reorder_vars.push_back(d1.pure_dims[k].var);
+    }
+    st1.bindings.push_back({dt1, LoopAnnotation::GPUThread, false});
+    if (!xt1.empty()) {
+        st1.bindings.push_back({xt1, LoopAnnotation::GPUThread, false});
+    }
+    if (!yt1.empty()) {
+        st1.bindings.push_back({yt1, LoopAnnotation::GPUThread, false});
+    }
+    st1.bindings.push_back({db1, LoopAnnotation::GPUBlock, false});
+    st1.bindings.push_back({xb1, LoopAnnotation::GPUBlock, false});
+    bind_extra_block_dims(st1, extra1, used_vars);
+
+    spec.never_partition_all = true;
+    spec.stages = {std::move(st0), std::move(st1)};
+    spec.tile_extents.assign(d0.pure_dims.size(), 1);
+    spec.tile_extents[0] = dt;
+    spec.tile_extents[1] = tx * 2;
+    spec.tile_extents[2] = ty * 2;
+    spec.tile_x = dt;
+    spec.tile_y = tx * 2;
+    spec.unroll_factor = 4;
     return true;
 }
 
@@ -530,11 +758,12 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        const StageDimsInfo &dims,
                                        bool is_update_stage,
                                        const Target &target,
-                                       const HardwareProfile &hw,
+                                       const HardwareModel &hw_model,
                                        const CPUCandidateConfig &cpu_cfg,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars,
                                        const std::vector<int64_t> *compute_box_extents) {
+    const HardwareProfile &hw = hw_model.raw_profile;
     // Fires only on associative contraction stages (`stages >= 2` with `RVar`s) and their direct
     // output/epilogue consumers (never on pure input padding wrappers like `input_bounded`).
     const bool is_contraction_or_epilogue = [&]() {
@@ -583,9 +812,9 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         return false;
     }
 
-    const int num_vec_regs = (std::max)(8, hw.simd.num_vector_registers);
-    const int acc_reg_cap = clamp_int(
-        static_cast<int>(std::floor(0.75 * static_cast<double>(num_vec_regs))), 4, 24);
+    const int num_vec_regs = (std::max)(8, hw_model.hierarchy.registers_per_lane);
+    const int acc_reg_cap = stage_register_accumulator_cap(
+        hw_model, gtune, /*reg_utilization_cap=*/0.75, /*max_gpu_regs=*/64, /*min_acc=*/4, /*max_acc=*/24);
 
     const auto [ud, ux, uy] = choose_channel_first_register_tile(is_root, nested_box, d0_ext, d1_ext, d2_ext,
                                                                  natural_v, acc_reg_cap, cpu_cfg, gtune);
@@ -801,7 +1030,7 @@ std::vector<CpuMicroTileShape> synthesize_cpu_register_micro_tiles(const Hardwar
                                                                    int64_t ext_y,
                                                                    int64_t ext_c,
                                                                    int vec_lanes) {
-    int num_regs = (std::max)(8, hw_model.raw_profile.simd.num_vector_registers);
+    int num_regs = (std::max)(8, hw_model.hierarchy.registers_per_lane);
     for (const ComputeUnitSpec &u : hw_model.caps.compute_units) {
         if (u.kind == ComputeUnitKind::NativeSIMD && u.register_count > 0) {
             num_regs = (std::max)(num_regs, u.register_count);

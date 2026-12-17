@@ -13,6 +13,7 @@
 
 #include "analysis/Analyzer.h"
 #include "analysis/ProxyTrace.h"
+#include "estimates/CostAlgebra.h"
 #include "hardware/Model.h"
 #include "runner/Runner.h"
 #include "schedule/Schedule.h"
@@ -86,6 +87,8 @@ struct FuncEstimate {
     double compile_cost = 0.0;
     // Estimated stage latency in nanoseconds (uses measured `FuncProfileMetrics::time_ns` when available).
     double est_ns = 0.0;
+    // Unified physical work, memory-tier traffic, and decomposed Roofline latency terms (`CostAlgebra`).
+    StageCostTerms cost_terms;
 };
 
 struct ScheduleEstimate {

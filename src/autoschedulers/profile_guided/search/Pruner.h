@@ -4,6 +4,7 @@
 #include "Config.h"
 #include "analysis/Analyzer.h"
 #include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 
@@ -55,6 +56,14 @@ struct SubgraphPruneStats {
 // Evaluates the 5 physical pruning equations on `candidate` for `subgraph_id`,
 // annotating estimated L1/L2/TLB/Roofline fields on each FuncScheduleSpec and
 // optionally injecting strip/channel splits when TLB active pages exceed budget.
+PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
+                                          const FuncGraphInfo &dag,
+                                          const TraceReport &trace,
+                                          int subgraph_id,
+                                          const HardwareModel &hw_model,
+                                          uint64_t memory_limit_bytes = 0,
+                                          const TuningConfig &tuning = TuningConfig{});
+
 PruneDecision evaluate_and_prune_subgraph(ScheduleTree &candidate,
                                           const FuncGraphInfo &dag,
                                           const TraceReport &trace,

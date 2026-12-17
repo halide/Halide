@@ -55,7 +55,7 @@ bool stage_needs_channel_unroll(const FuncNode &node, int c_idx) {
 GPURootInnerChannel select_gpu_root_inner_channel(StageScheduleSpec &st,
                                                   const FuncNode &node,
                                                   const StageDimsInfo &dims,
-                                                  const HardwareProfile &hw,
+                                                  const HardwareModel &hw_model,
                                                   const GPUCandidateConfig &gpu_cfg,
                                                   const GrammarConfig &gtune,
                                                   int reg_unroll_cap,
@@ -75,7 +75,7 @@ GPURootInnerChannel select_gpu_root_inner_channel(StageScheduleSpec &st,
         const int64_t bkx = (dims.pure_dims[0].extent_est + (std::max)(1, gpu_cfg.bx) - 1) / (std::max)(1, gpu_cfg.bx);
         const int64_t bky = (dims.pure_dims[1].extent_est + (std::max)(1, gpu_cfg.by) - 1) / (std::max)(1, gpu_cfg.by);
         const int64_t min_sm_blocks = static_cast<int64_t>(
-            std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw.gpu.compute_units)));
+            std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw_model.hierarchy.parallel_units)));
         const bool enough_2d_blocks = (bkx * bky >= min_sm_blocks);
         const int coarsen_prod = (std::max)(1, gpu_cfg.coarsen_x) * (std::max)(1, gpu_cfg.coarsen_y);
         const int back_idx = static_cast<int>(dims.pure_dims.size()) - 1;
@@ -182,7 +182,7 @@ struct GPU2DBlockShape {
 GPU2DBlockShape choose_gpu_2d_cta_and_coarsening(const FuncNode &node,
                                                  const StageDimsInfo &dims,
                                                  const GPURootInnerChannel &ch,
-                                                 const HardwareProfile &hw,
+                                                 const HardwareModel &hw_model,
                                                  const GPUCandidateConfig &gpu_cfg,
                                                  const GrammarConfig &gtune,
                                                  int max_threads,
@@ -200,11 +200,7 @@ GPU2DBlockShape choose_gpu_2d_cta_and_coarsening(const FuncNode &node,
     if (dy.extent_est > 0 && dy.extent_est < s.by && dy.extent_est >= 2) {
         s.by = next_power_of_two_int(dy.extent_est);
     }
-    s.bx = (std::max)(2, s.bx);
-    s.by = (std::max)(2, (std::min)(s.by, (std::max)(2, max_threads / s.bx)));
-    while (s.bx * s.by > max_threads && s.by > 2) {
-        s.by /= 2;
-    }
+    std::tie(s.bx, s.by) = clamp_2d_workgroup_shape(s.bx, s.by, max_threads);
     while (s.bx * s.by > max_threads && s.bx > 2) {
         s.bx /= 2;
     }
@@ -213,9 +209,7 @@ GPU2DBlockShape choose_gpu_2d_cta_and_coarsening(const FuncNode &node,
     if (s.scatter_consumer_root) {
         // Host a spatially-pure scatter producer (e.g. `histogram`) in `GPUShared` once per `(x, y)`
         // CTA by capping the CTA to <= 128 threads without `(cx, cy)` dilation.
-        while (s.bx * s.by > 128 && s.by > 2) {
-            s.by /= 2;
-        }
+        std::tie(s.bx, s.by) = clamp_2d_workgroup_shape(s.bx, s.by, 128);
         while (s.bx * s.by > 128 && s.bx > 2) {
             s.bx /= 2;
         }
@@ -224,12 +218,8 @@ GPU2DBlockShape choose_gpu_2d_cta_and_coarsening(const FuncNode &node,
     s.is_contraction_epilogue =
         (gpu_cfg.rdom_strategy == RDomStrategy::RegisterAccum &&
          node.preferred_reuse_lane_dim >= 0 && !node.producers.empty());
-    const int gpu_acc_cap = clamp_int(
-        static_cast<int>(std::floor(0.75 *
-                                    (hw.gpu.max_registers_per_thread > 0 ?
-                                         (std::min)(96, hw.gpu.max_registers_per_thread) :
-                                         64))),
-        4, 64);
+    const int gpu_acc_cap = stage_register_accumulator_cap(
+        hw_model, gtune, /*reg_utilization_cap=*/0.75, /*max_gpu_regs=*/96, /*min_acc=*/4, /*max_acc=*/64);
     const int base_coarsen_cap = s.is_contraction_epilogue ? gpu_acc_cap : reg_unroll_cap;
     const int c_unroll = (ch.inner_unroll_idx >= 0) ?
                              static_cast<int>((std::max)(int64_t{1}, dims.pure_dims[ch.inner_unroll_idx].extent_est)) :
@@ -253,7 +243,7 @@ GPU2DBlockShape choose_gpu_2d_cta_and_coarsening(const FuncNode &node,
                                      extra_block_est * (std::max)(int64_t{1}, dims.pure_dims[i].extent_est));
     }
     const int64_t min_sm_blocks = static_cast<int64_t>(
-        std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw.gpu.compute_units)));
+        std::ceil(gtune.gpu_min_blocks_per_sm * (std::max)(1, hw_model.hierarchy.parallel_units)));
     auto est_total_blocks = [&]() -> int64_t {
         const int64_t bkx = (dx.extent_est + s.bx * s.cx - 1) / (std::max)(1, s.bx * s.cx);
         const int64_t bky = (dy.extent_est + s.by * s.cy - 1) / (std::max)(1, s.by * s.cy);
@@ -276,11 +266,10 @@ GPU2DBlockShape choose_gpu_2d_cta_and_coarsening(const FuncNode &node,
 void apply_gpu_2d_root_tiling(FuncScheduleSpec &spec,
                               StageScheduleSpec &st,
                               const FuncNode &node,
-                              const Target &target,
                               const StageDimsInfo &dims,
                               const GPURootInnerChannel &ch,
                               const GPU2DBlockShape &s,
-                              const HardwareProfile &hw,
+                              const HardwareModel &hw_model,
                               const GPUCandidateConfig &gpu_cfg,
                               int warp,
                               std::set<std::string> &used_vars) {
@@ -354,7 +343,7 @@ void apply_gpu_2d_root_tiling(FuncScheduleSpec &spec,
     }
 
     const LoopAnnotation tx_ann =
-        (gpu_cfg.use_gpu_lanes && s.bx == warp && HardwareCapabilities::gpu_lanes_supported(target, hw)) ?
+        (gpu_cfg.use_gpu_lanes && s.bx == warp && hw_model.caps.supports_gpu_lanes) ?
             LoopAnnotation::GPULane :
             LoopAnnotation::GPUThread;
     st.bindings.push_back({tx_var, tx_ann, false});
@@ -377,9 +366,8 @@ void apply_gpu_2d_root_tiling(FuncScheduleSpec &spec,
 void apply_gpu_root_tiling(FuncScheduleSpec &spec,
                            StageScheduleSpec &st,
                            const FuncNode &node,
-                           const Target &target,
                            const StageDimsInfo &dims,
-                           const HardwareProfile &hw,
+                           const HardwareModel &hw_model,
                            const GPUCandidateConfig &gpu_cfg,
                            const GrammarConfig &gtune,
                            int max_threads,
@@ -389,19 +377,19 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     spec.never_partition_all = true;
 
     const int reg_unroll_cap = max_live_ssa_unroll(
-        node, 0, hw, /*is_gpu=*/true, gtune.register_accum_utilization_cap);
+        node, 0, hw_model, gtune.register_accum_utilization_cap);
 
     // `TensorTiler` 4-tier multi-warp reuse-matrix tiling on GPU:
     // Maps `preferred_reuse_lane_dim >= 0` (`extent >= 8`) plus spatial broadcast axes onto a
     // multi-warp CTA (`4-8` warps) with `(cx, cy)` per-thread register tiles.
     if (apply_gpu_multiwarp_tensor_tiling(
             spec, st, node, dims, /*is_root_stage=*/true, /*is_update_stage=*/false,
-            nullptr, target, hw, gpu_cfg, gtune, used_vars)) {
+            nullptr, hw_model, gpu_cfg, gtune, used_vars)) {
         return;
     }
 
     const GPURootInnerChannel ch =
-        select_gpu_root_inner_channel(st, node, dims, hw, gpu_cfg, gtune, reg_unroll_cap, used_vars);
+        select_gpu_root_inner_channel(st, node, dims, hw_model, gpu_cfg, gtune, reg_unroll_cap, used_vars);
     const int excluded_dims = (ch.inner_unroll_idx >= 0 ? 1 : 0) + (ch.inner_serial_idx >= 0 ? 1 : 0);
     const int remaining_pure = static_cast<int>(dims.pure_dims.size()) - excluded_dims;
 
@@ -412,9 +400,9 @@ void apply_gpu_root_tiling(FuncScheduleSpec &spec,
     }
 
     const GPU2DBlockShape shape = choose_gpu_2d_cta_and_coarsening(
-        node, dims, ch, hw, gpu_cfg, gtune, max_threads, warp, reg_unroll_cap);
+        node, dims, ch, hw_model, gpu_cfg, gtune, max_threads, warp, reg_unroll_cap);
     apply_gpu_2d_root_tiling(
-        spec, st, node, target, dims, ch, shape, hw, gpu_cfg, warp, used_vars);
+        spec, st, node, dims, ch, shape, hw_model, gpu_cfg, warp, used_vars);
 }
 
 struct GPUSharedWaveShape {
@@ -549,11 +537,7 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
                              int max_threads,
                              int warp,
                              std::set<std::string> &used_vars) {
-    int bx = clamp_int(gpu_cfg.bx, 2, max_threads);
-    int by = clamp_int(gpu_cfg.by, 2, (std::max)(2, max_threads / bx));
-    while (bx * by > max_threads && by > 2) {
-        by /= 2;
-    }
+    const auto [bx, by] = clamp_2d_workgroup_shape(gpu_cfg.bx, gpu_cfg.by, max_threads);
 
     if (dims.pure_dims.size() == 1) {
         // Bound `thread_id_x` by `bx` (never `bx * by`) so a 1D `GPUShared` producer inside a 2D
@@ -571,12 +555,10 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
     }
 
     const int spatial0 = (dims.pure_dims.size() >= 3 && dims.pure_dims[0].extent_est <= 4) ? 1 : 0;
-    const int64_t box_x = (compute_box_extents && static_cast<size_t>(spatial0) < compute_box_extents->size()) ?
-                              (*compute_box_extents)[static_cast<size_t>(spatial0)] :
-                              dims.pure_dims[spatial0].extent_est;
-    const int64_t box_y = (compute_box_extents && static_cast<size_t>(spatial0 + 1) < compute_box_extents->size()) ?
-                              (*compute_box_extents)[static_cast<size_t>(spatial0 + 1)] :
-                              dims.pure_dims[spatial0 + 1].extent_est;
+    const int64_t box_x =
+        resolve_tiled_dim_extent(dims, static_cast<size_t>(spatial0), compute_box_extents);
+    const int64_t box_y =
+        resolve_tiled_dim_extent(dims, static_cast<size_t>(spatial0 + 1), compute_box_extents);
     const GPUSharedWaveShape sh = choose_gpu_shared_wave_shape(
         node, spatial0, box_x, box_y, compute_box_extents != nullptr,
         bx, by, gpu_cfg, gtune, max_threads, warp);
@@ -596,10 +578,7 @@ void apply_gpu_shared_tiling(FuncScheduleSpec &spec,
         const int c_idx = (spatial0 == 1) ? 0 : 2;
         const int64_t c_ext = dims.pure_dims[c_idx].extent_est;
         const int64_t comp_c_ext =
-            (compute_box_extents && static_cast<size_t>(c_idx) < compute_box_extents->size() &&
-             (*compute_box_extents)[static_cast<size_t>(c_idx)] > 0) ?
-                (*compute_box_extents)[static_cast<size_t>(c_idx)] :
-                c_ext;
+            resolve_tiled_dim_extent(dims, static_cast<size_t>(c_idx), compute_box_extents);
         if (comp_c_ext >= 2 && comp_c_ext == c_ext && c_ext <= gtune.specialize_max_const_extent &&
             (sh.cx * sh.cy <= 1 || stage_needs_channel_unroll(node, c_idx))) {
             unroll_c_idx = c_idx;
@@ -659,8 +638,7 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
                                      const std::vector<int64_t> *compute_box_extents,
                                      const GPUCandidateConfig &gpu_cfg,
                                      const GrammarConfig &gtune,
-                                     const Target &target,
-                                     const HardwareProfile &hw,
+                                     const HardwareModel &hw_model,
                                      int warp,
                                      std::set<std::string> &used_vars) {
     if (dims.pure_dims.size() < 2) {
@@ -671,7 +649,7 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
     if (compute_box_extents != nullptr &&
         apply_gpu_multiwarp_tensor_tiling(
             spec, st, node, dims, /*is_root_stage=*/false, /*is_update_stage=*/false,
-            compute_box_extents, target, hw, gpu_cfg, gtune, used_vars)) {
+            compute_box_extents, hw_model, gpu_cfg, gtune, used_vars)) {
         return;
     }
 
@@ -704,9 +682,7 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
         st.reorder_vars.push_back(pyi_var);
     }
     for (size_t d = 2; d < dims.pure_dims.size(); ++d) {
-        const int64_t d_ext = (compute_box_extents && d < compute_box_extents->size()) ?
-                                  (*compute_box_extents)[d] :
-                                  dims.pure_dims[d].extent_est;
+        const int64_t d_ext = resolve_tiled_dim_extent(dims, d, compute_box_extents);
         if (d_ext >= 2 && d_ext <= 8) {
             const auto [uo, ui] = split_and_unroll(st, dims.pure_dims[d].var, static_cast<int>(d_ext), "pg_uo", "pg_ui", used_vars);
             st.reorder_vars.push_back(ui);
@@ -719,7 +695,7 @@ void apply_gpu_block_register_tiling(FuncScheduleSpec &spec,
     st.reorder_vars.push_back(py_var);
 
     const LoopAnnotation px_ann =
-        (gpu_cfg.use_gpu_lanes && bx == warp && HardwareCapabilities::gpu_lanes_supported(target, hw)) ?
+        (gpu_cfg.use_gpu_lanes && bx == warp && hw_model.caps.supports_gpu_lanes) ?
             LoopAnnotation::GPULane :
             LoopAnnotation::GPUThread;
     st.bindings.push_back({px_var, px_ann, false});
@@ -766,19 +742,13 @@ void apply_gpu_canonical_tiling(FuncScheduleSpec &spec,
                                 StageScheduleSpec &st,
                                 const FuncNode &node,
                                 const StageDimsInfo &dims,
-                                const Target &target,
-                                const HardwareCapabilities &target_caps,
-                                const HardwareProfile &hw,
+                                const HardwareModel &hw_model,
                                 const GPUCandidateConfig &gpu_cfg,
                                 const GrammarConfig &gtune,
                                 const std::vector<int64_t> *compute_box_extents,
                                 std::set<std::string> &used_vars) {
-    const bool portable_wg_cap = target_caps.portable_gpu_workgroup_cap;
-    int max_threads = gpu_max_threads(hw, gtune);
-    if (portable_wg_cap) {
-        max_threads = (std::min)(max_threads, gtune.portable_gpu_max_workgroup);
-    }
-    const int warp = gpu_warp(hw);
+    const int max_threads = effective_workgroup_thread_cap(hw_model, gtune);
+    const int warp = (std::max)(16, hw_model.hierarchy.subgroup_width);
 
     const bool is_reuse_block_reg =
         (spec.memory_type == MemoryType::Register &&
@@ -796,12 +766,12 @@ void apply_gpu_canonical_tiling(FuncScheduleSpec &spec,
          (*compute_box_extents)[1] >= gpu_cfg.by);
 
     if (spec.placement == PlacementKind::ComputeRoot) {
-        apply_gpu_root_tiling(spec, st, node, target, dims, hw, gpu_cfg, gtune, max_threads, warp, used_vars);
+        apply_gpu_root_tiling(spec, st, node, dims, hw_model, gpu_cfg, gtune, max_threads, warp, used_vars);
     } else if (spec.memory_type == MemoryType::GPUShared) {
         apply_gpu_shared_tiling(spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, max_threads, warp, used_vars);
     } else if (is_reuse_block_reg || is_spatial_block_reg) {
         apply_gpu_block_register_tiling(
-            spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, target, hw, warp, used_vars);
+            spec, st, node, dims, compute_box_extents, gpu_cfg, gtune, hw_model, warp, used_vars);
     } else {
         apply_gpu_thread_local_tiling(spec, st, dims, compute_box_extents, gtune, used_vars);
     }

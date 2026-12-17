@@ -349,7 +349,7 @@ std::vector<EditOp> synthesize_stage_plan_edits(const TacticContext &ctx,
                                                 const GPUCandidateConfig &gcfg,
                                                 const std::vector<int64_t> *box) {
     FuncScheduleSpec scratch = orig;
-    apply_stage_schedules(scratch, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+    apply_stage_schedules(scratch, node, ctx.trace, ctx.target, ctx.hw_model,
                           ccfg, gcfg, ctx.tuning.grammar, box);
     std::vector<EditOp> edits;
     append_stage_plan_ops(node.topo_index, scratch, edits);
@@ -367,7 +367,7 @@ std::vector<EditOp> synthesize_rdom_update_edits(const TacticContext &ctx,
         std::remove_if(scratch.stages.begin(), scratch.stages.end(),
                        [](const StageScheduleSpec &s) { return s.stage_index >= 1; }),
         scratch.stages.end());
-    apply_rdom_decomposition(scratch, node, ctx.trace, ctx.target, ctx.hw_model.raw_profile,
+    apply_rdom_decomposition(scratch, node, ctx.trace, ctx.target, ctx.hw_model,
                              ccfg, gcfg, ctx.tuning.grammar);
     if (required_atomic_stage >= 1) {
         const StageScheduleSpec *nst = find_stage_spec(scratch, required_atomic_stage);
@@ -391,9 +391,7 @@ double stage_est_ns(const TacticContext &ctx, const FuncNode &node) {
             return fe->est_ns;
         }
     }
-    const int workers = ctx.hw_model.caps.is_gpu ?
-                            (std::max)(1, ctx.hw_model.raw_profile.gpu.compute_units) :
-                            (std::max)(1, ctx.hw_model.raw_profile.core_topology.effective_threads());
+    const int workers = (std::max)(1, ctx.hw_model.hierarchy.parallel_units);
     return (std::max)(1.0, ctx.hw_model.costs.serial_time_ns(
                                total_node_work_ops(node), node.estimated_root_bytes) /
                                static_cast<double>(workers));

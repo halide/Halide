@@ -115,20 +115,21 @@ PGAS_TEST(coprime_stride_padding_avoids_bank_and_set_aliasing) {
     const FuncNode *fn = d_dummy.find_node(f_dummy.name());
     PGAS_CHECK(fn != nullptr);
 
-    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(
-        Target("x86-64-linux-cuda-cuda_capability_80"), /*allow_host_probe=*/false);
+    Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
     GrammarConfig gtune;
-    const int gpu_pad = compute_coprime_stride_modulus(*fn, {64, 16}, /*is_gpu_shared=*/true, 4, gpu_hw, gtune);
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw);
+    const int gpu_pad = compute_coprime_stride_modulus(*fn, {64, 16}, MemoryTierId::GPUShared, 4, gpu_hm, gtune);
     PGAS_CHECK(gpu_pad == 68);
 
     HardwareProfile set_hw = cpu_hw;
     set_hw.cache_hierarchy.cache_line_bytes = 64;
     set_hw.cache_hierarchy.l1d_set_stride_bytes = 4096;
-    const int cpu_pad = compute_coprime_stride_modulus(*fn, {1024, 8}, /*is_gpu_shared=*/false, 8, set_hw, gtune);
+    const HardwareModel set_hm = HardwareModel::from_profile(cpu_t, set_hw);
+    const int cpu_pad = compute_coprime_stride_modulus(*fn, {1024, 8}, MemoryTierId::L1D, 8, set_hm, gtune);
     PGAS_CHECK(cpu_pad == 1040);
 
     // Invariant 8: Hardware-parametric `max_vector_load_bytes` & `HardwareCapabilities::gpu_lanes_supported`.
-    Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
     Target vk_t("x86-64-linux-vulkan");
     Target metal_arm_t("arm-64-macos-metal");
     Target metal_x86_t("x86-64-macos-metal");

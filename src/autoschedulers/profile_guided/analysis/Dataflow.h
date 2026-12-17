@@ -9,10 +9,13 @@
 #include "hardware/Profile.h"
 #include "util/SaturatingMath.h"
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <set>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Halide {
@@ -76,11 +79,16 @@ bool has_resample_or_stencil_out(const FuncGraphInfo &dag, const FuncNode &node)
 bool is_spatially_thread_private(const FuncGraphInfo &dag, const FuncNode &node);
 bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
                                      const FuncNode &producer,
+                                     const FuncBitSet &sg_mask);
+bool all_in_subgraph_edges_pointwise(const FuncGraphInfo &dag,
+                                     const FuncNode &producer,
                                      const std::set<int> &sg_set);
 bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
                                       const FuncNode &node,
                                       double sparse_inline_max_work_ratio);
 bool is_cegar_hard_cut(const FuncNode &node);
+bool has_directed_path(const FuncGraphInfo &dag, FuncId src_idx, FuncId dst_idx);
+bool share_upstream_producer(const FuncGraphInfo &dag, FuncId func_a, FuncId func_b);
 std::vector<const FuncNode *> find_gather_consumers(
     const FuncGraphInfo &dag,
     const FuncNode &producer,
@@ -140,6 +148,220 @@ struct PipelineWork {
 };
 
 PipelineWork compute_pipeline_work(const FuncGraphInfo &dag);
+
+namespace detail {
+
+class SmallFuncIdStack {
+public:
+    static constexpr size_t kInlineCap = FuncBitSet::kInlineBits;
+
+    bool empty() const {
+        return size_ == 0;
+    }
+
+    void push_back(FuncId id) {
+        if (size_ < kInlineCap) {
+            inline_[size_++] = id;
+            return;
+        }
+        extra_.push_back(id);
+        ++size_;
+    }
+
+    FuncId pop_back() {
+        --size_;
+        if (size_ < kInlineCap) {
+            return inline_[size_];
+        }
+        const FuncId id = extra_.back();
+        extra_.pop_back();
+        return id;
+    }
+
+private:
+    size_t size_ = 0;
+    std::array<FuncId, kInlineCap> inline_{};
+    std::vector<FuncId> extra_;
+};
+
+template<typename Fn>
+void for_each_direct_producer_id(const FuncGraphInfo &dag, const FuncNode &node, Fn &&fn) {
+    if (!node.producer_indices.empty()) {
+        for (FuncId pid : node.producer_indices) {
+            if (dag.node_at(pid) != nullptr) {
+                fn(pid);
+            }
+        }
+        return;
+    }
+    for (const std::string &pname : node.producers) {
+        const FuncId pid = dag.find_node_index(pname);
+        if (pid != kInvalidFuncId) {
+            fn(pid);
+        }
+    }
+}
+
+template<typename Fn>
+void for_each_direct_consumer_id(const FuncGraphInfo &dag, const FuncNode &node, Fn &&fn) {
+    if (!node.consumer_indices.empty()) {
+        for (FuncId cid : node.consumer_indices) {
+            if (dag.node_at(cid) != nullptr) {
+                fn(cid);
+            }
+        }
+        return;
+    }
+    for (const std::string &cname : node.consumers) {
+        const FuncId cid = dag.find_node_index(cname);
+        if (cid != kInvalidFuncId) {
+            fn(cid);
+        }
+    }
+}
+
+template<typename Fn>
+bool invoke_cone_visitor(Fn &fn, FuncId id, const FuncNode &node) {
+    if constexpr (std::is_invocable_v<Fn, FuncId, const FuncNode &>) {
+        if constexpr (std::is_same_v<decltype(fn(id, node)), bool>) {
+            return fn(id, node);
+        } else {
+            fn(id, node);
+            return true;
+        }
+    } else if constexpr (std::is_invocable_v<Fn, const FuncNode &>) {
+        if constexpr (std::is_same_v<decltype(fn(node)), bool>) {
+            return fn(node);
+        } else {
+            fn(node);
+            return true;
+        }
+    } else {
+        static_assert(std::is_invocable_v<Fn, FuncId>,
+                      "Cone visitor must accept (FuncId, const FuncNode &), (const FuncNode &), or (FuncId)");
+        if constexpr (std::is_same_v<decltype(fn(id)), bool>) {
+            return fn(id);
+        } else {
+            fn(id);
+            return true;
+        }
+    }
+}
+
+template<typename State, typename Fn>
+State invoke_fold_step(Fn &fn, State state, FuncId id, const FuncNode &node) {
+    if constexpr (std::is_invocable_v<Fn, State, FuncId, const FuncNode &>) {
+        return fn(std::move(state), id, node);
+    } else if constexpr (std::is_invocable_v<Fn, State, const FuncNode &>) {
+        return fn(std::move(state), node);
+    } else {
+        static_assert(std::is_invocable_v<Fn, State, FuncId>,
+                      "Fold step must accept (State, FuncId, const FuncNode &), (State, const FuncNode &), or (State, FuncId)");
+        return fn(std::move(state), id);
+    }
+}
+
+}  // namespace detail
+
+// Visits reachable upstream `FuncNode`s from `seeds` without crossing `stop_mask`.
+// Supports visitors taking `(FuncId, const FuncNode &)`, `(const FuncNode &)`, or `(FuncId)`
+// returning `void` or `bool` (`false` stops early).
+template<typename Fn>
+void for_each_in_producer_cone(const FuncGraphInfo &dag,
+                               const FuncBitSet &seeds,
+                               const FuncBitSet &stop_mask,
+                               Fn &&fn) {
+    FuncBitSet visited(dag.nodes.size());
+    detail::SmallFuncIdStack stack;
+    seeds.for_each([&](FuncId s) {
+        if (dag.node_at(s) != nullptr && !stop_mask.test(s) && !visited.test(s)) {
+            visited.set(s);
+            stack.push_back(s);
+        }
+    });
+
+    while (!stack.empty()) {
+        const FuncId u = stack.pop_back();
+        const FuncNode *node = dag.node_at(u);
+        if (node == nullptr) {
+            continue;
+        }
+        if (!detail::invoke_cone_visitor(fn, u, *node)) {
+            return;
+        }
+        detail::for_each_direct_producer_id(dag, *node, [&](FuncId pid) {
+            if (!stop_mask.test(pid) && !visited.test(pid)) {
+                visited.set(pid);
+                stack.push_back(pid);
+            }
+        });
+    }
+}
+
+// Visits reachable downstream `FuncNode`s from `seeds` without crossing `stop_mask`.
+// Supports visitors taking `(FuncId, const FuncNode &)`, `(const FuncNode &)`, or `(FuncId)`
+// returning `void` or `bool` (`false` stops early).
+template<typename Fn>
+void for_each_in_consumer_cone(const FuncGraphInfo &dag,
+                               const FuncBitSet &seeds,
+                               const FuncBitSet &stop_mask,
+                               Fn &&fn) {
+    FuncBitSet visited(dag.nodes.size());
+    detail::SmallFuncIdStack stack;
+    seeds.for_each([&](FuncId s) {
+        if (dag.node_at(s) != nullptr && !stop_mask.test(s) && !visited.test(s)) {
+            visited.set(s);
+            stack.push_back(s);
+        }
+    });
+
+    while (!stack.empty()) {
+        const FuncId u = stack.pop_back();
+        const FuncNode *node = dag.node_at(u);
+        if (node == nullptr) {
+            continue;
+        }
+        if (!detail::invoke_cone_visitor(fn, u, *node)) {
+            return;
+        }
+        detail::for_each_direct_consumer_id(dag, *node, [&](FuncId cid) {
+            if (!stop_mask.test(cid) && !visited.test(cid)) {
+                visited.set(cid);
+                stack.push_back(cid);
+            }
+        });
+    }
+}
+
+// Folds `init` across `FuncNode`s in `mask` in ascending topological order (`0 -> N-1`).
+template<typename State, typename Fn>
+State fold_topological(const FuncGraphInfo &dag,
+                       const FuncBitSet &mask,
+                       State init,
+                       Fn &&fn) {
+    State acc = std::move(init);
+    mask.for_each([&](FuncId id) {
+        if (const FuncNode *node = dag.node_at(id)) {
+            acc = detail::invoke_fold_step(fn, std::move(acc), id, *node);
+        }
+    });
+    return acc;
+}
+
+// Folds `init` across `FuncNode`s in `mask` in descending reverse-topological order (`N-1 -> 0`).
+template<typename State, typename Fn>
+State fold_reverse_topological(const FuncGraphInfo &dag,
+                               const FuncBitSet &mask,
+                               State init,
+                               Fn &&fn) {
+    State acc = std::move(init);
+    mask.for_each_reverse([&](FuncId id) {
+        if (const FuncNode *node = dag.node_at(id)) {
+            acc = detail::invoke_fold_step(fn, std::move(acc), id, *node);
+        }
+    });
+    return acc;
+}
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

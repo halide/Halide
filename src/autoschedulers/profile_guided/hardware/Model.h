@@ -31,6 +31,19 @@ enum class ExecutionScope : uint8_t {
     Device = 6,
 };
 
+enum class MemoryTierId : uint8_t {
+    Register = 0,
+    TileRegister = 1,
+    CPUStack = 2,
+    L1D = 3,
+    GPUShared = 4,
+    GPUSharedAsync = 5,
+    L2 = 6,
+    SLCOrLLC = 7,
+    DRAM = 8,
+    ThreadFastHeap = 9,
+};
+
 enum class ComputeUnitKind : uint8_t {
     Scalar = 0,
     NativeSIMD = 1,
@@ -55,16 +68,29 @@ struct ComputeUnitSpec {
     int min_stage_alu_ops = 0;
     bool compatible_with_profiler = true;
     bool enabled_in_halide_codegen = true;
+    MemoryTierId accumulator_tier = MemoryTierId::Register;
+    MemoryTierId preferred_staging_tier = MemoryTierId::L1D;
+    bool supports_nd_spatial_contraction = false;
+    double transition_overhead_ns = 0.0;
 
     bool supports_contraction(const ContractionTrait &ct) const;
 };
 
-struct AsyncCopySpec {
+enum class TransferKind : uint8_t {
+    CooperativeVector = 0,
+    AsyncGlobalToShared = 1,
+    BulkTensorDMA = 2,
+};
+
+struct TransferEngineSpec {
     std::string id;
     MemoryType memory_type = MemoryType::GPUSharedAsync;
     std::vector<int> transaction_bytes = {4, 8, 16};
     bool requires_unpredicated_bounds = true;
     bool requires_constant_dim0_modulus = true;
+    TransferKind kind = TransferKind::AsyncGlobalToShared;
+    MemoryTierId src_tier = MemoryTierId::DRAM;
+    MemoryTierId dst_tier = MemoryTierId::GPUSharedAsync;
 
     bool can_transfer_vector(int elem_bytes,
                              int vec_lanes,
@@ -74,10 +100,13 @@ struct AsyncCopySpec {
     bool can_transfer_scalar(int elem_bytes) const;
 };
 
+using AsyncCopySpec = TransferEngineSpec;
+
 struct HardwareCapabilities {
     bool is_gpu = false;
     std::vector<ComputeUnitSpec> compute_units;
     std::vector<AsyncCopySpec> async_copy_units;
+    std::vector<TransferEngineSpec> transfer_engines;
     std::vector<Type> supported_atomic_types;
     bool supports_gpu_lanes = false;
     bool supports_cpu_threads = true;
@@ -103,6 +132,11 @@ struct HardwareCapabilities {
     // none when `enable_gpu_shared_async` is off.
     static std::vector<AsyncCopySpec> async_copy_units_for(const Target &target, bool enable_gpu_shared_async);
 
+    // Cooperative and asynchronous memory-tier transfer engines available on `(target, hw)`.
+    static std::vector<TransferEngineSpec> transfer_engines_for(const Target &target,
+                                                                const HardwareProfile &hw,
+                                                                bool enable_gpu_shared_async);
+
     // Whether `target` can lower `ForType::GPULane` (`LowerWarpShuffles`), which needs
     // fixed-width lockstep warp/SIMD-group shuffles: CUDA, or Metal on ARM (Apple 32-wide
     // SIMD-groups), with a known width of at least 4. Shader backends (D3D12Compute, Vulkan,
@@ -112,23 +146,13 @@ struct HardwareCapabilities {
     bool supports_device_type(Type t) const;
     bool supports_atomic(Type t) const;
     const ComputeUnitSpec *find_unit(const std::string &id) const;
+    const TransferEngineSpec *find_transfer_engine(MemoryTierId src,
+                                                   MemoryTierId dst,
+                                                   TransferKind kind) const;
     std::vector<const ComputeUnitSpec *> matching_units_for_stage(
         const StageAlgebra &alg,
         Type stage_out_type,
         bool require_codegen_enabled = true) const;
-};
-
-enum class MemoryTierId : uint8_t {
-    Register = 0,
-    TileRegister = 1,
-    CPUStack = 2,
-    L1D = 3,
-    GPUShared = 4,
-    GPUSharedAsync = 5,
-    L2 = 6,
-    SLCOrLLC = 7,
-    DRAM = 8,
-    ThreadFastHeap = 9,
 };
 
 struct MemoryTierSpec {
@@ -158,6 +182,41 @@ struct MemoryHierarchy {
     uint64_t effective_budget(MemoryTierId id, uint64_t fallback = 0) const;
 };
 
+// Declarative execution topology mapping abstract Grid -> Workgroup -> Subgroup -> Lane levels
+// onto Halide loop annotations, memory tiers, register budgets, and unit occupancy limits.
+struct ExecutionHierarchy {
+    LoopAnnotation grid_annotation = LoopAnnotation::Parallel;
+    LoopAnnotation subgroup_annotation = LoopAnnotation::Vectorize;
+    LoopAnnotation lane_annotation = LoopAnnotation::Vectorize;
+    MemoryTierId fast_tile_tier = MemoryTierId::CPUStack;
+    MemoryTierId shared_tile_tier = MemoryTierId::L2;
+    MemoryTierId outer_cache_tier = MemoryTierId::SLCOrLLC;
+    int parallel_units = 1;
+    int subgroup_width = 1;
+    int max_grid_dims = 8;
+    int max_workgroup_threads = 1;
+    int max_workgroup_dim_z = 65536;
+    int registers_per_lane = 16;
+    int registers_per_unit = 0;
+    int max_workgroups_per_unit = 1;
+    int max_lanes_per_unit = 1;
+    int max_coalesced_load_bytes = 16;
+    bool supports_sliding_ring_folding = true;
+    bool supports_hoist_storage_across_grid = true;
+    bool requires_workgroup_barrier = false;
+    bool heterogeneous_grid_units = false;
+
+    int natural_lanes_for_bytes(int elem_bytes) const {
+        const int eb = (std::max)(1, elem_bytes);
+        return (std::max)(1, max_coalesced_load_bytes / eb);
+    }
+
+    int estimate_active_workgroups_per_unit(int workgroup_threads,
+                                            uint64_t shared_bytes,
+                                            int regs_per_thread,
+                                            uint64_t unit_shared_capacity) const;
+};
+
 // Separates physical/probed machine rates from compiler/structural heuristic priors so true
 // measured DRAM bandwidth can be recorded without distorting AST/compile complexity cutoffs.
 struct CostModelParams {
@@ -167,6 +226,9 @@ struct CostModelParams {
     double l2_bw_bytes_per_ns = 256.0;
     double l1_bw_bytes_per_ns = 512.0;
     double sustained_alu_ops_per_ns = 200.0;
+    double peak_compute_ops_per_ns = 200.0;
+    double structural_dram_bw_bytes_per_ns = 32.0;
+    double ridge_point_ops_per_byte = 10.0;
     double alloc_ns_per_byte = 0.0;
     double launch_or_barrier_ns = 25000.0;
     double per_task_dispatch_ns = 150.0;
@@ -176,6 +238,27 @@ struct CostModelParams {
     double gather_cache_miss_multiplier = 4.0;
     double strided_simd_penalty = 1.25;
     double histogram_simd_penalty = 2.0;
+
+    double tier_bandwidth_bytes_per_ns(MemoryTierId tier) const {
+        switch (tier) {
+        case MemoryTierId::Register:
+        case MemoryTierId::TileRegister:
+            return peak_compute_ops_per_ns * 16.0;
+        case MemoryTierId::CPUStack:
+        case MemoryTierId::L1D:
+        case MemoryTierId::GPUShared:
+        case MemoryTierId::GPUSharedAsync:
+        case MemoryTierId::ThreadFastHeap:
+            return l1_bw_bytes_per_ns;
+        case MemoryTierId::L2:
+            return l2_bw_bytes_per_ns;
+        case MemoryTierId::SLCOrLLC:
+            return slc_bw_bytes_per_ns;
+        case MemoryTierId::DRAM:
+            return dram_bw_bytes_per_ns;
+        }
+        return dram_bw_bytes_per_ns;
+    }
 
     double serial_time_ns(int64_t ops, int64_t bytes) const {
         const double compute_ns =
@@ -200,6 +283,7 @@ struct CostModelParams {
 struct HardwareModel {
     HardwareProfile raw_profile;
     HardwareCapabilities caps;
+    ExecutionHierarchy hierarchy;
     MemoryHierarchy memory;
     CostModelParams costs;
 
@@ -216,8 +300,7 @@ bool schedule_uses_profiler_incompatible_feature(const ScheduleTree &tree,
 // Live-SSA vector register unroll bound: max(1, floor(reg_cap * num_vec_regs / live_ssa)).
 int max_live_ssa_unroll(const FuncNode &node,
                         int stage_index,
-                        const HardwareProfile &hw,
-                        bool is_gpu,
+                        const HardwareModel &hw_model,
                         double reg_utilization_cap = 0.75);
 
 // Physical register-budget narrow-SIMD widening multiplier for CPU stages: widens narrow
@@ -227,6 +310,12 @@ int compute_cpu_narrow_simd_mult(const FuncNode &node,
                                  const StageAnalysis *sa,
                                  int max_acc_regs,
                                  const GrammarConfig &gtune);
+
+// Device-agnostic coalesced vector-load lanes across CPU SIMD and GPU threadgroups.
+int compute_coalesced_vector_load_lanes(const FuncNode &node,
+                                        const HardwareModel &hw_model,
+                                        int64_t dim0_extent,
+                                        int threads_x = 1);
 
 // Hardware-parametric coalesced GPU vector-load lanes.
 int compute_gpu_vector_load_lanes(const FuncNode &node,
@@ -239,9 +328,9 @@ int compute_gpu_vector_load_lanes(const FuncNode &node,
 // bank conflicts and CPU L1D power-of-two cache-set aliasing.
 int compute_coprime_stride_modulus(const FuncNode &node,
                                    const std::vector<int64_t> &box_extents,
-                                   bool is_gpu_shared,
+                                   MemoryTierId tier_id,
                                    int base_align_elems,
-                                   const HardwareProfile &hw,
+                                   const HardwareModel &hw_model,
                                    const GrammarConfig &gtune);
 
 }  // namespace ProfileGuided

@@ -168,6 +168,44 @@ struct DecisionCursor {
     std::vector<Proposal> &out;
     DecisionLog *missed_log = nullptr;
     DecisionStage default_stage = DecisionStage::Topology;
+    FuncBitSet anchored_mask;
+    FuncBitSet attached_host_mask;
+
+    DecisionCursor(const TacticContext &c,
+                   const ScheduleTree &b,
+                   std::vector<Proposal> &o,
+                   DecisionLog *log = nullptr,
+                   DecisionStage stage = DecisionStage::Topology)
+        : ctx(c),
+          base(b),
+          out(o),
+          missed_log(log),
+          default_stage(stage),
+          anchored_mask(compute_anchored_func_mask(c.dag, b)),
+          attached_host_mask(compute_attached_host_mask(c.dag, b)) {
+    }
+
+    bool is_unanchored(FuncId id) const {
+        return !anchored_mask.test(id);
+    }
+    bool is_unanchored(const FuncNode &node) const {
+        return !anchored_mask.test(node.topo_index);
+    }
+    bool has_attached_producers(FuncId id) const {
+        return attached_host_mask.test(id);
+    }
+    bool has_attached_producers(const FuncNode &node) const {
+        return attached_host_mask.test(node.topo_index);
+    }
+    const FuncScheduleSpec *spec_for(const FuncNode &node) const {
+        return base.spec_for(node);
+    }
+    const FuncScheduleSpec *spec_at(FuncId id) const {
+        return base.spec_at(id);
+    }
+    const FuncNode *node_by_name(const std::string &name) const {
+        return name.empty() ? nullptr : ctx.dag.node_at(ctx.dag.find_node_index(name));
+    }
 
     void emit(std::string_view tactic_id,
               const FuncNode &target_node,

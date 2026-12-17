@@ -2,6 +2,7 @@
 
 #include "analysis/Dataflow.h"
 #include "estimates/Estimates.h"
+#include "schedule/RealizationTree.h"
 #include "schedule/Simulation.h"
 #include "synthesis/StorageGPU.h"
 #include "synthesis/Tiling.h"
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <set>
+#include <type_traits>
 
 namespace Halide {
 namespace Internal {
@@ -46,24 +48,12 @@ void emit_move(std::vector<ScheduleMove> &out,
 }
 
 std::vector<int> root_host_indices(const FuncGraphInfo &dag, const ScheduleTree &tree) {
-    const int n = static_cast<int>(dag.nodes.size());
-    std::vector<int> sink(static_cast<size_t>(n), -1);
-    for (int i = n - 1; i >= 0; --i) {
-        const FuncNode &node = dag.nodes[static_cast<size_t>(i)];
-        const FuncScheduleSpec *spec = tree.find_func(node.name);
-        if (spec == nullptr) {
-            continue;
-        }
-        if (node.is_output || spec->placement == PlacementKind::ComputeRoot) {
-            sink[static_cast<size_t>(i)] = i;
-        } else if (spec->placement == PlacementKind::ComputeAt ||
-                   spec->placement == PlacementKind::StoreAtComputeAt) {
-            if (const FuncNode *hn = dag.find_node(spec->compute_at_func)) {
-                sink[static_cast<size_t>(i)] = sink[static_cast<size_t>(hn->topo_index)];
-            }
-        }
+    std::vector<FuncId> sinks = resolve_canonical_group_sinks(dag, tree);
+    if constexpr (std::is_same_v<FuncId, int>) {
+        return sinks;
+    } else {
+        return std::vector<int>(sinks.begin(), sinks.end());
     }
-    return sink;
 }
 
 bool find_root_host_anchors(const FuncNode &host_node,
@@ -78,7 +68,7 @@ bool find_root_host_anchors(const FuncNode &host_node,
     if (inner_anchor != nullptr) {
         inner_anchor->clear();
     }
-    const FuncScheduleSpec *hspec = tree.find_func(host_node.name);
+    const FuncScheduleSpec *hspec = tree.spec_for(host_node);
     if (hspec == nullptr || hspec->placement != PlacementKind::ComputeRoot || hspec->stages.empty()) {
         return false;
     }

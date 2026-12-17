@@ -28,6 +28,8 @@ struct SimulatedLoop {
     std::string var;
     bool is_rvar = false;
     bool constant_extent = false;
+    int origin_dim = -1;
+    uint32_t origin_dim_mask = 0;
     int rvar_ordinal = -1;
     std::string origin_rvar;
     int64_t step_extent = 1;
@@ -45,6 +47,8 @@ struct ScopeEntry {
     std::string var_name;
     LoopAnnotation annotation = LoopAnnotation::Serial;
     bool is_rvar = false;
+    int origin_dim = -1;
+    uint32_t origin_dim_mask = 0;
     std::string origin_rvar;
     int64_t step_extent = 1;
     int64_t trip_count_est = 1;

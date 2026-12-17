@@ -357,7 +357,9 @@ bool fuse_siblings(ScheduleTree &tree,
                    const std::string &var_name,
                    LoopAlignStrategy align) {
     FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
-    const FuncScheduleSpec *peer = tree.find_func(peer_func);
+    const FuncId peer_id = dag.find_node_index(peer_func);
+    const FuncScheduleSpec *peer =
+        (peer_id != kInvalidFuncId) ? tree.spec_at(peer_id) : tree.find_func(peer_func);
     if (spec == nullptr || peer == nullptr || peer_func.empty() || var_name.empty() ||
         spec->func_name == peer_func) {
         return false;
@@ -585,6 +587,52 @@ void clear_compute_with_links(ScheduleTree &tree, const std::string &func_name) 
             fs.compute_with_var.clear();
         }
     }
+}
+
+FuncBitSet compute_anchored_func_mask(const FuncGraphInfo &dag, const ScheduleTree &tree) {
+    FuncBitSet mask(dag.nodes.size());
+    auto mark = [&](const std::string &name) {
+        if (!name.empty()) {
+            const FuncId id = dag.find_node_index(name);
+            if (id != kInvalidFuncId) {
+                mask.set(id);
+            }
+        }
+    };
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        mark(fs.compute_at_func);
+        mark(fs.store_at_func);
+        mark(fs.compute_with_func);
+        for (const StagingSpec &vn : fs.stagings) {
+            mark(vn.kind == StagingKind::SelfWrapRoot ? vn.anchor_func : vn.effective_anchor_func());
+            mark(vn.compute_with_peer_func);
+        }
+        for (const StageScheduleSpec &st : fs.stages) {
+            for (const PrefetchSpec &pf : st.prefetches) {
+                mark(pf.target_func);
+            }
+        }
+    }
+    return mask;
+}
+
+FuncBitSet compute_attached_host_mask(const FuncGraphInfo &dag, const ScheduleTree &tree) {
+    FuncBitSet mask(dag.nodes.size());
+    for (const FuncScheduleSpec &fs : tree.funcs) {
+        if (!fs.compute_at_func.empty() && fs.compute_at_func != fs.func_name) {
+            const FuncId id = dag.find_node_index(fs.compute_at_func);
+            if (id != kInvalidFuncId) {
+                mask.set(id);
+            }
+        }
+        if (!fs.store_at_func.empty() && fs.store_at_func != fs.func_name) {
+            const FuncId id = dag.find_node_index(fs.store_at_func);
+            if (id != kInvalidFuncId) {
+                mask.set(id);
+            }
+        }
+    }
+    return mask;
 }
 
 bool is_var_referenced_externally(const ScheduleTree &tree,
