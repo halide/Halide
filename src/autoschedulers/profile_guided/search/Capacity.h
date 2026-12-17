@@ -76,6 +76,10 @@ bool evaluate_register_unroll_cap(const ScheduleTree &candidate,
                                   Rejection *rejection,
                                   const TuningConfig &tuning);
 
+// Returns true on CPU targets when `scratch_bytes` exceeds the per-thread OS fast-heap
+// threshold (`MemoryTierId::ThreadFastHeap`, defaulting to 16 KB).
+bool exceeds_thread_fast_heap(uint64_t scratch_bytes, const HardwareModel &hw_model);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

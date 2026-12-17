@@ -180,14 +180,14 @@ sib_mag
     .compute_root();
 
 == default_registry(analytical_seed) moves=1 ==
-TuneLoops:GpuThreadCoarsening func=sib_mag hash=0xc4324a6b70091644 delta=-1e+04 {block=2 inline=4 root=1 thread=2 unroll=2}
+TuneLoops:GpuThreadCoarsening func=sib_mag hash=0xc4324a6b70091644 delta=-262.1 {block=2 inline=4 root=1 thread=2 unroll=2}
 synthetic_bottlenecks=[4]
 == cegar_registry_raw(roofline_winner) moves=8 ==
-TuneExecution:MaxRegisters func=sib_mag hash=0x3bc0d964f9094100 delta=-1e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
-TuneExecution:MaxRegisters func=sib_mag hash=0x4f9c418118868400 delta=-1e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
-TuneExecution:MaxRegisters func=sib_mag hash=0x984c471dd8bfc7c0 delta=-1e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
-TuneExecution:MaxRegisters func=sib_mag hash=0xad6b9fa0cbd6e240 delta=-1e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
-TuneExecution:MaxRegisters func=sib_mag hash=0xc7b9da3911cf1300 delta=-1e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
-TuneLoops:TileAndUnroll func=sib_mag hash=0x84f31fde7336714e delta=-1e+04 {block=2 inline=4 lane=1 root=1 thread=1}
-TuneLoops:TileAndUnroll func=sib_mag hash=0xb24a47ab9d3c25b7 delta=-1e+04 {block=2 inline=4 lane=1 root=1 thread=1}
-TuneLoops:TileAndUnroll func=sib_mag hash=0xbecc0ad31d3310f0 delta=-1e+04 {block=2 inline=4 lane=1 root=1 thread=1}
+TuneExecution:MaxRegisters func=sib_mag hash=0x3bc0d964f9094100 delta=-1.311e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
+TuneExecution:MaxRegisters func=sib_mag hash=0x4f9c418118868400 delta=-1.311e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
+TuneExecution:MaxRegisters func=sib_mag hash=0x984c471dd8bfc7c0 delta=-1.311e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
+TuneExecution:MaxRegisters func=sib_mag hash=0xad6b9fa0cbd6e240 delta=-1.311e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
+TuneExecution:MaxRegisters func=sib_mag hash=0xc7b9da3911cf1300 delta=-1.311e+04 {block=2 fdir1=1 inline=4 lane=1 max_regs=1 root=1 thread=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x84f31fde7336714e delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xb24a47ab9d3c25b7 delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xbecc0ad31d3310f0 delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}

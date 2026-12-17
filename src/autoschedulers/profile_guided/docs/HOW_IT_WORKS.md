@@ -3,8 +3,8 @@
 `Halide::ProfileGuided` (**PGAS**) is a zero-training, hardware-parametric,
 profile-guided autoscheduler for CPU and GPU Halide pipelines. Instead of
 relying on offline ML weights, it combines static algebraic analysis,
-hardware-aware analytical pruning, 10 composable scheduling tactics, and
-budgeted hardware benchmarking inside isolated worker processes.
+hardware-aware analytical pruning, 4 stratified decision trees, and budgeted
+hardware benchmarking inside isolated worker processes.
 
 ## End-to-End Flow
 
@@ -50,19 +50,22 @@ ______________________________________________________________________
 
 1. **Target-free program graph (`analyze_program_graph`)**: Walks each `Func`
    and stage once to extract:
-   - `StageAlgebra`: contractions (GEMM/conv), scatters (histograms), sequential
-     recurrences (IIR scans), modular phase periods (e.g., Bayer `x % 2`), and
-     associativity via `libHalide`'s own provers.
-   - `AccessRelation` & `EdgeFootprint`: stride-1 axes, transposed reads,
-     stencil spans, resampling ratios, data-dependent gathers, and `RVar`-to-dim
-     bindings.
+   - `StageAlgebra`: contractions (GEMM/conv), scatters (histograms, plus
+     `ScatterTrait::injective_rvar_mask` for provably pairwise-disjoint `RVar`
+     writes), sequential recurrences (IIR scans), modular phase periods (e.g.,
+     Bayer `x % 2`), and associativity via `libHalide`'s own provers.
+   - `AccessRelation` & `EdgeFootprint`: stride-1 axes, crossed stride-1
+     transposes (`has_crossed_stride1`), decoupled channel/pure axes
+     (`is_dim_decoupled`), subspace `reuse_ratio`, stencil spans, resampling
+     ratios, data-dependent gathers, and `RVar`-to-dim bindings.
    - `root_bounds` & pyramid octaves from estimates and Halide `box_required`.
      Downstream passes never re-walk Halide IR ASTs.
 2. **Hardware-aware partitioning (`partition_for_hardware`)**:
    - Marks `Fusion` cuts (`CutReason`: pipeline outputs, externs, multiscale
      pyramid octaves, histograms/scatters, sequential recurrences,
-     data-dependent gathers, and large GPU partitions) to decompose large DAGs
-     into independently manageable **subgraphs**.
+     data-dependent gathers, contraction epilogues, unsupported 64-bit
+     `HostOnlyType` stages on 32-bit GPUs, and large GPU partitions) to
+     decompose large DAGs into independently manageable **subgraphs**.
    - Runs `RecomputeOrStore` to flag cheap/sparse producers that should inline
      rather than materialize full root buffers.
    - Optionally runs a downscaled `ProxyTrace` when a histogram/scatter lacks
@@ -70,7 +73,7 @@ ______________________________________________________________________
 
 ______________________________________________________________________
 
-### Step 2 — Canonical Seeds & Tactical Beam Expansion (`synthesis/`, `tactics/`)
+### Step 2 — Canonical Seeds & Stratified Tactical Beam Expansion (`synthesis/`, `proposals/`, `tactics/`)
 
 For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
 
@@ -78,37 +81,46 @@ For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
    hardware-parametric root schedules using `synthesis/Tiling{CPU,GPU}` and
    `synthesis/Reduction{CPU,GPU}` (respecting any locked Funcs in `partial` /
    `refine` / `retarget` modes).
-2. **Expands via `tactics/BeamSearch`**: Applies
+2. **Expands top-down via `tactics/BeamSearch`**: Applies
    `TacticRegistry::default_registry()`
-   (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) in bounded analytical
-   beam rounds. Each tactic composes the lock-respecting rewrite primitives in
-   `synthesis/Rewrites` (`place_inline`, `place_compute_at`,
-   `place_sliding_window`, `add_wrapper_in`, `add_clone_in`, `set_rfactor`,
-   `set_stage_loops`, `set_storage_layout`, `set_loop_bindings`, etc.) and
-   stamps a human-readable `TacticAttribution` rationale (`<Tactic>:<Variant>`):
-   - `FuseSubgraph` — L1/L2 sliding rings, chunked deep stencil chains,
-     `GPUShared` liveness packing, cascaded chains, `compute_with` sibling
-     fusion & co-staging
-   - `PlaceFunc` — `ComputeRoot` ↔ `ComputeAt` ↔ `ComputeInline` / LCA /
-     hoisting
-   - `SplitConsumers` — `.clone_in()` cone splitting for multi-consumer
-     gather/recompute
-   - `SchedulePyramid` — 4D `(z, c)` hoisting and CPU/GPU octave layout & blocks
-   - `TileReduction` — GEMM/conv register tiles,
-     `WMMA`/`AMX`/`SME2`/`simdgroup_matrix`, K-chunking
-   - `ParallelizeReduction` — `.rfactor()`, `.atomic()`, `SelfWrapRoot`
-     privatization, warp-lane atomics
-   - `StageOperand` — `.in()`, `GPUShared`/`GPUSharedAsync`, register
-     double-staging, coupled RVar cones
-   - `TuneLoops` — cache blocking, GPU coarsening, sliding-ring folding,
-     transpose-scan co-tiling, broadcast loop inversion
-   - `ReorderStorage` — storage-order permutation and alignment for
-     gather/scatter and cross-cut reuse
-   - `TuneExecution` — `CUDAMaxRegisters`, `never_partition_all`, CPU prefetch,
-     and `.specialize()` guards
+   (`TacticTrigger::Seed | TacticTrigger::GroupMerge`) in strict stage order
+   across the 4 stratified `DecisionStage` trees
+   (`Topology -> Residency -> Mapping -> Envelope`, ranking within-stage
+   siblings by analytical `estimated_delta_ns` without magic priority numbers)
+   and interleaving moves round-robin by `tactic_name`. Each tree walks a
+   `DecisionCursor` once per scope to emit plain-data `Proposal`s holding
+   transactional `EditOp` `std::variant` scripts (zero `ScheduleTree` copies
+   during `Propose`, plus automatic `DecisionLog` skip diagnostics for
+   `Explainer`), materialized through `synthesis/Rewrites` with
+   `<Domain>:<Variant>` `TacticAttribution` provenance:
+   - `TopologyTree` (`TopologyProposals`) — L1/L2 sliding rings, per-thread
+     `ThreadFastHeap` scratch subtiling, $k$-hop capacity-horizon chains,
+     `GPUShared` liveness packing, sibling and multi-output root `compute_with`
+     (`tactics.max_output_compute_with_peers`), LCA placement (`PlaceFunc`),
+     `.clone_in()` cone splitting (`SplitConsumers`), and 4D/octave pyramids
+     (`SchedulePyramid`).
+   - `ResidencyTree` (`ResidencyProposals`) — memory-tier promotion, `.in()` /
+     `.in().in()` / `cp.async` / `reuse_ratio >= 2` subspace-table / `T x T`
+     crossed-stride transpose-tile / coupled RVar-cone operand staging
+     (`StageOperand`), and layout alignment + `.bound_storage`
+     (`ReorderStorage`).
+   - `MappingTree` (`MappingProposals`) — `Pure | Scan | Contraction | Scatter`
+     stage mapping: loop tiling, decoupled `(c, x)` fusion vs. coupled `c`
+     unroll, & transpose-scan co-tiling (`TuneLoops`),
+     `WMMA`/`AMX`/`SME2`/`simdgroup_matrix` & 2-level register-chunked column
+     contractions (`TileReduction`), and `.rfactor()`, unified-memory split-host
+     `rfactor`, `.atomic()`, `SelfWrapRoot`, & provably injective RVar scatters
+     (`ParallelizeReduction`).
+   - `EnvelopeTree` (`EnvelopeProposals`) — `CUDAMaxRegisters`, per-loop
+     `LoopBinding::partition` (`Always` on vectorized clamped updates, `Never`
+     on small/outer stencil loops), `never_partition_all`, CPU `.prefetch()`,
+     and polymorphic envelopes / `.specialize()` guards (`TuneExecution`).
 3. **Legalizes every move (`synthesis/Legalize`)**: Enforces Halide's loop,
-   anchor, wrapper-enclosure, GPU block/thread, and `allowed_directives`
-   invariants before any candidate leaves Phase 2.
+   anchor, wrapper-enclosure, GPU block/thread (including kernel-wide
+   `FuseGPUThreadLoops` component-wise threadgroup caps
+   `<= max_gpu_workgroup_threads`), host-only FP64/Int64 CPU retention, and
+   `allowed_directives` invariants (scoped to dirty subgraph closures in Phase
+   2\) before any candidate leaves Phase 2.
 
 ______________________________________________________________________
 
@@ -162,32 +174,44 @@ While budget remains, `run_bottleneck_cegar` runs iterative refinement:
    to `TacticTrigger` symptom bits such as `MemoryBound` or `LaunchBound`, but
    the search currently dispatches every CEGAR tactic.)
 3. **Propose & surrogate-rank CEGAR moves**: Queries
-   `TacticRegistry::default_registry()` with `TacticTrigger::Cegar`
-   (`FuseSubgraph` sibling fusion, `ReorderStorage`, `TuneLoops`, `PlaceFunc`,
-   `SplitConsumers`, `TuneExecution`), ranks the legalized moves with the online
-   Roofline-regularized `SurrogateModel` (fitted to real measurements collected
-   so far), compiles/benchmarks the top batch, and accepts only measured wins.
+   `TacticRegistry::default_registry()` (`TopologyTree`, `ResidencyTree`,
+   `MappingTree`, `EnvelopeTree`) with `TacticTrigger::Cegar`, ranks the
+   legalized moves with the online Roofline-regularized `SurrogateModel` (fitted
+   to real measurements collected so far), compiles/benchmarks the top batch,
+   and accepts only measured wins.
 
 ______________________________________________________________________
 
 ### Step 6 — Guard Confirmation, Equivalence & Emission (`schedule/`, `search/Verifier`)
 
-1. **Fast-path guard confirmation (`guard_and_confirm`)**: Synthesizes runtime
-   `.specialize(cond)` fast paths (keeping the general fallback intact) via
-   `schedule/Guards`, times the guarded vs. unguarded winner head-to-head, and
-   keeps the guarded tree only when it clears `specialize_min_speedup` (default
-   ≥ 3%). By default PGAS emits only size-generalizing guards (alignment modulus
-   `% 16 == 0` and small `<= 4` output channels); exact estimate equality guards
-   (`ScalarEq`/`BufferDimEq`) are opt-in via `specialize_estimate_equality=1`.
-   Any user-authored `.specialize()` / `.specialize_fail()` branches declared on
-   a `Func` are preserved and scheduled automatically (with layout-aware loop
-   ordering for unit-stride interleaved branches).
+1. **Fast-path & polymorphic envelope confirmation (`guard_and_confirm`)**: On
+   CPU targets when `grammar.enable_polymorphic_envelopes` is enabled (default),
+   `synthesize_polymorphic_envelope` (`schedule/Guards`) synthesizes symbolic
+   `WorkGatedParallel` / `WaveBalanced` outer splits (serializing tiny ROIs
+   inline on the calling thread without duplicating loop nests) and flat 1-level
+   `StageSpecialization` (`GuardAtom`) fast paths (planar vs. interleaved `HWC`
+   on unconstrained 3D outputs, or width-tiered `DimAtLeast` `ShiftInwards` vs.
+   `GuardWithIf` when neither `compute_with` nor `.async()` is active), confirms
+   non-default runtime regimes in a single worker compile via
+   `confirm_polymorphic_schedule_regimes` (rebinding runtime buffer extents and
+   strides across `[EstimatePlanar, EstimateInterleavedHWC, TinyROI_17x19]`),
+   and times the guarded vs. unguarded winner head-to-head (falling back to
+   `synthesize_fast_path_guards` when polymorphic envelopes are disabled, on
+   deep multi-subgraph networks, or on GPU, where guards must clear
+   `specialize_min_speedup`, default ≥ 3%). By default PGAS emits only
+   size-generalizing guards (alignment modulus `% 16 == 0` and small `<= 4`
+   output channels); exact estimate equality guards (`ScalarEq`/`BufferDimEq`)
+   are opt-in via `specialize_estimate_equality=1`. Any user-authored
+   `.specialize()` / `.specialize_fail()` branches declared on a `Func` are
+   preserved and scheduled automatically (with layout-aware loop ordering for
+   unit-stride interleaved branches).
 2. **Equivalence check (`Verifier`)**: Optionally compares the winning schedule
    against a reference schedule on synthetic inputs to verify numerical
    equivalence.
 3. **Apply, explain, cache & emit (`schedule/Schedule`, `Explainer`, `Cache`,
    `Emitter`)**: Applies the winning `ScheduleTree` to the live `Pipeline`,
-   records the exact executed directives in a `ScheduleExecutionLog`, annotates
-   every `Func` with human-readable rationale + counterfactual diagnostics
-   (`Explainer`), persists the winner in the SHA-256 disk cache, and emits a
-   clean, standalone C++ `.schedule.h` file.
+   records the exact executed handles, resolved hoist loops, and operations in a
+   single-path `ScheduleExecutionLog`, annotates every `Func` with
+   human-readable rationale + counterfactual diagnostics (`Explainer`), persists
+   the winner in the SHA-256 disk cache, and formats the execution log directly
+   into a standalone C++ `.schedule.h` file (`Emitter`).

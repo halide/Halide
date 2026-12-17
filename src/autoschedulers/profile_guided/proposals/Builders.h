@@ -1,18 +1,8 @@
 #ifndef HALIDE_PROFILE_GUIDED_PROPOSALS_BUILDERS_H
 #define HALIDE_PROFILE_GUIDED_PROPOSALS_BUILDERS_H
 
-// Reusable plain-data `Proposal` builders wrapping Level-A `synthesis/Rewrites` primitives,
-// plus small loop-query / sizing utilities shared across `proposals/*Proposals.cpp`.
-//
-// What they do:
-//   - Construct declarative `Proposal` records (`ProposalKind` + `ProposalFlags` bitmask) for
-//     single-Func placement, storage layout, loop nest, execution hint, and reduction edits.
-// How they do it:
-//   - Populate `target_func`, `target_func_idx`, `subgraph_id`, `mutated_funcs`, `domains_mask`,
-//     and modifier flags uniformly without cloning `ScheduleTree` during `Propose`.
-// Results:
-//   - Each `propose_*_func` appends one `Proposal` to `out`, later materialized by
-//     `synthesize_proposal` and legalized/deduplicated by `run_tactic_pipeline`.
+// Reusable single-Func `EditOp` `Proposal` builders plus analytical cost-delta and loop-sizing
+// helpers shared across the 4 stratified decision trees (`Topology`, `Residency`, `Mapping`, `Envelope`).
 
 #include "proposals/Proposals.h"
 
@@ -132,31 +122,155 @@ void propose_root_keep_loops_func(std::vector<Proposal> &out,
                                   std::string rationale,
                                   bool clear_compute_with = false);
 
-// Shared small utilities eliminating repeated loop-search and sizing boilerplate across proposals.
-
-// Returns the smallest power-of-two fold factor >= `min_rows` (up to `max_fold`) when
-// `dim_extent > 2 * fold_factor`, or 0 when folding is not beneficial/valid.
+// Shared loop-query, sizing, `EditOp` construction, and analytical delta utilities.
 int compute_sliding_fold_factor(int64_t min_rows, int64_t dim_extent, int max_fold);
 
-// Returns the outermost (or innermost when `from_outer == false`) serial RVar loop name in `st`,
-// or empty when `st` cannot be simulated or contains no serial RVar loop.
 std::string find_serial_rvar_loop(const FuncNode &node,
                                   const TraceReport *trace,
                                   const StageScheduleSpec &st,
                                   bool from_outer = true);
 
-// Returns the first loop in `sim` matching `ann` scanning outer-to-inner (`from_outer == true`)
-// or inner-to-outer (`from_outer == false`), or empty when none matches.
 std::string find_simulated_loop(const SimulatedStage &sim,
                                 LoopAnnotation ann,
                                 bool from_outer = false);
 
-// Binds constant sliced pure dimensions of `pnode` (`1 <= pbox[d] < extent && <= max_extent`)
-// onto `fs.bound_extents`, clearing any prior bounds first.
+std::vector<BoundExtentSpec> make_sliced_extents(const FuncNode &pnode,
+                                                 const std::vector<int64_t> &pbox,
+                                                 int max_extent);
+
 void bind_sliced_extents(FuncScheduleSpec &fs,
                          const FuncNode &pnode,
                          const std::vector<int64_t> &pbox,
                          int max_extent);
+
+StagingSpec make_split_cone_spec(std::vector<std::string> consumers,
+                                 std::string anchor_func,
+                                 std::string compute_var,
+                                 std::string store_var,
+                                 MemoryType mem_type,
+                                 int vec_lanes,
+                                 bool hoist_storage,
+                                 uint64_t est_bytes = 0,
+                                 int bx = 16,
+                                 int by = 8);
+
+// Concise `EditOp` factory helpers eliminating multi-line struct boilerplate across the 4 trees.
+inline PlaceComputeAtOp make_compute_at_op(int func_idx,
+                                           std::string host_func,
+                                           std::string compute_var,
+                                           MemoryType mem_type = MemoryType::Auto,
+                                           bool hoist_storage = false,
+                                           bool retile_after = false,
+                                           bool retile_gpu_shared = false,
+                                           FusionDepth retile_depth = FusionDepth::OuterTileComputeAt,
+                                           std::vector<int64_t> retile_box = {},
+                                           uint32_t add_lock_mask = ScheduleLock::None) {
+    PlaceComputeAtOp op;
+    op.func_idx = func_idx;
+    op.host_func = std::move(host_func);
+    op.compute_var = std::move(compute_var);
+    op.mem_type = mem_type;
+    op.hoist_storage = hoist_storage;
+    op.retile_after = retile_after;
+    op.retile_gpu_shared = retile_gpu_shared;
+    op.retile_depth = retile_depth;
+    op.retile_box = std::move(retile_box);
+    op.add_lock_mask = add_lock_mask;
+    return op;
+}
+
+inline PlaceComputeAtOp make_sliding_op(int func_idx,
+                                        std::string host_func,
+                                        std::string store_var,
+                                        std::string compute_var,
+                                        std::string fold_dim = {},
+                                        int fold_factor = 0,
+                                        bool async_producer = false) {
+    PlaceComputeAtOp op;
+    op.func_idx = func_idx;
+    op.host_func = std::move(host_func);
+    op.store_var = std::move(store_var);
+    op.compute_var = std::move(compute_var);
+    op.fold_dim = std::move(fold_dim);
+    op.fold_factor = fold_factor;
+    op.async_producer = async_producer;
+    return op;
+}
+
+inline BindStorageOp make_bounds_op(int func_idx, std::vector<BoundExtentSpec> bounds) {
+    BindStorageOp op;
+    op.func_idx = func_idx;
+    op.bound_extents = std::move(bounds);
+    op.replace_bounds = true;
+    return op;
+}
+
+inline BindStorageOp make_storage_order_op(int func_idx,
+                                           std::vector<std::string> order,
+                                           std::string align_dim = {},
+                                           int align_modulus = 0) {
+    BindStorageOp op;
+    op.func_idx = func_idx;
+    op.storage_order = std::move(order);
+    op.align_dim = std::move(align_dim);
+    op.align_modulus = align_modulus;
+    return op;
+}
+
+inline SetLoopBindingsOp make_mem_type_op(int func_idx, MemoryType mem) {
+    SetLoopBindingsOp op;
+    op.func_idx = func_idx;
+    op.mem_override = mem;
+    return op;
+}
+
+inline SetLoopBindingsOp make_func_dir_op(int func_idx, TargetDirective dir) {
+    SetLoopBindingsOp op;
+    op.func_idx = func_idx;
+    op.func_directives.push_back(std::move(dir));
+    return op;
+}
+
+inline SetLoopBindingsOp make_stage_dir_op(int func_idx, int stage_idx, TargetDirective dir) {
+    SetLoopBindingsOp op;
+    op.func_idx = func_idx;
+    op.stage_idx = stage_idx;
+    op.stage_directives.push_back(std::move(dir));
+    return op;
+}
+
+void append_stage_plan_ops(int func_idx,
+                           const FuncScheduleSpec &synthesized,
+                           std::vector<EditOp> &edits,
+                           uint32_t add_lock_mask = ScheduleLock::None);
+
+std::vector<EditOp> synthesize_stage_plan_edits(const TacticContext &ctx,
+                                                const FuncNode &node,
+                                                const FuncScheduleSpec &orig,
+                                                const CPUCandidateConfig &ccfg,
+                                                const GPUCandidateConfig &gcfg,
+                                                const std::vector<int64_t> *box = nullptr);
+
+std::vector<EditOp> synthesize_rdom_update_edits(const TacticContext &ctx,
+                                                 const FuncNode &node,
+                                                 const FuncScheduleSpec &orig,
+                                                 const CPUCandidateConfig &ccfg,
+                                                 const GPUCandidateConfig &gcfg,
+                                                 int required_atomic_stage = -1);
+
+// Physics-grounded analytical `estimated_delta_ns` estimators (negative = faster than `base_tree`).
+double stage_est_ns(const TacticContext &ctx, const FuncNode &node);
+double materialization_delta_ns(const TacticContext &ctx, int64_t bytes, double scale = 1.0);
+double tier_staging_delta_ns(const TacticContext &ctx,
+                             uint64_t staged_bytes,
+                             double reuse_factor = 2.0);
+double compute_unit_delta_ns(const TacticContext &ctx,
+                             const FuncNode &node,
+                             const ComputeUnitSpec &unit);
+double parallelism_delta_ns(const TacticContext &ctx,
+                            const FuncNode &node,
+                            int64_t old_par,
+                            int64_t new_par);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

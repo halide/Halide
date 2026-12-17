@@ -8,6 +8,7 @@
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -80,6 +81,8 @@ struct HardwareCapabilities {
     std::vector<Type> supported_atomic_types;
     bool supports_gpu_lanes = false;
     bool supports_cpu_threads = true;
+    bool supports_fp64 = true;
+    bool supports_int64 = true;
     bool supports_cuda_max_registers = false;
     bool supports_gpu_tensor_cores = false;
     bool prefers_capacity_driven_gpu_fusion = false;
@@ -90,9 +93,10 @@ struct HardwareCapabilities {
     int warp_width = 32;
 
     // Capabilities determined by `target` alone: `is_gpu`, `supports_cpu_threads`,
-    // `supports_cuda_max_registers`, `supports_gpu_tensor_cores`, `portable_gpu_workgroup_cap`,
-    // `sanitizer_active`, `max_shader_vector_lanes`, and `supported_atomic_types`. The remaining
-    // fields keep their defaults; use `HardwareModel::from_profile` when they are needed.
+    // `supports_fp64`, `supports_int64`, `supports_cuda_max_registers`,
+    // `supports_gpu_tensor_cores`, `portable_gpu_workgroup_cap`, `sanitizer_active`,
+    // `max_shader_vector_lanes`, and `supported_atomic_types`. The remaining fields keep their
+    // defaults; use `HardwareModel::from_profile` when they are needed.
     static HardwareCapabilities from_target(const Target &target);
 
     // Async global->shared copy engines available on `target` (CUDA `cp.async` on sm_80+), or
@@ -105,6 +109,7 @@ struct HardwareCapabilities {
     // OpenCL, WebGPU) reject `GPULane` and use `GPUThread` + `Vectorize` instead.
     static bool gpu_lanes_supported(const Target &target, const HardwareProfile &hw);
 
+    bool supports_device_type(Type t) const;
     bool supports_atomic(Type t) const;
     const ComputeUnitSpec *find_unit(const std::string &id) const;
     std::vector<const ComputeUnitSpec *> matching_units_for_stage(
@@ -123,6 +128,7 @@ enum class MemoryTierId : uint8_t {
     L2 = 6,
     SLCOrLLC = 7,
     DRAM = 8,
+    ThreadFastHeap = 9,
 };
 
 struct MemoryTierSpec {
@@ -170,6 +176,25 @@ struct CostModelParams {
     double gather_cache_miss_multiplier = 4.0;
     double strided_simd_penalty = 1.25;
     double histogram_simd_penalty = 2.0;
+
+    double serial_time_ns(int64_t ops, int64_t bytes) const {
+        const double compute_ns =
+            static_cast<double>((std::max)(int64_t{0}, ops)) /
+            (std::max)(1e-6, sustained_alu_ops_per_ns);
+        const double mem_ns =
+            static_cast<double>((std::max)(int64_t{0}, bytes)) /
+            (std::max)(1e-6, dram_bw_bytes_per_ns);
+        return (std::max)(compute_ns, mem_ns);
+    }
+
+    bool parallel_payoff_positive(int workers, int64_t ops, int64_t bytes) const {
+        if (workers <= 1) {
+            return false;
+        }
+        const double w = static_cast<double>(workers);
+        return serial_time_ns(ops, bytes) * (1.0 - 1.0 / w) >
+               (launch_or_barrier_ns + w * per_task_dispatch_ns);
+    }
 };
 
 struct HardwareModel {

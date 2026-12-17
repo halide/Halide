@@ -89,6 +89,7 @@ enum class CutReason : uint8_t {
     None,
     PipelineOutput,
     ExternStage,
+    HostOnlyType,
     HistogramScatter,
     ScatterConsumerRoot,
     SequentialRecurrence,
@@ -139,6 +140,8 @@ struct FuncNode {
     int align_quantum_x = 1;
     int align_quantum_y = 1;
     std::vector<int> phase_period_per_dim;
+    bool uses_fp64 = false;
+    bool uses_int64 = false;
     bool has_interleaved_output_stride = false;
     bool has_boundary_clamp_select = false;
     bool has_slice_independent_pyramid = false;

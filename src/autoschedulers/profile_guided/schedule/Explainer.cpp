@@ -428,7 +428,7 @@ std::string explain_func(const ExplainContext &ectx,
         }
     }
 
-    // Layer 4: Counterfactual checks from all registered tactics (deduplicated).
+    // Layer 4: Counterfactual checks from all registered tactics and DecisionCursor skips (deduplicated).
     std::set<std::string> seen_checks(checks.begin(), checks.end());
     for (const TacticDef *tactic : TacticRegistry::default_registry().tactics()) {
         if (tactic->diagnose_missed == nullptr) {
@@ -437,6 +437,14 @@ std::string explain_func(const ExplainContext &ectx,
         std::string note = tactic->diagnose_missed(ectx, func_idx);
         if (!note.empty() && seen_checks.insert(note).second) {
             checks.push_back(std::move(note));
+        }
+    }
+    if (ectx.log != nullptr) {
+        for (const MissedTacticEntry &mt : ectx.log->missed_tactics) {
+            if (mt.func_idx == func_idx && !mt.reason.empty() &&
+                seen_checks.insert(mt.reason).second) {
+                checks.push_back(mt.reason);
+            }
         }
     }
     for (const std::string &c : checks) {

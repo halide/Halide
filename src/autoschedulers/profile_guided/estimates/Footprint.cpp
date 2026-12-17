@@ -186,8 +186,9 @@ double compute_outer_channel_recompute(const FuncNode &host_node,
     for (const auto &sp : s0.splits) {
         const auto it = c_factor_in_var.find(sp.old_var);
         if (it != c_factor_in_var.end()) {
-            const uint64_t f = static_cast<uint64_t>((std::max)(1, sp.factor));
             const uint64_t parent = it->second;
+            const uint64_t f = static_cast<uint64_t>(effective_split_factor_est(
+                sp, static_cast<int64_t>((std::min<uint64_t>)(parent, uint64_t{1} << 60))));
             c_factor_in_var.erase(it);
             c_factor_in_var[sp.inner_var] = (std::min)(parent, f);
             c_factor_in_var[sp.outer_var] = ceil_div_u64(parent, f);
@@ -780,17 +781,25 @@ std::pair<uint64_t, uint64_t> infer_tile_xy(const FuncNode &node, const FuncSche
 
         if (tx <= 1 && !x_var.empty()) {
             for (const auto &sp : s0.splits) {
-                if (!sp.is_rvar && sp.old_var == x_var && sp.factor > 1) {
-                    tx = (std::max)(tx, static_cast<uint64_t>(sp.factor));
-                    break;
+                if (!sp.is_rvar && sp.old_var == x_var) {
+                    const int64_t eff_f = effective_split_factor_est(
+                        sp, static_cast<int64_t>((std::min<uint64_t>)(w, uint64_t{1} << 60)));
+                    if (eff_f > 1) {
+                        tx = (std::max)(tx, static_cast<uint64_t>(eff_f));
+                        break;
+                    }
                 }
             }
         }
         if (ty <= 1 && !y_var.empty()) {
             for (const auto &sp : s0.splits) {
-                if (!sp.is_rvar && sp.old_var == y_var && sp.factor > 1) {
-                    ty = (std::max)(ty, static_cast<uint64_t>(sp.factor));
-                    break;
+                if (!sp.is_rvar && sp.old_var == y_var) {
+                    const int64_t eff_f = effective_split_factor_est(
+                        sp, static_cast<int64_t>((std::min<uint64_t>)(h, uint64_t{1} << 60)));
+                    if (eff_f > 1) {
+                        ty = (std::max)(ty, static_cast<uint64_t>(eff_f));
+                        break;
+                    }
                 }
             }
         }
@@ -996,7 +1005,9 @@ SubgraphFootprintPlan compute_subgraph_footprints(const ScheduleTree &candidate,
                             }
                             for (const SplitDirective &sp : st0.splits) {
                                 if (!sp.is_rvar && sp.old_var == vname && outer_task_vars.count(sp.outer_var)) {
-                                    fp.req_box[d] = (std::min)(fp.req_box[d], static_cast<int64_t>((std::max)(1, sp.factor)));
+                                    const int64_t eff_f =
+                                        effective_split_factor_est(sp, node.root_bounds[d].extent_est);
+                                    fp.req_box[d] = (std::min)(fp.req_box[d], (std::max)(int64_t{1}, eff_f));
                                     break;
                                 }
                             }

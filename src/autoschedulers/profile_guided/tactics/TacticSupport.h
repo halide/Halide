@@ -32,7 +32,8 @@ void emit_move(std::vector<ScheduleMove> &out,
                std::set<std::string> mutated_funcs,
                double delta_ns,
                std::string rationale = {},
-               uint32_t domains_mask = 0);
+               uint32_t domains_mask = 0,
+               DecisionStage stage = DecisionStage::Topology);
 
 // Whether `spec` has a staging node of `kind`.
 inline bool has_staging(const FuncScheduleSpec &spec, StagingKind kind) {
@@ -117,70 +118,24 @@ FuncProfileMetrics lookup_func_metrics(const TacticContext &ctx, const std::stri
 
 int natural_output_lanes(const FuncNode &node, const HardwareModel &hw_model);
 
-// The 10 orthogonal scheduling tactics registered in `TacticRegistry::default_registry()`,
-// each defined in its own thin `tactics/<Name>.cpp` wrapper delegating `make_proposals` to
-// `proposals/<Domain>Proposals.{h,cpp}`:
-//
-//   - `fuse_subgraph_tactic` (`FuseSubgraph`):
-//       What: Whole-subgraph vertical producer-consumer fusion & horizontal sibling `compute_with`.
-//       How:  Reverse-topo lattice sweeps (GPUShared/Register, CPU SlidingRing/OuterTile/SharedCut),
-//             chunked 2D stencil chains, cascaded L1/Stack chains, and sibling co-staging.
-//       Results: Multi-Func fused subgraph proposals reducing DRAM round-trips and kernel launches.
-//   - `parallelize_reduction_tactic` (`ParallelizeReduction`):
-//       What: Exposes parallelism in reductions and scatter updates.
-//       How:  `SelfWrapRoot` scatter privatization, associative `.rfactor()`, hardware `.atomic()`,
-//             and GPU warp-lane scatter atomics.
-//       Results: Parallelized update/scatter proposals scaling to CPU threads or GPU warps/blocks.
-//   - `place_func_tactic` (`PlaceFunc`):
-//       What: Navigates the 1D placement lattice (`Inline <-> ComputeAt <-> StoreAt <-> Root`).
-//       How:  Seed `GroupMerge` & `RecomputeOrStore`; CEGAR `BottleneckInline`, `OutwardHoist`,
-//             `InwardFusion`, `LcaLadderStep`, and `RootParallelFuse`.
-//       Results: Placement proposals balancing recomputation against intermediate buffer traffic.
-//   - `reorder_storage_tactic` (`ReorderStorage`):
-//       What: Aligns buffer memory layouts and innermost loops to eliminate gather/scatter strides.
-//       How:  Transposes storage (`reorder_storage`) and swaps/re-vectorizes the two inner loops
-//             on gather/scatter bottlenecks or consumer `preferred_reuse_lane_dim` boundaries.
-//       Results: Storage-layout and inner-loop swap proposals improving SIMD/memory coalescing.
-//   - `schedule_pyramid_tactic` (`SchedulePyramid`):
-//       What: Coordinates multi-octave image pyramids (`max_pyramid_depth >= 2`).
-//       How:  Resolution-adaptive GPU octave blocks, CPU 4D slice-parallel `(z, c)` hoisting into
-//             LLC-resident cones, and 3D CPU `(x, c, y)` octave layout + `never_partition_all`.
-//       Results: Coordinated pyramid proposals eliminating cross-octave DRAM spills & compile blowup.
-//   - `split_consumers_tactic` (`SplitConsumers`):
-//       What: Splits multi-consumer producer cones via `.clone_in()`.
-//       How:  Separates sparse-gather, stencil, and disjoint scatter consumer paths within per-host
-//             capacity budgets, and dissolves CEGAR multi-consumer soft cuts when recompute < DRAM.
-//       Results: `SplitCone` + inline proposals avoiding full-volume producer materialization.
-//   - `stage_operand_tactic` (`StageOperand`):
-//       What: Stages reused operands into on-chip memory tiers (`Stack`, `GPUShared`, `Register`).
-//       How:  Tier promotion, `.in()` edge/chain/RVar-slice/external-gather wrappers, `cp.async`
-//             (`GPUSharedAsync`) upgrades, and GPU shared->register double-staging (`.in().in()`).
-//       Results: Operand-staging proposals hiding global latency and increasing on-chip reuse.
-//   - `tile_reduction_tactic` (`TileReduction`):
-//       What: Maps contractions to hardware units and register accumulator micro-tiles.
-//       How:  ARM SME2 streaming, `MemoryType::Tile` MMA (`WMMA`/`simdgroup_matrix`/`AMX`+VNNI),
-//             register-capacity accumulator blocking, RVar chunking, and GPU block-register staging.
-//       Results: High-arithmetic-intensity contraction proposals saturating FMA/matrix units.
-//   - `tune_execution_tactic` (`TuneExecution`):
-//       What: Applies low-level codegen and runtime execution hints.
-//       How:  CUDA `.cuda_max_registers` caps, `.specialize()` fast-path guards, `never_partition_all`,
-//             and CPU `.prefetch()` for L1-exceeding root producers.
-//       Results: Execution-hint proposals raising occupancy, cutting code size, and hiding latency.
-//   - `tune_loops_tactic` (`TuneLoops`):
-//       What: Tunes loop tiling, coarsening, folding, vector width, and boundary tail strategies.
-//       How:  Seed `SlidingRingFold`, `CacheBlockTiling`, `GpuThreadCoarsening`, `TransposeScanTiling`,
-//             and `InvertBroadcast`; CEGAR `UtilizationAndTail`, `VectorAndLocality`, `TileAndUnroll`.
-//       Results: Loop-nest proposals optimizing cache footprints, thread utilization, and ILP.
-extern const TacticDef fuse_subgraph_tactic;
-extern const TacticDef parallelize_reduction_tactic;
-extern const TacticDef place_func_tactic;
-extern const TacticDef reorder_storage_tactic;
-extern const TacticDef schedule_pyramid_tactic;
-extern const TacticDef split_consumers_tactic;
-extern const TacticDef stage_operand_tactic;
-extern const TacticDef tile_reduction_tactic;
-extern const TacticDef tune_execution_tactic;
-extern const TacticDef tune_loops_tactic;
+// Re-synchronizes nested `GPUShared` children attached to `host_node` after a host tile edit.
+void resync_gpu_shared_children(ScheduleTree &tree,
+                                const FuncNode &host_node,
+                                const TacticContext &ctx);
+
+// The 4 stratified hierarchical decision trees registered in `TacticRegistry::default_registry()`:
+//   1. `topology_tree_tactic` (`DecisionStage::Topology`): subgraph fusion lattices, sibling
+//      `compute_with`, LCA placement, consumer-cone `clone_in`, and multi-octave pyramid topology.
+//   2. `residency_tree_tactic` (`DecisionStage::Residency`): memory-tier promotion, `.in()` /
+//      `.in().in()` / `cp.async` / RVar-slice / gather staging, and `reorder_storage`.
+//   3. `mapping_tree_tactic` (`DecisionStage::Mapping`): single-walk `Pure | Scan | Contraction |
+//      Scatter` stage mapping, matrix/streaming compute units, and reduction parallelization.
+//   4. `envelope_tree_tactic` (`DecisionStage::Envelope`): `.gpu_max_registers`, `.specialize()`
+//      guards, `never_partition_all`, and CPU `.prefetch()`.
+extern const TacticDef topology_tree_tactic;
+extern const TacticDef residency_tree_tactic;
+extern const TacticDef mapping_tree_tactic;
+extern const TacticDef envelope_tree_tactic;
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

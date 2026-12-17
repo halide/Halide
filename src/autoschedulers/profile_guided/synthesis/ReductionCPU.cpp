@@ -828,6 +828,29 @@ void apply_cpu_update_stage(StageScheduleSpec &st,
                             int natural_v,
                             int eff_threads,
                             std::set<std::string> &used_vars) {
+    const bool all_static =
+        !node.root_bounds.empty() &&
+        std::all_of(node.root_bounds.begin(), node.root_bounds.end(),
+                    [](const DimBound &db) { return db.is_constant; }) &&
+        std::all_of(node.stages.begin(), node.stages.end(), [](const StageAnalysis &s) {
+            return std::all_of(s.rvars.begin(), s.rvars.end(),
+                               [](const DimBound &rv) { return rv.is_constant; });
+        });
+    if (all_static && spec.placement == PlacementKind::ComputeRoot && eff_threads > 1) {
+        const int64_t tot_ops = total_node_work_ops(node);
+        if (tot_ops < gtune.min_parallel_work_ops && node.estimated_root_bytes < 65536) {
+            TuningConfig model_tuning;
+            model_tuning.grammar = gtune;
+            const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+            if (!hw_model.costs.parallel_payoff_positive(
+                    eff_threads, tot_ops, (std::max)(int64_t{0}, node.estimated_root_bytes) * 2)) {
+                eff_threads = 1;
+                if (is_directive_allowed(gtune, ScheduleDirective::NeverPartitionAll)) {
+                    spec.never_partition_all = true;
+                }
+            }
+        }
+    }
     if (dims.rvars.empty()) {
         apply_cpu_pure_update_stage(st, spec, node, dims, sa, gtune, natural_v, eff_threads, used_vars);
     } else if (is_seq_recurrence) {

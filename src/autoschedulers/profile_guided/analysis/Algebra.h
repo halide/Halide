@@ -96,6 +96,9 @@ struct AccessRelation {
     bool is_pointwise_identity() const;
     bool is_pure_spatial_affine(int spatial_dims = 2) const;
     bool supports_sliding_along(int consumer_pure_dim) const;
+    bool has_crossed_stride1() const;
+    double reuse_ratio(const std::vector<int64_t> &consumer_box,
+                       const std::vector<int64_t> &producer_box) const;
     int64_t evaluated_points_per_consumer_point(const std::vector<int64_t> &prod_extents) const;
 };
 
@@ -154,6 +157,7 @@ struct ScatterTrait {
     std::vector<int> pure_tileable_dims;
     bool associative = false;
     bool commutative = false;
+    uint32_t injective_rvar_mask = 0;
 };
 
 // Present when an update stage reads its own Func at a different RVar-dependent coordinate

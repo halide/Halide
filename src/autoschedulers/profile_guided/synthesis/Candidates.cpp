@@ -673,9 +673,7 @@ std::vector<ScheduleTree> enumerate_subgraph_candidates(const FuncGraphInfo &dag
     beam_cfg.depth1_rounds_per_tactic = ttune.beam_depth1_rounds_per_tactic;
     beam_cfg.depth2_rounds_per_tactic = ttune.beam_depth2_rounds_per_tactic;
     beam_cfg.subgraph_id = subgraph_id;
-    beam_cfg.trigger_mask = TacticTrigger::Seed | TacticTrigger::GroupMerge |
-                            TacticTrigger::MemoryBound | TacticTrigger::ComputeBound |
-                            TacticTrigger::GatherScatter | TacticTrigger::LowParallelism;
+    beam_cfg.trigger_mask = TacticTrigger::SeedAll;
     std::vector<ScheduleMove> moves = expand_tactical_beam(
         tctx, seeds, TacticRegistry::default_registry(), beam_cfg);
 

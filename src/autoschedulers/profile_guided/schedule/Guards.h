@@ -3,10 +3,11 @@
 
 #include "Config.h"
 #include "analysis/Analyzer.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 
-#include <iosfwd>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -31,22 +32,45 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const GrammarConfig &gtune);
 
-// Builds the conjunction of `spec.param_guards` (against `pipeline`'s parameters) and
-// `spec.specializations` (against `f.output_buffers()`), skipping guards that do not apply to the
-// live parameters, and calls `f.specialize(cond)` when anything remains.
-// Side effects: Adds a specialization to `f`.
+// Synthesizes the post-search polymorphic execution envelope on CPU root outputs when
+// `tuning.grammar.enable_polymorphic_envelopes` is enabled:
+//   1. runs `synthesize_fast_path_guards` for scalar, modulus, and phase-parity guards,
+//   2. gates outer `Parallel` splits on symbolic spatial dimensions with `WorkGatedParallel`
+//      at the `HardwareModel` parallel-payoff threshold, and
+//   3. attaches flat 1-level `StageSpecialization` fast paths (planar vs. interleaved `HWC`
+//      on unconstrained 3D `W x H x C` interfaces, or width-tiered `ShiftInwards` vs.
+//      `GuardWithIf` on symbolic inner vector dimensions).
+void synthesize_polymorphic_envelope(ScheduleTree &tree,
+                                     const FuncGraphInfo &dag,
+                                     const Target &target,
+                                     const HardwareModel &hw_model,
+                                     const TuningConfig &tuning);
+
+// Converts legacy `spec.param_guards` and `spec.specializations` into a unified
+// `StageSpecialization` (`stage_override = std::nullopt`) alongside `spec.stage_specializations`.
+std::vector<StageSpecialization> collect_effective_stage_specializations(const FuncScheduleSpec &spec,
+                                                                         bool is_output,
+                                                                         bool is_extern);
+
+// Evaluates `atoms` against `pipeline`'s inferred parameters and `f.output_buffers()[0]`,
+// returning the conjunctive predicate `Expr` (undefined if no atom applies) and optionally
+// populating `resolved_atoms_out` with the validated `GuardAtom`s.
+Expr evaluate_guard_atoms(const Pipeline &pipeline,
+                          const Func &f,
+                          const std::vector<GuardAtom> &atoms,
+                          bool has_override,
+                          std::vector<GuardAtom> *resolved_atoms_out = nullptr);
+
+// Applies all `stage_override == std::nullopt` specializations (including legacy `param_guards`
+// and `specializations`) onto `f`, skipping stages in `stages_with_user_specs`, and records
+// executed `.specialize(cond)` operations into `exec_log`.
 void apply_synthesized_guards_to_func(Pipeline &pipeline,
                                       Func &f,
                                       const FuncScheduleSpec &spec,
-                                      bool is_output);
-
-// Emits the `.schedule.h` equivalent of `apply_synthesized_guards_to_func` for Func `fc`.
-// Side effects: Appends a C++ block to `body_out`.
-void emit_synthesized_guards_cpp(const FuncScheduleSpec &spec,
-                                 const std::string &fc,
-                                 bool is_output,
-                                 bool is_extern,
-                                 std::ostringstream &body_out);
+                                      bool is_output,
+                                      int func_handle = -1,
+                                      ScheduleExecutionLog *exec_log = nullptr,
+                                      const std::set<int> *stages_with_user_specs = nullptr);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

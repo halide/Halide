@@ -94,6 +94,8 @@ struct GPUInfo {
     int shared_bank_width_bytes = 4;
     bool unified_memory = false;
     bool dynamic_caching = false;
+    bool supports_fp64 = false;
+    bool supports_int64 = false;
 };
 
 struct HardwareProfile {

@@ -5,11 +5,19 @@
 
 #include "Config.h"
 #include "estimates/Footprint.h"
+#include "hardware/Model.h"
 
 namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+// Evaluates Roofline latency (in ns) for `alu_ops` and `dram_bytes` plus `sync_ns`
+// against `CostModelParams` (`sustained_alu_ops_per_ns` and `dram_bw_bytes_per_ns`).
+double evaluate_roofline_work_ns(const CostModelParams &costs,
+                                 int64_t alu_ops,
+                                 int64_t dram_bytes,
+                                 double sync_ns = 0.0);
 
 // Annotates `est_roofline_ns` on each Func in `sg` and writes total subgraph Roofline
 // lower-bound latency (`max(FLOPs / PeakFLOPs + T_inlined, DRAM / BW_DRAM) + T_imbalance`, where

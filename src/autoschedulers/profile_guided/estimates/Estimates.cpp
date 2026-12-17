@@ -256,6 +256,7 @@ ScheduleEstimate estimate_schedule(
     if (n == 0) {
         return est;
     }
+    est.simulation = simulate_schedule(dag, trace, tree, hw_model, subgraph_id);
 
     // Build scope subgraph (whole pipeline if `subgraph_id < 0`).
     Subgraph scope_sg;
@@ -303,9 +304,8 @@ ScheduleEstimate estimate_schedule(
         }
     }
 
-    const double peak_ops_per_ns = (std::max)(1e-3, hw.memory_system.peak_fp32_gflops);
-    const double dram_bw = (std::max)(1e-3, hw.memory_system.sustained_dram_bw_gbps);
-    (void)trace;
+    const double sustained_ops_per_ns = (std::max)(1e-6, hw_model.costs.sustained_alu_ops_per_ns);
+    const double dram_bw = (std::max)(1e-6, hw_model.costs.dram_bw_bytes_per_ns);
     (void)tuning;
 
     double occ_weight_sum = 0.0;
@@ -349,7 +349,8 @@ ScheduleEstimate estimate_schedule(
         }
         if (fe.est_ns <= 0.0) {
             const double pts = static_cast<double>((std::max<int64_t>)(1, node.estimated_root_points));
-            const double comp_ns = (pts * fe.halo_inflation) / (peak_ops_per_ns * (std::max)(0.05, fe.combined_efficiency));
+            const double comp_ns =
+                (pts * fe.halo_inflation) / (sustained_ops_per_ns * (std::max)(0.05, fe.combined_efficiency));
             const double mem_ns = (spec.placement == PlacementKind::ComputeRoot) ?
                                       (static_cast<double>((std::max<int64_t>)(1, node.estimated_root_bytes)) /
                                        (dram_bw * (std::max)(0.05, fe.coalescing_efficiency))) :
@@ -389,6 +390,9 @@ uint64_t tier_budget_bytes(const HardwareModel &hw_model, const TuningConfig &tu
         break;
     case MemoryTierId::CPUStack:
         fallback = ttune.fallback_stack_budget_bytes;
+        break;
+    case MemoryTierId::ThreadFastHeap:
+        fallback = 16384ULL;
         break;
     case MemoryTierId::GPUShared:
         fallback = ttune.fallback_gpu_shared_budget_bytes;

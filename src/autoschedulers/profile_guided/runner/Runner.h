@@ -91,6 +91,16 @@ CandidateRunResult evaluate_candidate_in_process(
 // without aborting on unsupported cross-target device runtimes).
 bool can_host_jit_execute(const Target &target, std::string *reason_out = nullptr);
 
+// Compiles `candidate` once on host-JIT CPU targets and realizes it across applicable
+// non-default runtime regimes (`TinyROI` `17x19` when spatial bounds are unconstrained and
+// `dag.max_pyramid_depth == 0`, and `InterleavedHWC` when 3D `C <= 4` `stride(0)` is
+// unconstrained), verifying zero Halide runtime errors and finite output values.
+bool confirm_polymorphic_schedule_regimes(const Pipeline &pipeline,
+                                          const FuncGraphInfo &dag,
+                                          const ScheduleTree &candidate,
+                                          const Target &target,
+                                          const Options &options);
+
 // True when a failed run's `error_message` reports a buffer access outside the bound input
 // region (the shared input binding is too small for this candidate).
 bool is_input_bounds_error_text(const std::string &error_message);

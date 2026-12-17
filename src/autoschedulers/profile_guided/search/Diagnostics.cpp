@@ -361,6 +361,16 @@ std::string DecisionLog::to_json() const {
     }
     w.end_array();
 
+    w.key("missed_tactics").begin_array();
+    for (const MissedTacticEntry &mt : missed_tactics) {
+        w.begin_object(Layout::Inline)
+            .field("tactic_id", mt.tactic_id)
+            .field("func_idx", mt.func_idx)
+            .field("reason", mt.reason)
+            .end_object();
+    }
+    w.end_array();
+
     w.key("surrogate_rounds").begin_array();
     for (const SurrogateRoundEntry &sr : surrogate_rounds) {
         w.begin_object(Layout::Inline)

@@ -1,4 +1,4 @@
-#include "proposals/StagingProposals.h"
+#include "proposals/ResidencyProposals.h"
 #include "tactics/TacticSupport.h"
 
 #include "analysis/Dataflow.h"
@@ -60,13 +60,14 @@ std::string diagnose_missed(const ExplainContext &ctx, int func_idx) {
 
 }  // namespace
 
-const TacticDef stage_operand_tactic{
-    "StageOperand",
-    TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::MemoryBound |
-        TacticTrigger::ComputeBound | TacticTrigger::GatherScatter,
-    make_stage_operand_proposals,
+const TacticDef residency_tree_tactic{
+    "ResidencyTree",
+    TacticTrigger::Seed | TacticTrigger::GroupMerge | TacticTrigger::CegarPhase |
+        TacticTrigger::MemoryBound | TacticTrigger::ComputeBound | TacticTrigger::GatherScatter,
+    make_residency_proposals,
     explain_applied,
-    diagnose_missed};
+    diagnose_missed,
+    DecisionStage::Residency};
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

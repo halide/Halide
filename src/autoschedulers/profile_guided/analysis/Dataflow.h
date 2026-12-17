@@ -67,6 +67,8 @@ int64_t max_outgoing_stencil_span(const FuncGraphInfo &dag, const FuncNode &prod
 const Subgraph *resolve_subgraph(const FuncGraphInfo &dag, int subgraph_id, Subgraph *fallback_storage);
 
 // Additional read-only DAG structural queries shared across proposals and tactics.
+bool is_pure_dim_decoupled(const FuncNode &node, int pure_dim);
+bool has_crossed_io_or_edge_stride1(const FuncGraphInfo &dag, const FuncNode &node);
 bool is_zero_alu_alias(const FuncGraphInfo &dag,
                        const FuncNode &node,
                        bool allow_gpu_shared_hub_producer = false);

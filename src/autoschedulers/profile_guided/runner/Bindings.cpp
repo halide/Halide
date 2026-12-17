@@ -337,16 +337,39 @@ std::vector<int> choose_storage_order_from_constraints(const Parameter &p, int d
     return order;
 }
 
+bool can_use_interleaved_hwc_storage(const Parameter &p,
+                                     int dims,
+                                     const std::vector<int> &extents) {
+    if (dims != 3 || extents.size() != 3 || extents[2] < 1 || extents[2] > 4) {
+        return false;
+    }
+    if (!p.defined() || !p.is_buffer()) {
+        return true;
+    }
+    if (p.stride_constraint(0).defined() || p.stride_constraint(1).defined()) {
+        return false;
+    }
+    if (p.stride_constraint(2).defined()) {
+        auto st2 = try_eval_const_int64(p.stride_constraint(2));
+        return st2.has_value() && *st2 == 1;
+    }
+    return true;
+}
+
 Buffer<> allocate_shaped_buffer(Type t,
                                 const std::vector<int> &mins,
                                 const std::vector<int> &extents,
                                 const Parameter &constraint_param,
-                                const std::string &name) {
+                                const std::string &name,
+                                bool prefer_interleaved_hwc = false) {
     const int dims = static_cast<int>(extents.size());
     if (dims == 0) {
         return Buffer<>::make_scalar(t, name);
     }
-    std::vector<int> storage_order = choose_storage_order_from_constraints(constraint_param, dims);
+    std::vector<int> storage_order =
+        (prefer_interleaved_hwc && can_use_interleaved_hwc_storage(constraint_param, dims, extents)) ?
+            std::vector<int>{2, 0, 1} :
+            choose_storage_order_from_constraints(constraint_param, dims);
     Buffer<> buf(t, extents, storage_order, name);
     bool any_nonzero_min = false;
     for (int m : mins) {
@@ -580,8 +603,64 @@ void reset_pipeline_schedules_in_place(Pipeline &pipeline, bool preserve_special
     }
 
     std::map<std::string, Function> env = build_environment(out_funcs);
+
+    // Undo any eager `in(...)` / `clone_in(...)` call substitutions before clearing `wrappers()`
+    // so repeated in-place applications do not leave orphaned `$N` wrapper functions in the AST.
+    for (int pass = 0; pass < 3; ++pass) {
+        std::map<FunctionPtr, FunctionPtr> unwrap_subs;
+        for (const auto &kv : env) {
+            const Function &fn = kv.second;
+            for (const auto &w : fn.schedule().wrappers()) {
+                if (w.second.defined()) {
+                    FunctionPtr orig = fn.get_contents();
+                    orig.follow_global_wrappers = true;
+                    unwrap_subs[w.second] = orig;
+                }
+            }
+            const Function gw = fn.global_wrapper();
+            if (gw.get_contents().defined()) {
+                FunctionPtr orig = fn.get_contents();
+                orig.follow_global_wrappers = false;
+                unwrap_subs[gw.get_contents()] = orig;
+            }
+        }
+        if (unwrap_subs.empty()) {
+            break;
+        }
+        for (auto &kv : env) {
+            Function &fn = kv.second;
+            std::map<FunctionPtr, FunctionPtr> local_subs;
+            for (const auto &s : unwrap_subs) {
+                if (s.first.same_as(fn.get_contents())) {
+                    continue;
+                }
+                FunctionPtr repl = s.second;
+                if (fn.get_contents().group() == repl.group()) {
+                    repl.weaken();
+                }
+                local_subs[s.first] = repl;
+            }
+            if (!local_subs.empty()) {
+                fn.substitute_calls(local_subs);
+            }
+        }
+    }
+
+    env = build_environment(out_funcs);
     for (auto &kv : env) {
         Function &fn = kv.second;
+        if (fn.global_wrapper().get_contents().defined()) {
+            std::vector<Definition> upds = fn.updates();
+            fn.update_with_deserialization(
+                fn.name(), fn.origin_name(), fn.output_types(), fn.required_types(),
+                fn.required_dimensions(), fn.args(), fn.schedule(), fn.definition(), upds,
+                fn.debug_file(), fn.output_buffers(), fn.extern_arguments(),
+                fn.extern_function_name(), fn.extern_definition_name_mangling(),
+                fn.extern_function_device_api(), fn.extern_definition_proxy_expr(),
+                fn.is_tracing_loads(), fn.is_tracing_stores(), fn.is_tracing_realizations(),
+                fn.is_tracing_bounds_required(), fn.get_trace_tags(), fn.should_not_profile(),
+                fn.profiler_display_name(), fn.frozen(), FunctionPtr());
+        }
         reset_function_schedule(fn, /*at_root=*/out_names.count(fn.name()) > 0,
                                 preserve_specializations);
     }
@@ -595,7 +674,14 @@ void allocate_pipeline_output_buffers(const Pipeline &pipeline,
                                       const ParsedInputSpec &spec,
                                       int64_t min_spatial,
                                       bool use_proxy_scale,
-                                      std::vector<Buffer<>> &output_buffers) {
+                                      std::vector<Buffer<>> &output_buffers,
+                                      bool interleaved_hwc = false,
+                                      const std::vector<int> *spatial_override = nullptr,
+                                      int64_t max_regime_spatial = 0) {
+    const bool apply_spatial_override =
+        spatial_override != nullptr && !spatial_override->empty() &&
+        dag.max_pyramid_depth <= 1 && pipeline.requirements().empty();
+
     for (const Func &out_func : pipeline.outputs()) {
         const Function &fn = out_func.function();
         const FuncNode *node = dag.find_node(fn.name());
@@ -630,12 +716,22 @@ void allocate_pipeline_output_buffers(const Pipeline &pipeline,
             }
 
             if (!is_hard_const) {
-                if (use_proxy_scale) {
+                const bool is_spatial_dim = !(dims >= 3 && d >= 2);
+                if (apply_spatial_override && is_spatial_dim &&
+                    d < static_cast<int>(spatial_override->size())) {
+                    ext_v = std::max<int64_t>(1, (*spatial_override)[static_cast<size_t>(d)]);
+                } else if (use_proxy_scale) {
                     if (ext_v > min_spatial && ext_v > 64) {
                         ext_v = min_spatial;
                     }
-                } else if (d < static_cast<int>(spec.output_extents.size())) {
-                    ext_v = std::max<int64_t>(1, spec.output_extents[d]);
+                } else {
+                    if (d < static_cast<int>(spec.output_extents.size())) {
+                        ext_v = std::max<int64_t>(1, spec.output_extents[d]);
+                    }
+                    if (max_regime_spatial > 0 && is_spatial_dim &&
+                        ext_v > max_regime_spatial && ext_v > min_spatial) {
+                        ext_v = std::max<int64_t>(min_spatial, max_regime_spatial);
+                    }
                 }
                 if (running_bytes * ext_v > kMaxAllocBytesPerBuffer && ext_v > min_spatial) {
                     ext_v = std::max<int64_t>(min_spatial, kMaxAllocBytesPerBuffer / std::max<int64_t>(1, running_bytes));
@@ -654,7 +750,8 @@ void allocate_pipeline_output_buffers(const Pipeline &pipeline,
             std::string bname = out_types.size() > 1 ?
                                     (fn.name() + "." + std::to_string(t_idx)) :
                                     fn.name();
-            Buffer<> out_buf = allocate_shaped_buffer(out_types[t_idx], mins, extents, out_p, bname);
+            Buffer<> out_buf = allocate_shaped_buffer(
+                out_types[t_idx], mins, extents, out_p, bname, interleaved_hwc);
             if (out_buf.raw_buffer() && out_buf.raw_buffer()->host) {
                 std::memset(out_buf.raw_buffer()->host, 0, out_buf.size_in_bytes());
                 out_buf.set_host_dirty(true);
@@ -855,6 +952,119 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
             aslog(2) << "ProfileGuided [IO]: input " << name << " " << shape(b) << "\n";
         }
     }
+    return io;
+}
+
+PreparedPipelineIO prepare_regime_pipeline_io(Pipeline &pipeline,
+                                              const FuncGraphInfo &dag,
+                                              const Target &target,
+                                              const Options &options,
+                                              bool interleaved_hwc,
+                                              const std::vector<int> &spatial_override) {
+    user_assert(pipeline.defined()) << "prepare_regime_pipeline_io: pipeline is undefined\n";
+
+    PreparedPipelineIO io;
+    ParsedInputSpec spec = try_load_input_spec(options.input_spec);
+    std::vector<InferredArgument> inferred = collect_pipeline_inferred_args(pipeline);
+
+    for (InferredArgument &ia : inferred) {
+        if (ia.param.defined() && !ia.param.is_buffer() && ia.arg.name != "__user_context") {
+            bind_default_scalar_parameter(ia.param, spec);
+        }
+    }
+
+    const int64_t raw_min_spatial = std::max<int64_t>(
+        128, (int64_t(1) << std::min(dag.max_pyramid_depth + 2, 10)) + 32);
+    const int64_t min_spatial =
+        !spatial_override.empty() ? int64_t{1} : (((raw_min_spatial + 31) / 32) * 32);
+    constexpr int64_t kMaxRegimeSpatial = 512;
+    allocate_pipeline_output_buffers(
+        pipeline, dag, spec, min_spatial, /*use_proxy_scale=*/false, io.output_buffers,
+        interleaved_hwc, &spatial_override,
+        spatial_override.empty() ? kMaxRegimeSpatial : int64_t{0});
+
+    std::set<std::string> newly_allocated_inputs;
+    for (InferredArgument &ia : inferred) {
+        if (!ia.param.defined() || !ia.param.is_buffer()) {
+            continue;
+        }
+        ia.param.set_buffer(Buffer<>());
+        newly_allocated_inputs.insert(ia.param.name());
+    }
+
+    if (!newly_allocated_inputs.empty()) {
+        Target jit_target = host_can_jit_target(target) ?
+                                target.without_feature(Target::NoBoundsQuery)
+                                    .without_feature(Target::NoRuntime) :
+                                get_host_target()
+                                    .without_feature(Target::NoBoundsQuery)
+                                    .without_feature(Target::NoRuntime);
+
+        bool inferred_ok = false;
+        if (!jit_target.has_unknowns() && jit_target.supported()) {
+            JITHandlers clean_handlers;
+            clean_handlers.custom_print = &quiet_jit_print;
+            clean_handlers.custom_error = &BoundsQueryJITContext::error_cb;
+
+            BoundsQueryJITContext bctx;
+            bctx.handlers = clean_handlers;
+            try {
+                pipeline.infer_input_bounds(&bctx, Realization(io.output_buffers), jit_target);
+                inferred_ok = !bctx.had_error;
+            } catch (...) {
+                inferred_ok = false;
+            }
+        }
+
+        if (!inferred_ok) {
+            allocate_static_fallback_inputs(
+                inferred, io.output_buffers, min_spatial, !spatial_override.empty());
+        }
+
+        for (InferredArgument &ia : inferred) {
+            if (!ia.param.defined() || !ia.param.is_buffer() ||
+                !newly_allocated_inputs.count(ia.param.name())) {
+                continue;
+            }
+            const Buffer<> cur = ia.param.buffer();
+            if (!cur.defined()) {
+                continue;
+            }
+            const int dims = cur.dimensions();
+            std::vector<int> mins(static_cast<size_t>(dims), 0);
+            std::vector<int> extents(static_cast<size_t>(dims), 1);
+            bool need_realloc = false;
+            for (int d = 0; d < dims; ++d) {
+                int64_t lo = cur.dim(d).min();
+                int64_t hi = static_cast<int64_t>(cur.dim(d).max()) + 1;
+                if (spatial_override.empty()) {
+                    const auto est_min = try_eval_const_int64(ia.param.min_constraint_estimate(d));
+                    const auto est_ext = try_eval_const_int64(ia.param.extent_constraint_estimate(d));
+                    if (est_min.has_value() && est_ext.has_value() && *est_ext > 0 &&
+                        *est_ext <= kMaxRegimeSpatial) {
+                        const int64_t nlo = (std::min)(lo, *est_min);
+                        const int64_t nhi = (std::max)(hi, *est_min + *est_ext);
+                        if (nlo < lo || nhi > hi) {
+                            lo = nlo;
+                            hi = nhi;
+                            need_realloc = true;
+                        }
+                    }
+                }
+                mins[static_cast<size_t>(d)] = static_cast<int>(lo);
+                extents[static_cast<size_t>(d)] = static_cast<int>((std::max<int64_t>)(1, hi - lo));
+            }
+            if (interleaved_hwc && can_use_interleaved_hwc_storage(ia.param, dims, extents)) {
+                need_realloc = true;
+            }
+            if (need_realloc) {
+                ia.param.set_buffer(allocate_shaped_buffer(
+                    ia.param.type(), mins, extents, ia.param, ia.param.name(), interleaved_hwc));
+            }
+        }
+    }
+
+    pad_and_populate_input_buffers(inferred, newly_allocated_inputs, options.seed, io);
     return io;
 }
 

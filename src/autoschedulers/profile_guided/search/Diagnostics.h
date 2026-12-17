@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Halide {
@@ -125,6 +126,12 @@ struct WinnerFuncEntry {
     std::string reason;
 };
 
+struct MissedTacticEntry {
+    std::string tactic_id;
+    int func_idx = -1;
+    std::string reason;
+};
+
 struct DecisionLog {
     std::string target;
     std::string schedule_mode;
@@ -146,8 +153,14 @@ struct DecisionLog {
     std::vector<BatchEvalEntry> batches;
     std::vector<BottleneckFuncEntry> bottlenecks;
     std::vector<RewriteProposalEntry> rewrites;
+    std::vector<MissedTacticEntry> missed_tactics;
     std::vector<SurrogateRoundEntry> surrogate_rounds;
     std::vector<WinnerFuncEntry> winner_funcs;
+
+    void record_skip(std::string_view tactic_id, int func_idx, std::string_view reason) {
+        missed_tactics.push_back(
+            MissedTacticEntry{std::string(tactic_id), func_idx, std::string(reason)});
+    }
 
     void record_phase(const std::string &name,
                       double duration_sec,

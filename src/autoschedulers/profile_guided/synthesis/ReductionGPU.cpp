@@ -592,7 +592,7 @@ void schedule_gpu_shared_update(StageScheduleSpec &st,
     const auto [in_rv, out_rv] = partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, false, u.gtune, used_vars);
 
     if (dims.pure_dims.size() == 1) {
-        const int b1 = clamp_int(bx * by, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
+        const int b1 = clamp_int(bx, 2, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
         std::string pxo = make_unique_var("pg_uxo", used_vars);
         std::string pxi = make_unique_var("pg_uxi", used_vars);
         st.splits.push_back({dims.pure_dims[0].var, pxo, pxi, b1, TailStrategy::GuardWithIf, false});

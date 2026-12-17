@@ -67,6 +67,18 @@ PreparedPipelineIO prepare_pipeline_io(Pipeline &pipeline,
                                        const Options &options,
                                        bool use_proxy_scale);
 
+// Allocates and populates pipeline input/output buffers for polymorphic regime verification:
+// either in interleaved `HWC` storage order `{2, 0, 1}` (for unconstrained 3D buffers with
+// `C <= 4`) or at overridden spatial extents (e.g. `{17, 19}` when spatial dims are
+// unconstrained, `dag.max_pyramid_depth <= 1`, and no constant-bound requirements conflict).
+// Caller must hold a ScopedParameterBindings guard while calling this and realizing `pipeline`.
+PreparedPipelineIO prepare_regime_pipeline_io(Pipeline &pipeline,
+                                              const FuncGraphInfo &dag,
+                                              const Target &target,
+                                              const Options &options,
+                                              bool interleaved_hwc,
+                                              const std::vector<int> &spatial_override);
+
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler
 }  // namespace Internal

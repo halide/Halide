@@ -67,6 +67,20 @@ bool AsyncCopySpec::can_transfer_scalar(int elem_bytes) const {
            transaction_bytes.end();
 }
 
+bool HardwareCapabilities::supports_device_type(Type t) const {
+    if (!is_gpu) {
+        return true;
+    }
+    const Type elem = t.element_of();
+    if (elem.is_float() && elem.bits() == 64) {
+        return supports_fp64;
+    }
+    if ((elem.is_int() || elem.is_uint()) && elem.bits() == 64 && !elem.is_handle()) {
+        return supports_int64;
+    }
+    return true;
+}
+
 bool HardwareCapabilities::supports_atomic(Type t) const {
     if (supported_atomic_types.empty()) {
         return false;
@@ -143,6 +157,26 @@ HardwareCapabilities HardwareCapabilities::from_target(const Target &target) {
                                  target.has_feature(Target::WebGPU);
     caps.max_shader_vector_lanes = shader_vec4_cap ? 4 : 16;
 
+    if (!caps.is_gpu) {
+        caps.supports_fp64 = true;
+        caps.supports_int64 = true;
+    } else if (target.has_feature(Target::CUDA)) {
+        caps.supports_fp64 = true;
+        caps.supports_int64 = true;
+    } else if (target.has_feature(Target::Metal)) {
+        caps.supports_fp64 = false;
+        caps.supports_int64 = true;
+    } else if (target.has_feature(Target::OpenCL)) {
+        caps.supports_fp64 = target.has_feature(Target::CLDoubles);
+        caps.supports_int64 = true;
+    } else if (target.has_feature(Target::Vulkan)) {
+        caps.supports_fp64 = target.has_feature(Target::VulkanFloat64);
+        caps.supports_int64 = target.has_feature(Target::VulkanInt64);
+    } else {
+        caps.supports_fp64 = false;
+        caps.supports_int64 = false;
+    }
+
     // Atomic capabilities per backend (`CodeGen_*_Dev` alignment).
     if (!caps.is_gpu) {
         caps.supported_atomic_types = {Int(32), UInt(32), Int(64), UInt(64), Float(32), Float(64)};
@@ -193,6 +227,10 @@ HardwareCapabilities derive_capabilities(const Target &target,
                                          const HardwareProfile &hw,
                                          const TuningConfig &tuning) {
     HardwareCapabilities caps = HardwareCapabilities::from_target(target);
+    if (caps.is_gpu) {
+        caps.supports_fp64 = caps.supports_fp64 || hw.gpu.supports_fp64;
+        caps.supports_int64 = caps.supports_int64 || hw.gpu.supports_int64;
+    }
     caps.prefers_capacity_driven_gpu_fusion =
         target.has_feature(Target::Metal) || hw.gpu.dynamic_caching;
     caps.warp_width = std::max(4, hw.gpu.warp_or_simdgroup_width > 0 ?
@@ -383,8 +421,9 @@ std::vector<ComputeUnitSpec> derive_compute_units(const Target &target,
     return units;
 }
 
-// CPU stack, L1D, and per-thread share of L2.
-void add_cpu_cache_tiers(const HardwareProfile &hw,
+// CPU stack, per-thread OS fast heap, L1D, and per-thread share of L2.
+void add_cpu_cache_tiers(const Target &target,
+                         const HardwareProfile &hw,
                          const TuningConfig &tuning,
                          std::vector<MemoryTierSpec> *tiers) {
     const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
@@ -403,6 +442,19 @@ void add_cpu_cache_tiers(const HardwareProfile &hw,
     stk.line_or_bank_bytes = cache_line_bytes_of(hw);
     stk.requires_constant_extents = true;
     tiers->push_back(std::move(stk));
+
+    MemoryTierSpec fast_heap;
+    fast_heap.tier = MemoryTierId::ThreadFastHeap;
+    fast_heap.name = "thread_fast_heap";
+    fast_heap.halide_mem_type = MemoryType::Heap;
+    fast_heap.scope = ExecutionScope::Thread;
+    fast_heap.capacity_bytes =
+        (target.os == Target::Windows || target.os == Target::MacOS || target.os == Target::IOS) ?
+            16384ULL :
+            32768ULL;
+    fast_heap.utilization_cap = 1.0;
+    fast_heap.line_or_bank_bytes = cache_line_bytes_of(hw);
+    tiers->push_back(std::move(fast_heap));
 
     MemoryTierSpec l1;
     l1.tier = MemoryTierId::L1D;
@@ -467,7 +519,8 @@ void add_gpu_shared_tiers(const HardwareProfile &hw,
 }
 
 // Ordered tiers from registers out to DRAM.
-MemoryHierarchy derive_memory_tiers(const HardwareProfile &hw,
+MemoryHierarchy derive_memory_tiers(const Target &target,
+                                    const HardwareProfile &hw,
                                     const HardwareCapabilities &caps,
                                     const TuningConfig &tuning) {
     MemoryHierarchy memory;
@@ -506,7 +559,7 @@ MemoryHierarchy derive_memory_tiers(const HardwareProfile &hw,
     if (caps.is_gpu) {
         add_gpu_shared_tiers(hw, caps, tuning, &tiers);
     } else {
-        add_cpu_cache_tiers(hw, tuning, &tiers);
+        add_cpu_cache_tiers(target, hw, tuning, &tiers);
     }
 
     if (hw.cache_hierarchy.slc_or_l3_bytes > 0 && (!caps.is_gpu || hw.gpu.unified_memory)) {
@@ -570,7 +623,7 @@ HardwareModel HardwareModel::from_profile(const Target &target,
     model.raw_profile = hw;
     model.caps = derive_capabilities(target, hw, tuning);
     model.caps.compute_units = derive_compute_units(target, hw, model.caps, tuning.pruner);
-    model.memory = derive_memory_tiers(hw, model.caps, tuning);
+    model.memory = derive_memory_tiers(target, hw, model.caps, tuning);
     model.costs = derive_costs(hw, model.caps.is_gpu, tuning);
     return model;
 }

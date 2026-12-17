@@ -13,9 +13,11 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticContext &ctx,
-                                                            const ScheduleTree &base_tree,
-                                                            uint32_t trigger_mask) const {
+std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(
+    const TacticContext &ctx,
+    const ScheduleTree &base_tree,
+    uint32_t trigger_mask,
+    std::optional<DecisionStage> stage_filter) const {
     ScheduleEstimate owned_estimate;
     TacticContext eff_ctx = ctx;
     eff_ctx.active_triggers = trigger_mask;
@@ -24,56 +26,47 @@ std::vector<ScheduleMove> TacticRegistry::propose_raw_moves(const TacticContext 
             ctx.dag, ctx.trace, base_tree, ctx.hw_model, ctx.tuning, ctx.target_subgraph_id, ctx.telemetry);
         eff_ctx.estimate = &owned_estimate;
     }
-    const uint32_t req_phase = trigger_mask & TacticTrigger::PhaseMask;
     std::vector<ScheduleMove> raw_moves;
     for (const TacticDef *tactic : tactics_) {
-        const uint32_t t_trig = tactic->triggers;
-        if ((t_trig & trigger_mask) == 0u) {
+        if ((stage_filter.has_value() && tactic->stage != *stage_filter) ||
+            !eff_ctx.matches_triggers(tactic->triggers) ||
+            tactic->make_proposals == nullptr) {
             continue;
         }
-        const uint32_t t_phase = t_trig & TacticTrigger::PhaseMask;
-        if (req_phase != 0u && t_phase != 0u && (t_phase & req_phase) == 0u) {
-            continue;
-        }
-        if (tactic->make_proposals != nullptr) {
-            std::vector<Proposal> t_proposals;
-            tactic->make_proposals(eff_ctx, base_tree, t_proposals);
-            for (Proposal &p : t_proposals) {
-                ScheduleTree cand;
-                if (!synthesize_proposal(eff_ctx, base_tree, p, cand)) {
-                    continue;
-                }
-                if (p.mutated_funcs.empty() && !p.target_func.empty()) {
-                    p.mutated_funcs.insert(p.target_func);
-                }
-                emit_move(raw_moves, std::move(p.tactic_name), std::move(p.target_func), std::move(cand),
-                          p.subgraph_id, std::move(p.mutated_funcs), p.estimated_delta_ns,
-                          std::move(p.rationale), p.domains_mask);
+        std::vector<Proposal> t_proposals;
+        tactic->make_proposals(eff_ctx, base_tree, t_proposals);
+        for (Proposal &p : t_proposals) {
+            p.stage = tactic->stage;
+            ScheduleTree cand;
+            if (!synthesize_proposal(eff_ctx, base_tree, p, cand)) {
+                continue;
             }
+            if (p.mutated_funcs.empty() && !p.target_func.empty()) {
+                p.mutated_funcs.insert(p.target_func);
+            }
+            emit_move(raw_moves, std::move(p.tactic_name), std::move(p.target_func), std::move(cand),
+                      p.subgraph_id, std::move(p.mutated_funcs), p.estimated_delta_ns,
+                      std::move(p.rationale), p.domains_mask, p.stage);
         }
     }
     return raw_moves;
 }
 
-std::vector<ScheduleMove> TacticRegistry::propose_legal_moves(const TacticContext &ctx,
-                                                              const ScheduleTree &base_tree,
-                                                              uint32_t trigger_mask) const {
-    return run_tactic_pipeline(*this, ctx, base_tree, trigger_mask);
+std::vector<ScheduleMove> TacticRegistry::propose_legal_moves(
+    const TacticContext &ctx,
+    const ScheduleTree &base_tree,
+    uint32_t trigger_mask,
+    std::optional<DecisionStage> stage_filter) const {
+    return run_tactic_pipeline(*this, ctx, base_tree, trigger_mask, stage_filter);
 }
 
 const TacticRegistry &TacticRegistry::default_registry() {
     static const TacticRegistry reg = []() {
         TacticRegistry r;
-        r.register_tactic(fuse_subgraph_tactic);
-        r.register_tactic(place_func_tactic);
-        r.register_tactic(split_consumers_tactic);
-        r.register_tactic(schedule_pyramid_tactic);
-        r.register_tactic(tile_reduction_tactic);
-        r.register_tactic(parallelize_reduction_tactic);
-        r.register_tactic(stage_operand_tactic);
-        r.register_tactic(tune_loops_tactic);
-        r.register_tactic(reorder_storage_tactic);
-        r.register_tactic(tune_execution_tactic);
+        r.register_tactic(topology_tree_tactic);
+        r.register_tactic(residency_tree_tactic);
+        r.register_tactic(mapping_tree_tactic);
+        r.register_tactic(envelope_tree_tactic);
         return r;
     }();
     return reg;

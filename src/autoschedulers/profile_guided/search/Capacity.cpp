@@ -26,10 +26,6 @@ namespace ProfileGuided {
 namespace {
 
 // Fallbacks for hardware fields a profile leaves unset (<= 0).
-constexpr uint64_t kDefaultL1dBytes = 32768;
-constexpr uint64_t kDefaultL2BytesPerCore = 1048576;
-constexpr uint64_t kDefaultThreadStackBytes = 1048576;
-constexpr uint64_t kDefaultGpuSharedBytes = 49152;
 constexpr int kDefaultMaxThreadsPerThreadgroup = 1024;
 constexpr int kDefaultGpuThreadRegisters = 32;
 
@@ -38,7 +34,17 @@ constexpr int kMaxGpuThreadRegisters = 96;
 
 // Stack allocations are capped at a fraction of the thread stack, but never below a page.
 constexpr uint64_t kMinStackLimitBytes = 4096;
-constexpr uint64_t kThreadStackFractionDivisor = 16;
+
+// Builds a `HardwareModel` over `hw` and `tuning` for `is_gpu` capacity tier queries.
+HardwareModel build_capacity_hw_model(const HardwareProfile &hw,
+                                      bool is_gpu,
+                                      const TuningConfig &tuning) {
+    Target synth_target(Target::OSUnknown, Target::ArchUnknown, 64);
+    if (is_gpu) {
+        synth_target.set_feature(Target::CUDA);
+    }
+    return HardwareModel::from_profile(synth_target, hw, tuning);
+}
 
 // The CPU root-loop L1D check evaluates a sub-tile of 4 vectors per row and up to 8 unrolled rows.
 constexpr uint64_t kL1EvalVectorsPerRow = 4;
@@ -201,14 +207,15 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                                     uint64_t max_threads_z,
                                     int host_kernel,
                                     int nested_host_stage,
+                                    bool has_root_self_wrap,
                                     std::map<std::pair<int, int>, KernelThreadDimMax> &kernel_threads,
                                     Rejection *rejection) {
     for (const StageScheduleSpec &st : spec.stages) {
         const size_t s = static_cast<size_t>((std::max)(0, st.stage_index));
         auto var_extents = compute_stage_var_extents(node, spec, s);
-        // For nested `ComputeAt` stages, pure loop domains are bounded by the per-block box
-        // `fp.req_box` (not full `root_bounds`), so direct 1-wave `gpu_threads(x, y)` bindings
-        // reflect the actual tile thread count.
+        // For nested `ComputeAt` stages, unsplit pure loop domains are bounded by `fp.req_box`,
+        // whereas Halide's `split(..., factor, GuardWithIf)` always creates an inner loop of
+        // static extent `factor` for `FuseGPUThreadLoops`.
         if (spec.placement == PlacementKind::ComputeAt && !fp.req_box.empty()) {
             std::unordered_map<std::string, uint64_t> box_extents;
             for (size_t d = 0; d < node.root_bounds.size() && d < fp.req_box.size(); ++d) {
@@ -225,7 +232,11 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
                 }
                 const uint64_t parent = it->second;
                 const uint64_t f = static_cast<uint64_t>(sp.factor);
-                box_extents[sp.inner_var] = (std::min)(parent, f);
+                box_extents[sp.inner_var] =
+                    (sp.tail == TailStrategy::GuardWithIf || sp.tail == TailStrategy::RoundUp ||
+                     sp.tail == TailStrategy::ShiftInwards) ?
+                        f :
+                        (std::min)(parent, f);
                 box_extents[sp.outer_var] = ceil_div_u64(parent, f);
             }
             for (const auto &fu : st.fuses) {
@@ -266,7 +277,9 @@ bool check_gpu_func_threadgroup_cap(const FuncNode &node,
         }
         if (has_thread_binding) {
             const int kstage =
-                (spec.placement == PlacementKind::ComputeRoot) ? st.stage_index : nested_host_stage;
+                has_root_self_wrap                             ? 0 :
+                (spec.placement == PlacementKind::ComputeRoot) ? st.stage_index :
+                                                                 nested_host_stage;
             kernel_threads[{host_kernel, kstage}].observe(axis_exts[0], axis_exts[1], axis_exts[2]);
         }
         if (has_thread_binding && (threads_product > max_threads || axis_exts[2] > max_threads_z)) {
@@ -288,10 +301,14 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
                                      const Subgraph &sg,
                                      const SubgraphFootprintPlan &plan,
                                      const HardwareProfile &hw,
+                                     const HardwareModel &hw_model,
+                                     const TuningConfig &tuning,
                                      Rejection *rejection) {
-    const uint64_t shared_limit = hw.gpu.threadgroup_memory_bytes > 0 ?
-                                      hw.gpu.threadgroup_memory_bytes :
-                                      kDefaultGpuSharedBytes;
+    const MemoryTierSpec *sh_tier = hw_model.memory.find_tier(MemoryTierId::GPUShared);
+    const uint64_t shared_limit =
+        (sh_tier != nullptr && sh_tier->capacity_bytes > 0) ?
+            sh_tier->capacity_bytes :
+            tuning.pruner.default_gpu_shared_bytes;
     const uint64_t max_threads = static_cast<uint64_t>(
         hw.gpu.max_threads_per_threadgroup > 0 ? hw.gpu.max_threads_per_threadgroup : kDefaultMaxThreadsPerThreadgroup);
     const uint64_t max_threads_z = static_cast<uint64_t>(
@@ -323,15 +340,30 @@ bool evaluate_gpu_shared_working_set(ScheduleTree &candidate,
             (spec->placement == PlacementKind::ComputeRoot) ?
                 0 :
                 resolve_host_stage_for_var(host_spec, spec->compute_at_var);
+        const bool has_root_self_wrap =
+            spec->placement == PlacementKind::ComputeRoot &&
+            std::any_of(spec->stagings.begin(), spec->stagings.end(), [](const StagingSpec &vn) {
+                return vn.kind == StagingKind::SelfWrapRoot && vn.anchor_func.empty();
+            });
 
         if (spec->placement != PlacementKind::ComputeInline &&
             !check_gpu_func_threadgroup_cap(node, *spec, fp, max_threads, max_threads_z,
-                                            host_kernel, nested_host_stage,
+                                            host_kernel, nested_host_stage, has_root_self_wrap,
                                             kernel_threads, rejection)) {
             return false;
         }
 
         for (const StagingSpec &vn : spec->stagings) {
+            if (vn.kind == StagingKind::SelfWrapRoot && vn.anchor_func.empty()) {
+                if (vn.scatter_dim >= 1) {
+                    kernel_threads[{host_kernel, 0}].observe(
+                        static_cast<uint64_t>((std::max)(1, vn.scatter_x_tile)),
+                        static_cast<uint64_t>((std::max)(8, vn.bx)), 1ULL);
+                } else {
+                    kernel_threads[{host_kernel, 0}].observe(
+                        static_cast<uint64_t>((std::max)(16, vn.bx)), 1ULL, 1ULL);
+                }
+            }
             if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile &&
                 vn.est_bytes > 0 && !vn.anchor_func.empty() && !vn.compute_at_var.empty()) {
                 if (const FuncNode *an = dag.find_node(vn.anchor_func)) {
@@ -455,17 +487,26 @@ bool evaluate_cpu_l1_working_set(ScheduleTree &candidate,
                                  const Subgraph &sg,
                                  const SubgraphFootprintPlan &plan,
                                  const HardwareProfile &hw,
+                                 const HardwareModel &hw_model,
                                  Rejection *rejection,
                                  const TuningConfig &tuning) {
-    const uint64_t l1d_bytes = hw.cache_hierarchy.l1d_bytes_per_core > 0 ?
-                                   hw.cache_hierarchy.l1d_bytes_per_core :
-                                   kDefaultL1dBytes;
-    const uint64_t l1d_budget =
-        static_cast<uint64_t>(tuning.grammar.l1d_budget_fraction * static_cast<double>(l1d_bytes));
+    const MemoryTierSpec *l1_tier = hw_model.memory.find_tier(MemoryTierId::L1D);
+    const uint64_t l1d_bytes =
+        (l1_tier != nullptr && l1_tier->capacity_bytes > 0) ?
+            l1_tier->capacity_bytes :
+            tuning.pruner.default_l1d_bytes;
+    const uint64_t l1d_budget = hw_model.memory.effective_budget(
+        MemoryTierId::L1D,
+        static_cast<uint64_t>(tuning.grammar.l1d_budget_fraction * static_cast<double>(l1d_bytes)));
     const uint64_t thread_stack = hw.core_topology.thread_stack_bytes > 0 ?
                                       hw.core_topology.thread_stack_bytes :
-                                      kDefaultThreadStackBytes;
-    const uint64_t os_stack_limit = (std::max)(kMinStackLimitBytes, thread_stack / kThreadStackFractionDivisor);
+                                      tuning.pruner.default_thread_stack_bytes;
+    const uint64_t stack_tier_budget = hw_model.memory.effective_budget(MemoryTierId::CPUStack);
+    const uint64_t os_stack_limit = (std::max)({
+        kMinStackLimitBytes,
+        stack_tier_budget,
+        static_cast<uint64_t>(tuning.grammar.stack_thread_fraction * static_cast<double>(thread_stack)),
+    });
     const uint64_t stack_limit = (std::min)({l1d_budget, tuning.pruner.stack_hard_cap_bytes, os_stack_limit});
 
     for (int f_idx : sg.func_indices) {
@@ -789,6 +830,13 @@ bool check_stage_register_unroll_cap(const FuncGraphInfo &dag,
 
 }  // namespace
 
+bool exceeds_thread_fast_heap(uint64_t scratch_bytes, const HardwareModel &hw_model) {
+    if (hw_model.caps.is_gpu) {
+        return false;
+    }
+    return scratch_bytes > hw_model.memory.effective_budget(MemoryTierId::ThreadFastHeap, 16384ULL);
+}
+
 bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
                                 const FuncGraphInfo &dag,
                                 const Subgraph &sg,
@@ -797,10 +845,11 @@ bool evaluate_l1_and_gpu_shared(ScheduleTree &candidate,
                                 bool is_gpu,
                                 Rejection *rejection,
                                 const TuningConfig &tuning) {
+    const HardwareModel hw_model = build_capacity_hw_model(hw, is_gpu, tuning);
     if (is_gpu) {
-        return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, rejection);
+        return evaluate_gpu_shared_working_set(candidate, dag, sg, plan, hw, hw_model, tuning, rejection);
     }
-    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, rejection, tuning);
+    return evaluate_cpu_l1_working_set(candidate, dag, sg, plan, hw, hw_model, rejection, tuning);
 }
 
 bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
@@ -812,6 +861,7 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
                                   uint64_t memory_limit_bytes,
                                   Rejection *rejection,
                                   const TuningConfig &tuning) {
+    const HardwareModel hw_model = build_capacity_hw_model(hw, is_gpu, tuning);
     const int smt = (std::max)(1, hw.core_topology.smt_threads_per_core);
     const int cluster_cores = hw.cache_hierarchy.l2_shared_across_cluster ?
                                   (std::max)(1, hw.cache_hierarchy.cores_per_l2_cluster) :
@@ -819,12 +869,15 @@ bool evaluate_l2_and_memory_limit(ScheduleTree &candidate,
     const uint64_t n_shared_threads = static_cast<uint64_t>(cluster_cores * smt);
     const uint64_t l2_capacity = hw.cache_hierarchy.l2_bytes_per_core > 0 ?
                                      hw.cache_hierarchy.l2_bytes_per_core :
-                                     kDefaultL2BytesPerCore;
+                                     tuning.pruner.default_l2_bytes;
     const double effective_sharers =
         static_cast<double>(cluster_cores) * (smt > 1 ? tuning.grammar.l2_smt_sharer_factor : 1.0);
+    const uint64_t fallback_l2_per_thread = static_cast<uint64_t>(
+        (tuning.grammar.l2_budget_fraction * static_cast<double>(l2_capacity)) /
+        (std::max)(1e-3, effective_sharers));
     const uint64_t l2_budget_per_thread = (std::max)(uint64_t{1},
-                                                     static_cast<uint64_t>((tuning.grammar.l2_budget_fraction * static_cast<double>(l2_capacity)) /
-                                                                           (std::max)(1e-3, effective_sharers)));
+                                                     is_gpu ? fallback_l2_per_thread :
+                                                              hw_model.memory.effective_budget(MemoryTierId::L2, fallback_l2_per_thread));
 
     SubgraphL2Accounting acc = accumulate_subgraph_l2_footprints(candidate, dag, sg, plan, is_gpu);
 

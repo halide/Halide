@@ -78,6 +78,7 @@ bool is_hard_semantic_cut_node(const FuncNode &node) {
     return node.is_output ||
            is_extern_func(node) ||
            node.pyramid_octave >= 1 ||
+           node.cut_reason == CutReason::HostOnlyType ||
            node.cut_reason == CutReason::HistogramScatter ||
            node.cut_reason == CutReason::ScatterConsumerRoot ||
            node.cut_reason == CutReason::SequentialRecurrence ||
@@ -1170,6 +1171,279 @@ PipelineWork compute_pipeline_work(const FuncGraphInfo &dag) {
     return work;
 }
 
+namespace {
+
+bool relation_is_decoupled_on_pure_dim(const AccessRelation &rel, int pure_dim) {
+    const uint32_t bit = (pure_dim >= 0 && pure_dim < 32) ? (uint32_t{1} << pure_dim) : 0u;
+    for (size_t pd = 0; pd < rel.dims.size(); ++pd) {
+        const DimRelation &dr = rel.dims[pd];
+        const bool uses_dim = (dr.var_dep_mask & bit) != 0;
+        if (static_cast<int>(pd) == pure_dim) {
+            if (uses_dim) {
+                if (!dr.is_identity_on(pure_dim) || dr.distinct_exprs > 1) {
+                    return false;
+                }
+            } else {
+                if (dr.kind == CoordKind::Invariant &&
+                    (dr.stencil_span() > 1 || dr.distinct_exprs > 1)) {
+                    return false;
+                }
+                if (dr.is_data_dependent()) {
+                    return false;
+                }
+            }
+        } else if (uses_dim) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns true if `e` references `var_name` outside the index argument lists of
+// `Call::Halide` / `Call::Image` loads (e.g. `cast<float>(c)` or `select(c == 0, ...)`).
+bool expr_uses_var_outside_call_indices(const Expr &e, const std::string &var_name) {
+    if (!e.defined() || var_name.empty()) {
+        return false;
+    }
+    bool used_outside = false;
+    const std::set<std::string> var_set{var_name};
+    visit_with(
+        e,
+        [&](auto *self, const Let *op) {
+            if (used_outside) {
+                return;
+            }
+            if (expr_uses_any_var(op->value, var_set) &&
+                expr_uses_var_outside_call_indices(op->value, var_name)) {
+                used_outside = true;
+                return;
+            }
+            if (op->name != var_name && op->body.defined()) {
+                op->body.accept(self);
+            }
+        },
+        [&](auto *self, const Call *op) {
+            if (used_outside) {
+                return;
+            }
+            if (op->call_type == Call::Halide || op->call_type == Call::Image) {
+                return;
+            }
+            self->visit_base(op);
+        },
+        [&](auto *, const Variable *op) {
+            if (!op->param.defined() && op->name == var_name) {
+                used_outside = true;
+            }
+        });
+    return used_outside;
+}
+
+int buffer_known_stride1_dim(const Buffer<> &buf) {
+    if (!buf.defined() || buf.dimensions() < 2) {
+        return -1;
+    }
+    if (buf.dim(0).stride() == 1) {
+        return 0;
+    }
+    for (int d = 1; d < buf.dimensions(); ++d) {
+        if (buf.dim(d).stride() == 1) {
+            return d;
+        }
+    }
+    return -1;
+}
+
+int parameter_known_stride1_dim(const Parameter &p) {
+    if (!p.defined() || !p.is_buffer() || p.dimensions() < 2) {
+        return -1;
+    }
+    if (p.buffer().defined()) {
+        return buffer_known_stride1_dim(p.buffer());
+    }
+    const auto eval_const = [](const Expr &e) -> std::optional<int64_t> {
+        return e.defined() ? as_const_int(simplify(e)) : std::nullopt;
+    };
+    const auto s0 = eval_const(p.stride_constraint(0));
+    for (int d = 1; d < p.dimensions(); ++d) {
+        const auto sd = eval_const(p.stride_constraint(d));
+        if (sd && *sd == 1 && (!s0 || *s0 > 1)) {
+            return d;
+        }
+    }
+    if (s0 && *s0 == 1) {
+        return 0;
+    }
+    return -1;
+}
+
+void collect_image_calls_in_def(const Definition &def,
+                                std::map<std::string, std::vector<std::vector<Expr>>> *site_args_by_image,
+                                std::vector<int> *stride1_dims_out) {
+    if (!def.defined()) {
+        return;
+    }
+    auto scan = [&](const Expr &root) {
+        if (!root.defined()) {
+            return;
+        }
+        Expr unfolded = unfold_small_lets(root);
+        visit_with(unfolded, [&](auto *self, const Call *op) {
+            if (op->call_type == Call::Image) {
+                if (site_args_by_image != nullptr) {
+                    (*site_args_by_image)[op->name].push_back(op->args);
+                }
+                if (stride1_dims_out != nullptr) {
+                    int s1 = -1;
+                    if (op->image.defined()) {
+                        s1 = buffer_known_stride1_dim(op->image);
+                    } else if (op->param.defined()) {
+                        s1 = parameter_known_stride1_dim(op->param);
+                    }
+                    if (s1 >= 0) {
+                        stride1_dims_out->push_back(s1);
+                    }
+                }
+            }
+            self->visit_base(op);
+        });
+    };
+    for (const Expr &v : def.values()) {
+        scan(v);
+    }
+    for (const Expr &a : def.args()) {
+        scan(a);
+    }
+    if (def.predicate().defined()) {
+        scan(def.predicate());
+    }
+}
+
+}  // namespace
+
+bool is_pure_dim_decoupled(const FuncNode &node, int pure_dim) {
+    if (node.is_extern || node.stages.size() != 1 || !node.stages[0].is_pure ||
+        !node.stages[0].rvars.empty()) {
+        return false;
+    }
+    if (pure_dim < 0 || pure_dim >= 32 ||
+        static_cast<size_t>(pure_dim) >= node.root_bounds.size()) {
+        return false;
+    }
+    if (pure_dim < static_cast<int>(node.phase_period_per_dim.size()) &&
+        node.phase_period_per_dim[static_cast<size_t>(pure_dim)] > 1) {
+        return false;
+    }
+    if (node.stages[0].algebra.branch_folding.has_select_or_mux) {
+        return false;
+    }
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (!relation_is_decoupled_on_pure_dim(ef.relation, pure_dim)) {
+            return false;
+        }
+        if (static_cast<size_t>(pure_dim) < ef.distinct_index_exprs_per_dim.size() &&
+            ef.distinct_index_exprs_per_dim[static_cast<size_t>(pure_dim)] > 1) {
+            return false;
+        }
+    }
+    if (node.func.get_contents().defined() && node.func.has_pure_definition()) {
+        const Definition &def = node.func.definition();
+        const std::string &pvar = node.root_bounds[static_cast<size_t>(pure_dim)].var;
+        for (const Expr &v : def.values()) {
+            if (expr_uses_var_outside_call_indices(unfold_small_lets(v), pvar)) {
+                return false;
+            }
+        }
+        std::map<std::string, std::vector<std::vector<Expr>>> img_sites;
+        collect_image_calls_in_def(def, &img_sites, nullptr);
+        if (!img_sites.empty()) {
+            const std::vector<std::string> pure_vars = get_pure_storage_args(node);
+            for (const auto &[_, sites] : img_sites) {
+                const AccessRelation rel = analyze_multi_site_access(pure_vars, {}, sites);
+                if (!relation_is_decoupled_on_pure_dim(rel, pure_dim)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool has_crossed_io_or_edge_stride1(const FuncGraphInfo &dag, const FuncNode &node) {
+    for (const StageAnalysis &sa : node.stages) {
+        if (sa.has_transposed_access) {
+            return true;
+        }
+    }
+    for (const EdgeFootprint &ef : node.incoming_edges) {
+        if (ef.relation.has_crossed_stride1()) {
+            return true;
+        }
+    }
+
+    // Check direct `Call::Image` relations on `node` (e.g. `buf(y, x)` or `buf(c, x, y)`).
+    if (!node.is_extern && node.func.get_contents().defined() && node.func.has_pure_definition()) {
+        std::map<std::string, std::vector<std::vector<Expr>>> img_sites;
+        collect_image_calls_in_def(node.func.definition(), &img_sites, nullptr);
+        if (!img_sites.empty()) {
+            const std::vector<std::string> pure_vars = get_pure_storage_args(node);
+            for (const auto &[_, sites] : img_sites) {
+                if (analyze_multi_site_access(pure_vars, {}, sites).has_crossed_stride1()) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Compare `node`'s output buffer stride-1 axis against upstream input image/buffer stride-1 axes.
+    int out_s1 = -1;
+    if (node.has_interleaved_output_stride) {
+        out_s1 = 1;
+        if (node.func.get_contents().defined() && !node.func.output_buffers().empty()) {
+            const int detected = parameter_known_stride1_dim(node.func.output_buffers()[0]);
+            if (detected >= 1) {
+                out_s1 = detected;
+            }
+        }
+    } else if (node.is_output && node.func.get_contents().defined() &&
+               !node.func.output_buffers().empty()) {
+        out_s1 = parameter_known_stride1_dim(node.func.output_buffers()[0]);
+    }
+
+    std::vector<int> upstream_img_s1;
+    std::set<int> visited_nodes;
+    std::vector<const FuncNode *> stack{&node};
+    while (!stack.empty()) {
+        const FuncNode *cur = stack.back();
+        stack.pop_back();
+        if (cur == nullptr || !visited_nodes.insert(cur->topo_index).second) {
+            continue;
+        }
+        if (!cur->is_extern && cur->func.get_contents().defined()) {
+            if (cur->func.has_pure_definition()) {
+                collect_image_calls_in_def(cur->func.definition(), nullptr, &upstream_img_s1);
+            }
+            for (const Definition &upd : cur->func.updates()) {
+                collect_image_calls_in_def(upd, nullptr, &upstream_img_s1);
+            }
+        }
+        for (const std::string &pname : cur->producers) {
+            if (const FuncNode *pn = dag.find_node(pname)) {
+                stack.push_back(pn);
+            }
+        }
+    }
+
+    if (out_s1 >= 0) {
+        for (int img_s1 : upstream_img_s1) {
+            if ((out_s1 > 0) != (img_s1 > 0) || (out_s1 > 0 && img_s1 > 0 && out_s1 != img_s1)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool is_zero_alu_alias(const FuncGraphInfo &dag,
                        const FuncNode &node,
                        bool allow_gpu_shared_hub_producer) {
@@ -1288,6 +1562,7 @@ bool is_sparse_work_reducing_producer(const FuncGraphInfo &dag,
 
 bool is_cegar_hard_cut(const FuncNode &node) {
     return node.is_output || node.is_extern || node.pyramid_octave >= 1 ||
+           node.cut_reason == CutReason::HostOnlyType ||
            node.cut_reason == CutReason::MultiscaleBoundary ||
            node.cut_reason == CutReason::HistogramScatter ||
            node.cut_reason == CutReason::SequentialRecurrence ||

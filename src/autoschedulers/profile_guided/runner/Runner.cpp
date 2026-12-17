@@ -10,6 +10,7 @@
 #include "runner/Bindings.h"
 #include "runner/Process.h"
 #include "runner/Protocol.h"
+#include "util/ScalarType.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1352,6 +1353,14 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
         for (FuncScheduleSpec &lfs : run_tree.funcs) {
             lfs.specializations.clear();
             lfs.param_guards.clear();
+            lfs.stage_specializations.clear();
+            for (StageScheduleSpec &lst : lfs.stages) {
+                for (SplitDirective &sp : lst.splits) {
+                    sp.symbolic_kind = SymbolicSplitKind::Constant;
+                    sp.min_work_units = 0;
+                    sp.target_tasks = 0;
+                }
+            }
             if (strip_cpu_partition && lfs.placement != PlacementKind::ComputeInline) {
                 lfs.never_partition_all = true;
             }
@@ -1775,6 +1784,213 @@ CandidateRunResult evaluate_candidate_in_process(
         result.error_message = e.what();
         result.out_of_memory = is_oom_error_text(result.error_message);
         return result;
+    }
+}
+
+namespace {
+
+bool is_element_finite(const halide_type_t &ht, const uint8_t *ptr) {
+    if (ht.code == halide_type_float) {
+        if (ht.bits == 32) {
+            return std::isfinite(load_typed<float>(ptr));
+        }
+        if (ht.bits == 64) {
+            return std::isfinite(load_typed<double>(ptr));
+        }
+        if (ht.bits == 16) {
+            return (load_typed<uint16_t>(ptr) & 0x7c00u) != 0x7c00u;
+        }
+    } else if (ht.code == halide_type_bfloat && ht.bits == 16) {
+        return (load_typed<uint16_t>(ptr) & 0x7f80u) != 0x7f80u;
+    }
+    return true;
+}
+
+bool buffer_has_all_finite_elements(Buffer<> &buf) {
+    if (!buf.defined()) {
+        return false;
+    }
+    if (buf.device_dirty()) {
+        if (buf.copy_to_host() != 0) {
+            return false;
+        }
+    }
+    const halide_buffer_t *raw = buf.raw_buffer();
+    if (raw == nullptr || raw->host == nullptr) {
+        return false;
+    }
+    const halide_type_t ht = raw->type;
+    if (ht.code != halide_type_float && ht.code != halide_type_bfloat) {
+        return true;
+    }
+    const int elem_bytes = (std::max)(1, ht.bytes());
+    const int dims = raw->dimensions;
+    if (dims == 0) {
+        return is_element_finite(ht, raw->host);
+    }
+    for (int d = 0; d < dims; ++d) {
+        if (raw->dim[d].extent <= 0) {
+            return true;
+        }
+    }
+
+    std::vector<int> idx(static_cast<size_t>(dims), 0);
+    while (true) {
+        int64_t elem_offset = 0;
+        for (int d = 0; d < dims; ++d) {
+            elem_offset += static_cast<int64_t>(idx[static_cast<size_t>(d)]) *
+                           static_cast<int64_t>(raw->dim[d].stride);
+        }
+        if (!is_element_finite(ht, raw->host + elem_offset * elem_bytes)) {
+            return false;
+        }
+        int carry = 0;
+        while (carry < dims) {
+            ++idx[static_cast<size_t>(carry)];
+            if (idx[static_cast<size_t>(carry)] < raw->dim[carry].extent) {
+                break;
+            }
+            idx[static_cast<size_t>(carry)] = 0;
+            ++carry;
+        }
+        if (carry == dims) {
+            break;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool confirm_polymorphic_schedule_regimes(const Pipeline &pipeline,
+                                          const FuncGraphInfo &dag,
+                                          const ScheduleTree &candidate,
+                                          const Target &target,
+                                          const Options &options) {
+    if (!pipeline.defined()) {
+        return false;
+    }
+
+    Target run_target = target.has_unknowns() ? get_host_target() : target;
+    run_target = run_target
+                     .without_feature(Target::NoRuntime)
+                     .without_feature(Target::NoBoundsQuery)
+                     .without_feature(Target::Profile)
+                     .without_feature(Target::ProfileByTimer)
+                     .without_feature(Target::TraceLoads)
+                     .without_feature(Target::TraceStores)
+                     .without_feature(Target::TraceRealizations)
+                     .without_feature(Target::TracePipeline)
+                     .without_feature(Target::TraceBoundsRequired);
+
+    if (run_target.has_gpu_feature() || !can_host_jit_execute(run_target)) {
+        return true;
+    }
+
+    bool any_output = false;
+    bool can_tiny_roi = (dag.max_pyramid_depth == 0) && pipeline.requirements().empty();
+    bool has_symbolic_spatial = false;
+    bool can_interleaved_hwc = true;
+    for (const FuncNode &fn : dag.nodes) {
+        if (fn.is_extern || (fn.is_output && fn.has_user_specializations)) {
+            return true;
+        }
+        if (!fn.is_output) {
+            continue;
+        }
+        any_output = true;
+        if (fn.root_bounds.empty()) {
+            can_tiny_roi = false;
+        }
+        for (size_t d = 0; d < fn.root_bounds.size() && d < 2; ++d) {
+            if (!fn.root_bounds[d].is_constant) {
+                has_symbolic_spatial = true;
+            }
+        }
+
+        const auto &out_params = fn.func.output_buffers();
+        if (fn.root_bounds.size() != 3 || fn.num_tuple_elements != 1 || out_params.empty() ||
+            !out_params[0].defined() || out_params[0].dimensions() != 3 ||
+            fn.root_bounds[2].extent_est < 2 || fn.root_bounds[2].extent_est > 4 ||
+            out_params[0].stride_constraint(0).defined() ||
+            out_params[0].stride_constraint(1).defined()) {
+            can_interleaved_hwc = false;
+        } else if (out_params[0].stride_constraint(2).defined()) {
+            auto st2 = as_const_int(simplify(out_params[0].stride_constraint(2)));
+            if (!st2 || *st2 != 1) {
+                can_interleaved_hwc = false;
+            }
+        }
+    }
+    can_tiny_roi = can_tiny_roi && any_output && has_symbolic_spatial;
+    can_interleaved_hwc = can_interleaved_hwc && any_output;
+    if (!can_tiny_roi && !can_interleaved_hwc) {
+        return true;
+    }
+
+    try {
+        ScopedParameterBindings param_guard(pipeline);
+        Pipeline cloned = clone_unscheduled_pipeline(pipeline);
+        ScheduleTree run_tree = candidate;
+        promote_round_up_tails(run_tree, dag);
+        run_tree.apply_to_pipeline(cloned, run_target);
+
+        RunnerJITUserContext ctx;
+        configure_runner_handlers(cloned, ctx, options.memory_limit_bytes);
+        cloned.compile_jit(run_target);
+
+        auto verify_regime = [&](bool interleaved_hwc, const std::vector<int> &spatial_override) -> bool {
+            ctx.had_error.store(false, std::memory_order_relaxed);
+            ctx.out_of_memory.store(false, std::memory_order_relaxed);
+            {
+                std::scoped_lock<std::mutex> lk(ctx.err_mutex);
+                ctx.error_msg.clear();
+            }
+
+            PreparedPipelineIO io = prepare_regime_pipeline_io(
+                cloned, dag, run_target, options, interleaved_hwc, spatial_override);
+            if (ctx.had_error.load(std::memory_order_acquire) ||
+                ctx.out_of_memory.load(std::memory_order_relaxed) ||
+                io.output_buffers.empty()) {
+                return false;
+            }
+
+            Realization out_r(io.output_buffers);
+            cloned.realize(&ctx, out_r, run_target);
+            if (ctx.had_error.load(std::memory_order_acquire) ||
+                ctx.out_of_memory.load(std::memory_order_relaxed) ||
+                !sync_output_buffers(io.output_buffers, ctx)) {
+                return false;
+            }
+            for (Buffer<> &ob : io.output_buffers) {
+                if (!buffer_has_all_finite_elements(ob)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+
+        if (can_tiny_roi && !verify_regime(/*interleaved_hwc=*/false, {17, 19})) {
+            aslog(1) << "ProfileGuided [Confirm]: candidate failed TinyROI (17x19) regime check ("
+                     << ctx.get_error_string() << ")\n";
+            return false;
+        }
+        if (can_interleaved_hwc && !verify_regime(/*interleaved_hwc=*/true, {})) {
+            aslog(1) << "ProfileGuided [Confirm]: candidate failed InterleavedHWC regime check ("
+                     << ctx.get_error_string() << ")\n";
+            return false;
+        }
+        return true;
+    } catch (const Halide::Error &e) {
+        aslog(1) << "ProfileGuided [Confirm]: regime confirmation threw Halide::Error ("
+                 << e.what() << ")\n";
+        return false;
+    } catch (const std::exception &e) {
+        aslog(1) << "ProfileGuided [Confirm]: regime confirmation threw exception ("
+                 << e.what() << ")\n";
+        return false;
+    } catch (...) {
+        return false;
     }
 }
 

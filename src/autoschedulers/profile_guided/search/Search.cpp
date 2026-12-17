@@ -3,9 +3,9 @@
 #include "ASLog.h"
 #include "analysis/Recompute.h"
 #include "hardware/Model.h"
-#include "search/Pruner.h"
 #include "runner/Dispatch.h"
 #include "schedule/Guards.h"
+#include "search/Pruner.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legalize.h"
 #include "tactics/Tactics.h"
@@ -770,9 +770,8 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
         }
         return subgraph_root_points(in.dag, in.subgraphs[a]) > subgraph_root_points(in.dag, in.subgraphs[b]);
     });
-    const size_t max_iso_sgs = static_cast<size_t>((std::max)(
-        1, is_contraction_net ? in.options.tuning.search.contraction_max_isolated_subgraphs :
-                                in.options.tuning.search.max_isolated_subgraphs));
+    const size_t max_iso_sgs = static_cast<size_t>((std::max)(1, is_contraction_net ? in.options.tuning.search.contraction_max_isolated_subgraphs :
+                                                                                      in.options.tuning.search.max_isolated_subgraphs));
     if (in.dag.nodes.size() >= kIsolatedSubgraphCapMinNodes && runnable.size() > max_iso_sgs) {
         runnable.resize(max_iso_sgs);
     }
@@ -1558,31 +1557,79 @@ ScheduleTree select_verified_winner(const SearchInputs &in, SearchState &st, Equ
 
 }  // namespace
 
-// Stage 4: Runtime `.specialize()` guard confirmation + Phase 5 `EquivalenceVerifier` check.
+// Stage 4: Runtime `.specialize()` / polymorphic envelope confirmation + Phase 5 `EquivalenceVerifier` check.
 void guard_and_confirm(const SearchInputs &in, SearchState &st) {
     const HardwareProfile &hw = in.hw_model.raw_profile;
-    ScheduleTree emitted = st.best_tree;
+    ScheduleTree legalized_best = st.best_tree;
     legalize_schedule(
-        emitted, in.dag, in.trace, in.target, hw,
+        legalized_best, in.dag, in.trace, in.target, hw,
         in.options.tuning);
-    synthesize_fast_path_guards(
-        emitted, in.dag, in.options.tuning.grammar);
+
+    ScheduleTree guarded = legalized_best;
+    if (in.options.tuning.grammar.enable_polymorphic_envelopes) {
+        synthesize_polymorphic_envelope(
+            guarded, in.dag, in.target, in.hw_model, in.options.tuning);
+    } else {
+        synthesize_fast_path_guards(
+            guarded, in.dag, in.options.tuning.grammar);
+    }
+
+    auto has_polymorphic_envelope_diff = [](const ScheduleTree &cand, const ScheduleTree &prev) {
+        for (size_t i = 0; i < cand.funcs.size(); ++i) {
+            const size_t prev_specs =
+                (i < prev.funcs.size()) ? prev.funcs[i].stage_specializations.size() : 0;
+            if (cand.funcs[i].stage_specializations.size() > prev_specs) {
+                return true;
+            }
+            for (const StageScheduleSpec &s : cand.funcs[i].stages) {
+                for (const SplitDirective &sp : s.splits) {
+                    if (sp.symbolic_kind != SymbolicSplitKind::Constant) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    const bool changed_vs_best = (guarded.structural_hash() != st.best_tree.structural_hash());
+    const bool poly_envelope =
+        changed_vs_best && has_polymorphic_envelope_diff(guarded, legalized_best);
+    Options confirm_opts = in.options;
+    confirm_opts.compile_specializations = true;
+
+    bool regimes_ok = true;
+    if (changed_vs_best && !in.target.has_gpu_feature() && can_host_jit_execute(in.target) &&
+        !st.timer.expired(0.5)) {
+        regimes_ok = confirm_polymorphic_schedule_regimes(
+            in.pipeline, in.dag, guarded, in.target, confirm_opts);
+        if (!regimes_ok) {
+            aslog(1) << "ProfileGuided [Confirm]: polymorphic envelope failed multi-regime confirmation; "
+                        "keeping measured winner.\n";
+        }
+    }
 
     const bool winner_measured = has_measured_best(st);
-    if (!winner_measured) {
-        st.best_tree = emitted;
-    } else if (emitted.structural_hash() != st.best_tree.structural_hash() &&
-               !st.timer.expired(1.0)) {
-        Options confirm_opts = in.options;
-        confirm_opts.compile_specializations = true;
+    if (!regimes_ok) {
+        if (!winner_measured) {
+            st.best_tree = legalized_best;
+        }
+    } else if (!winner_measured) {
+        st.best_tree = guarded;
+    } else if (changed_vs_best && !st.timer.expired(1.0)) {
         const std::vector<CandidateRunResult> confirm =
-            measure_batch(in, st, "confirm_emitted", {emitted, st.best_tree},
+            measure_batch(in, st, "confirm_emitted", {guarded, st.best_tree},
                           st.timer.remaining_sec(), confirm_opts);
         const bool emitted_ok = confirm[0].succeeded && confirm[0].wall_time_ns > 0.0;
         const bool measured_ok = confirm[1].succeeded && confirm[1].wall_time_ns > 0.0;
         const double min_speedup = (std::max)(1.0, in.options.tuning.search.specialize_min_speedup);
-        if (emitted_ok && (!measured_ok || confirm[0].wall_time_ns * min_speedup <= confirm[1].wall_time_ns)) {
-            st.best_tree = emitted;
+        const bool accept_guarded =
+            emitted_ok &&
+            (!measured_ok ||
+             (poly_envelope ? (confirm[0].wall_time_ns <= confirm[1].wall_time_ns * 1.05) :
+                              (confirm[0].wall_time_ns * min_speedup <= confirm[1].wall_time_ns)));
+        if (accept_guarded) {
+            st.best_tree = guarded;
             st.best_score_ns = confirm[0].wall_time_ns;
         } else if (measured_ok) {
             st.best_score_ns = confirm[1].wall_time_ns;
@@ -1591,6 +1638,8 @@ void guard_and_confirm(const SearchInputs &in, SearchState &st) {
                  << (emitted_ok ? confirm[0].wall_time_ns * 1e-6 : -1.0)
                  << " ms, measured winner="
                  << (measured_ok ? confirm[1].wall_time_ns * 1e-6 : -1.0) << " ms.\n";
+    } else if (changed_vs_best && poly_envelope && regimes_ok) {
+        st.best_tree = guarded;
     }
 
     const double t_p5 = st.timer.elapsed_sec();

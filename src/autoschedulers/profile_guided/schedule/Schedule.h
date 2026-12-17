@@ -72,6 +72,12 @@ const TargetDirective *find_target_directive(const std::vector<TargetDirective> 
 // cap, so `SMEStreaming` and `CUDAMaxRegisters` replace any earlier directive of the same kind.
 void add_target_directive(std::vector<TargetDirective> &ds, const TargetDirective &d);
 
+enum class SymbolicSplitKind : uint8_t {
+    Constant = 0,           // Fixed compile-time `factor`
+    WorkGatedParallel = 1,  // `select(runtime_work >= min_work_units, factor, dim_extent)`
+    WaveBalanced = 2,       // `select(ext >= min_work_units && (ext / target_tasks) * target_tasks == ext, ext / target_tasks, factor)`
+};
+
 struct SplitDirective {
     std::string old_var;
     std::string outer_var;
@@ -79,6 +85,9 @@ struct SplitDirective {
     int factor = 1;
     TailStrategy tail = TailStrategy::Auto;
     bool is_rvar = false;
+    SymbolicSplitKind symbolic_kind = SymbolicSplitKind::Constant;
+    int64_t min_work_units = 0;
+    int target_tasks = 0;
 };
 
 struct FuseDirective {
@@ -101,6 +110,7 @@ struct LoopBinding {
     std::string var;
     LoopAnnotation annotation = LoopAnnotation::Serial;
     bool is_rvar = false;
+    Partition partition = Partition::Auto;
 };
 
 struct PrefetchSpec {
@@ -138,6 +148,31 @@ struct StorageFoldSpec {
 struct BoundExtentSpec {
     std::string dim_var;
     int extent = 0;
+    bool storage_only = false;
+};
+
+enum class GuardKind : uint8_t {
+    DimEq = 0,       // `dim(d).min() == min_val && dim(d).extent() == value`
+    DimAtLeast = 1,  // `dim(d).extent() >= value`
+    DimModulus = 2,  // `dim(d).extent() >= value && (ext / value) * value == ext` (plus `min % value == 0` when requested)
+    StrideEq = 3,    // `dim(d).stride() == value`
+    ScalarEq = 4,    // `scalar_param == value`
+    ScalarLe = 5,    // `scalar_param <= value`
+};
+
+struct GuardAtom {
+    GuardKind kind = GuardKind::DimEq;
+    std::string param_name;  // Empty = Func's primary output buffer (`f.output_buffers()[0]`)
+    int dim_index = 0;
+    int64_t min_val = 0;
+    int64_t value = 1;
+    bool check_min_modulus = false;  // When true on DimModulus, also requires `(min / value) * value == min`
+};
+
+struct StageSpecialization {
+    int stage_index = 0;
+    std::vector<GuardAtom> guards;
+    std::optional<StageScheduleSpec> stage_override;  // nullopt = empty `.specialize(cond)`
 };
 
 struct DimSpecializationSpec {
@@ -226,6 +261,7 @@ struct FuncScheduleSpec {
     std::vector<StagingSpec> stagings;
     std::vector<DimSpecializationSpec> specializations;
     std::vector<ParamGuardSpec> param_guards;
+    std::vector<StageSpecialization> stage_specializations;
     std::vector<TargetDirective> target_directives;
 
     std::string compute_with_func;
@@ -287,26 +323,148 @@ using TacticAttribution = FuncScheduleSpec::TacticAttribution;
 // Records `attr` on `spec`, superseding any prior attribution whose `domains_mask` overlaps.
 void record_tactic_attribution(FuncScheduleSpec &spec, TacticAttribution attr);
 
+// Execution pass within `ScheduleTree::apply_to_pipeline`, matching `.schedule.h` section order.
+enum class ScheduleOpPass : uint8_t {
+    CloneDecls = 0,
+    StageAndGuard = 1,
+    Placement = 2,
+    ComputeWith = 3,
+    Staging = 4,
+};
+
+enum class ScheduleOpKind : uint8_t {
+    BeginBlock = 0,
+    EndBlock = 1,
+    DeclareCloneIn = 2,
+    DeclareInWrapper = 3,
+    DeclareRFactor = 4,
+    Specialize = 5,
+    StoreIn = 6,
+    ReorderStorage = 7,
+    SplitStorage = 8,
+    AlignStorage = 9,
+    BoundExtent = 10,
+    BoundStorage = 11,
+    FoldStorage = 12,
+    GPUMaxRegisters = 13,
+    ComputeRoot = 14,
+    ComputeInline = 15,
+    ComputeAt = 16,
+    StoreAt = 17,
+    HoistStorage = 18,
+    Async = 19,
+    Split = 20,
+    Fuse = 21,
+    Reorder = 22,
+    LoopBind = 23,
+    VectorizeFactored = 24,
+    UnrollFactored = 25,
+    PartitionLoop = 26,
+    NeverPartitionAll = 27,
+    AllowRaceConditions = 28,
+    Atomic = 29,
+    SMEStreaming = 30,
+    Prefetch = 31,
+    Unscheduled = 32,
+    ComputeWith = 33,
+};
+
+enum class LoggedHandleKind : uint8_t {
+    PipelineFunc = 0,
+    CloneFunc = 1,
+    InWrapperFunc = 2,
+    RFactorFunc = 3,
+    SpecializeStage = 4,
+};
+
+struct LoggedHandle {
+    LoggedHandleKind kind = LoggedHandleKind::PipelineFunc;
+    int pipeline_func_index = -1;
+    int owner_func_pos = -1;
+    std::string preferred_name;
+    std::string args_array_name;
+};
+
+struct LoggedVarRef {
+    std::string name;
+    bool is_rvar = false;
+    int wrapper_handle = -1;
+    int arg_index = -1;
+    int stage_index = -1;  // >= 0: stage `.get_schedule().dims()[arg_index].var`
+
+    static LoggedVarRef named(std::string n, bool rv = false) {
+        return LoggedVarRef{std::move(n), rv, -1, -1, -1};
+    }
+    static LoggedVarRef wrapper_arg(int h, int idx) {
+        return LoggedVarRef{{}, false, h, idx, -1};
+    }
+    static LoggedVarRef stage_dim(int h, int stg_idx, int dim_idx, bool rv) {
+        return LoggedVarRef{{}, rv, h, dim_idx, stg_idx};
+    }
+};
+
+struct LoggedInitialVar {
+    int func_handle = -1;
+    int stage_index = 0;
+    int dim_pos = 0;
+    std::string raw_name;
+    bool is_rvar = false;
+};
+
+struct LoggedSymbolicSplit {
+    SymbolicSplitKind kind = SymbolicSplitKind::Constant;
+    int func_handle = -1;
+    int dim_index = 0;
+    int cum_div = 1;
+    int num_output_dims = 0;
+    int64_t min_work_units = 0;
+    int target_tasks = 0;
+};
+
 // A single Halide scheduling operation executed by `ScheduleTree::apply_to_pipeline`.
 struct RecordedScheduleOp {
+    ScheduleOpPass pass = ScheduleOpPass::StageAndGuard;
+    ScheduleOpKind kind = ScheduleOpKind::ComputeRoot;
     std::string func_name;
+    int target_handle = -1;
     int stage_index = -1;  // -1 for Func-level ops, >= 0 for Stage ops
+    int result_handle = -1;
+    int ref_handle = -1;
+    std::vector<int> handle_list;
+    std::vector<LoggedVarRef> vars;
+    int int_val = 0;
+    bool bool_val = true;
+    MemoryType mem_type = MemoryType::Auto;
+    TailStrategy tail = TailStrategy::Auto;
+    LoopAnnotation annotation = LoopAnnotation::Serial;
+    Partition partition = Partition::Auto;
+    LoopAlignStrategy loop_align = LoopAlignStrategy::Auto;
+    LoggedSymbolicSplit symbolic_split;
+    std::vector<GuardAtom> guard_atoms;
     std::string op;
     std::string detail;
 };
 
 // Live-Pipeline execution log recorded during `ScheduleTree::apply_to_pipeline`, passed to
-// `emit_schedule_source` so emitted `.schedule.h` mirrors the exact resolved hoist loops, RVar
-// classifications, and executed operations without re-guessing them.
+// `emit_schedule_source` so emitted `.schedule.h` mirrors the exact resolved handles, hoist loops,
+// RVar classifications, and executed operations without re-simulating them.
 struct ScheduleExecutionLog {
+    std::vector<LoggedHandle> handles;
+    std::vector<LoggedInitialVar> initial_vars;
     std::vector<RecordedScheduleOp> ops;
     // Maps `(anchor_func_name, anchor_var)` -> exact legal hoist var resolved on the live Pipeline.
     std::map<std::pair<std::string, std::string>, std::string> resolved_hoist_vars;
     // Maps `(func_name, var_name)` -> whether `var_name` resolved as an `RVar` on the live Pipeline.
     std::map<std::pair<std::string, std::string>, bool> resolved_rvar_vars;
 
-    void record(std::string func_name, int stage_index, std::string op, std::string detail = {}) {
-        ops.push_back(RecordedScheduleOp{std::move(func_name), stage_index, std::move(op), std::move(detail)});
+    int add_handle(LoggedHandle h) {
+        const int id = static_cast<int>(handles.size());
+        handles.push_back(std::move(h));
+        return id;
+    }
+
+    void push(RecordedScheduleOp entry) {
+        ops.push_back(std::move(entry));
     }
 };
 
@@ -399,6 +557,27 @@ inline constexpr EnumName<ParamGuardKind> kParamGuardKindNames[] = {
     {ParamGuardKind::BufferModulus, "BufferModulus"},
 };
 
+inline constexpr EnumName<SymbolicSplitKind> kSymbolicSplitKindNames[] = {
+    {SymbolicSplitKind::Constant, "Constant"},
+    {SymbolicSplitKind::WorkGatedParallel, "WorkGatedParallel"},
+    {SymbolicSplitKind::WaveBalanced, "WaveBalanced"},
+};
+
+inline constexpr EnumName<Partition> kPartitionNames[] = {
+    {Partition::Auto, "Auto"},
+    {Partition::Never, "Never"},
+    {Partition::Always, "Always"},
+};
+
+inline constexpr EnumName<GuardKind> kGuardKindNames[] = {
+    {GuardKind::DimEq, "DimEq"},
+    {GuardKind::DimAtLeast, "DimAtLeast"},
+    {GuardKind::DimModulus, "DimModulus"},
+    {GuardKind::StrideEq, "StrideEq"},
+    {GuardKind::ScalarEq, "ScalarEq"},
+    {GuardKind::ScalarLe, "ScalarLe"},
+};
+
 inline constexpr EnumName<TailStrategy> kTailStrategyNames[] = {
     {TailStrategy::RoundUp, "RoundUp"},
     {TailStrategy::GuardWithIf, "GuardWithIf"},
@@ -481,6 +660,18 @@ inline const char *param_guard_kind_name(ParamGuardKind k) {
     return enum_name(kParamGuardKindNames, k, "ScalarEq");
 }
 
+inline const char *symbolic_split_kind_name(SymbolicSplitKind k) {
+    return enum_name(kSymbolicSplitKindNames, k, "Constant");
+}
+
+inline const char *partition_name(Partition p) {
+    return enum_name(kPartitionNames, p, "Auto");
+}
+
+inline const char *guard_kind_name(GuardKind k) {
+    return enum_name(kGuardKindNames, k, "DimEq");
+}
+
 inline const char *tail_strategy_name(TailStrategy t) {
     return enum_name(kTailStrategyNames, t, "Auto");
 }
@@ -504,6 +695,10 @@ inline std::string tail_strategy_cpp(TailStrategy t) {
 
 inline std::string loop_align_cpp(LoopAlignStrategy a) {
     return std::string("::Halide::LoopAlignStrategy::") + loop_align_name(a);
+}
+
+inline std::string partition_cpp(Partition p) {
+    return std::string("::Halide::Partition::") + partition_name(p);
 }
 
 // Halide binds at most three GPU block and three GPU thread loops per stage; further
@@ -566,6 +761,21 @@ inline ScheduleDirective directive_for(StagingKind k) {
         return ScheduleDirective::In;
     }
     return ScheduleDirective::In;
+}
+
+inline std::optional<ScheduleDirective> directive_for(Partition p) {
+    switch (p) {
+    case Partition::Auto:
+        return std::nullopt;
+    case Partition::Never:
+    case Partition::Always:
+        return ScheduleDirective::Partition;
+    }
+    return std::nullopt;
+}
+
+inline ScheduleDirective directive_for(const BoundExtentSpec &b) {
+    return b.storage_only ? ScheduleDirective::BoundStorage : ScheduleDirective::BoundExtent;
 }
 
 // Returns the loop name without its `func.sN.` qualifier (`"f.s0.x"` -> `"x"`).

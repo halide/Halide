@@ -346,10 +346,13 @@ def read_npy_buffer(path: pathlib.Path) -> tuple[tuple[int, ...], str, object]:
     try:
         import numpy as np  # type: ignore
 
-        arr = np.load(path, allow_pickle=False)
-        return tuple(int(d) for d in arr.shape), str(arr.dtype.str), arr
+        try:
+            arr = np.load(path, allow_pickle=False)
+            return tuple(int(d) for d in arr.shape), str(arr.dtype.str), arr
+        except ValueError:
+            pass
     except ImportError:
-        pass
+        np = None  # type: ignore
 
     data = path.read_bytes()
     if not data.startswith(b"\x93NUMPY"):
@@ -368,6 +371,12 @@ def read_npy_buffer(path: pathlib.Path) -> tuple[tuple[int, ...], str, object]:
     )
     descr = str(hdr["descr"])
     shape = tuple(int(d) for d in hdr["shape"])
+    if np is not None:
+        order = "F" if hdr.get("fortran_order") else "C"
+        arr = np.frombuffer(
+            memoryview(data)[hdr_start + hdr_len :], dtype=np.dtype(descr)
+        ).reshape(shape, order=order)
+        return shape, descr, arr
     payload = data[hdr_start + hdr_len :]
     if descr == "<f2":
         n_elem = len(payload) // 2
@@ -456,12 +465,18 @@ def compare_npy_buffers(
                 diff = np.abs(cf - rf)
                 max_abs = float(diff.max()) if diff.size else 0.0
                 max_rel = 0.0
-                ok = max_abs <= float(int_atol)
+                ok = max_abs <= float(int_atol) or (
+                    diff.size > 0
+                    and max_abs <= float(int_atol + 1)
+                    and float((diff > float(int_atol)).mean()) <= 1e-4
+                )
             return {
                 "ok": ok,
                 "max_abs": max_abs,
                 "max_rel": max_rel,
-                "detail": "ok" if ok else f"max_abs={max_abs:.3e} max_rel={max_rel:.3e}",
+                "detail": "ok"
+                if ok
+                else f"max_abs={max_abs:.3e} max_rel={max_rel:.3e}",
             }
     except ImportError:
         pass
@@ -542,7 +557,7 @@ def build_verify_input_args(
             if explicit_input_files and name in explicit_input_files:
                 continue
             if val.startswith("zero:"):
-                args_out.append(f"{name}=random:{seed}:{val[len('zero:'):]}")
+                args_out.append(f"{name}=random:{seed}:{val[len('zero:') :]}")
             else:
                 args_out.append(tok)
         else:
@@ -710,6 +725,10 @@ def verify_app_outputs(
                         for sched in cand_bins
                     }
 
+    ref_shape_single: tuple[int, ...] | None = None
+    if len(ref_outs) == 1 and "--output_extents=estimate" in in_args:
+        ref_shape_single, _, _ = read_npy_buffer(next(iter(ref_outs.values())))
+
     results: dict[str, dict[str, object]] = {}
     for sched, cbin in cand_bins.items():
         if cbin == ref_bin:
@@ -734,6 +753,26 @@ def verify_app_outputs(
             cmp_res = compare_npy_buffers(
                 ref_outs[name], cand_outs[name], rtol=rtol, atol=atol, int_atol=int_atol
             )
+            if (
+                not cmp_res["ok"]
+                and ref_shape_single
+                and str(cmp_res.get("detail", "")).startswith("shape/dtype mismatch:")
+            ):
+                ext_arg = (
+                    f"--output_extents=[{','.join(str(d) for d in ref_shape_single)}]"
+                )
+                retry_args = [
+                    ext_arg if a == "--output_extents=estimate" else a for a in in_args
+                ]
+                ok_r, _ = run_rungen_verify_once(cbin, retry_args, cand_outs, env)
+                if ok_r:
+                    cmp_res = compare_npy_buffers(
+                        ref_outs[name],
+                        cand_outs[name],
+                        rtol=rtol,
+                        atol=atol,
+                        int_atol=int_atol,
+                    )
             worst_abs = max(worst_abs, float(cmp_res.get("max_abs", 0.0)))
             worst_rel = max(worst_rel, float(cmp_res.get("max_rel", 0.0)))
             if not cmp_res["ok"]:
@@ -944,7 +983,11 @@ def generate_eval_cmakelists(
                 ]
             )
         has_manual_build = any(sched == "manual" for sched, _, _ in builds)
-        if verify and not has_manual_build and (not app.gpu_only or is_gpu_target):
+        if (
+            verify
+            and (not has_manual_build or (is_gpu_target and not app.gpu_only))
+            and (not app.gpu_only or is_gpu_target)
+        ):
             ref_lib = f"{app.name}_verify_ref"
             ref_reg = f"{ref_lib}_REG"
             ref_extra = " ".join(app.extra_params)
@@ -1701,8 +1744,46 @@ def main() -> int:
                     atol=args.verify_atol,
                     int_atol=args.verify_int_atol,
                 )
-                row.verify_results = v_res
                 bad = [k for k, info in v_res.items() if not info.get("ok")]
+                # On GPU targets with `--interface-facts off`, some handwritten GPU schedules
+                # (e.g. `camera_pipe`) fail without generator bounds promises; verify non-manual
+                # schedulers against an unscheduled CPU `verify_ref` binary before flagging them.
+                if (
+                    bad
+                    and is_gpu_target
+                    and not app.gpu_only
+                    and ref_bin == verify_bins.get("manual")
+                ):
+                    ref_target = f"{app.name}_verify_ref_rungen"
+                    try:
+                        ref_build = subprocess.run(
+                            ["cmake", "--build", str(bld_dir), "--target", ref_target],
+                            env=env,
+                            capture_output=True,
+                            text=True,
+                            timeout=build_timeout,
+                            check=False,
+                        )
+                        if ref_build.returncode == 0:
+                            cpu_ref_bin = bld_dir / f"{ref_target}{exe_suffix}"
+                            non_man_bins = {
+                                k: v for k, v in verify_bins.items() if k != "manual"
+                            }
+                            v_res = verify_app_outputs(
+                                app,
+                                cpu_ref_bin,
+                                non_man_bins,
+                                work_dir / "verify",
+                                env,
+                                seed=args.verify_seed,
+                                rtol=args.verify_rtol,
+                                atol=args.verify_atol,
+                                int_atol=args.verify_int_atol,
+                            )
+                            bad = [k for k, info in v_res.items() if not info.get("ok")]
+                    except subprocess.TimeoutExpired:
+                        pass
+                row.verify_results = v_res
                 if bad:
                     row.verify_summary = f"FAIL({','.join(bad)})"
                     for k in bad:

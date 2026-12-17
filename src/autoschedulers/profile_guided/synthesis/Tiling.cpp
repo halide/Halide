@@ -1,5 +1,5 @@
-#include "synthesis/StorageGPU.h"
 #include "synthesis/Tiling.h"
+#include "synthesis/StorageGPU.h"
 
 #include "analysis/Dataflow.h"
 #include "hardware/Model.h"
@@ -121,6 +121,22 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
     }
     if (stage_ops_per_pt >= 64 || has_wide_mux) {
         spec.never_partition_all = true;
+    }
+    if (spec.never_partition_all) {
+        for (StageScheduleSpec &s : spec.stages) {
+            for (LoopBinding &lb : s.bindings) {
+                if (lb.partition == Partition::Never) {
+                    lb.partition = Partition::Auto;
+                }
+            }
+            s.bindings.erase(
+                std::remove_if(s.bindings.begin(), s.bindings.end(),
+                               [](const LoopBinding &lb) {
+                                   return lb.annotation == LoopAnnotation::Serial &&
+                                          lb.partition == Partition::Auto;
+                               }),
+                s.bindings.end());
+        }
     }
 
     if (spec.placement == PlacementKind::ComputeRoot && node.is_output) {

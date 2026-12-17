@@ -55,7 +55,10 @@ enum class ScheduleDirective : uint8_t {
     SMEStreaming = 30,
     GPUMaxRegisters = 31,
     SplitStorage = 32,
-    Count = 33,
+    // Storage bounds & loop partitioning
+    BoundStorage = 33,
+    Partition = 34,
+    Count = 35,
 };
 
 struct DirectiveNameEntry {
@@ -97,6 +100,8 @@ inline constexpr DirectiveNameEntry kScheduleDirectiveNames[] = {
     {ScheduleDirective::SMEStreaming, "sme_streaming"},
     {ScheduleDirective::GPUMaxRegisters, "gpu_max_registers"},
     {ScheduleDirective::SplitStorage, "split_storage"},
+    {ScheduleDirective::BoundStorage, "bound_storage"},
+    {ScheduleDirective::Partition, "partition"},
 };
 
 static_assert(sizeof(kScheduleDirectiveNames) / sizeof(kScheduleDirectiveNames[0]) ==
@@ -189,6 +194,7 @@ struct GrammarConfig {
     bool enable_narrow_simd_widening = true;
     bool enable_cpu_async = true;
     bool enable_gpu_shared_async = true;
+    bool enable_polymorphic_envelopes = true;
     int cpu_prefetch_offset = 2;
     std::vector<int> gpu_max_registers_candidates = {32, 48, 64, 96, 128};
     // Allowed Halide scheduling directives: `{"all"}` permits every directive; otherwise
@@ -332,22 +338,8 @@ struct SearchConfig {
     double gpu_isolated_sync_batch_max_sec = 0.002;
 };
 
-// Move-ordering priorities for Phase 2 seeding and Phase 4 group-merge passes.
-// `propose_legal_moves` sorts ascending by priority, so more negative values are tried first.
+// Bounds and structural thresholds for Phase 2 tactical beam search and Phase 3/4 rewrites.
 struct TacticsConfig {
-    double slice_pyramid_hoist_priority = -5e5;
-    double invert_broadcast_priority = -4e5;
-    double matrix_tile_priority = -4e5;
-    double gather_split_cone_priority = -2e5;
-    double scatter_privatization_priority = -1.5e5;
-    double gather_inline_priority = -1e5;
-    double sme_streaming_priority = -1e5;
-    double soft_cut_inline_priority = -1e5;
-    double soft_cut_clone_priority = -8e4;
-    double sibling_fusion_priority = -2e4;
-    double guard_synthesis_priority = -1.5e4;
-    double local_rewrite_priority = -1e4;
-
     // Phase 4 group-merge / neighborhood bounds
     int max_merge_producers = 8;
     int max_lca_outward_steps = 3;
@@ -409,6 +401,7 @@ struct TacticsConfig {
     int pyramid_hoist_vec_mult = 2;
     int pyramid_hoist_unroll_y = 2;
     int pyramid_graft_max_seeds = 2;
+    int max_output_compute_with_peers = 4;
 };
 
 struct TuningConfig {

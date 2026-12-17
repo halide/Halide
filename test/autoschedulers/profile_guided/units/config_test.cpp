@@ -80,21 +80,23 @@ PGAS_TEST(func_graph_tuning_keys_parse) {
     return true;
 }
 
-// Unknown TuningConfig JSON keys (e.g. retired skew/phase3 knobs) are logged and ignored.
+// Unknown TuningConfig JSON keys (e.g. retired skew/phase3/priority knobs) are logged and ignored.
 PGAS_TEST(unknown_tuning_config_keys_are_ignored) {
     const TuningConfig gcfg = TuningConfig::parse_json(
-        R"({"search": {"skew_max_subgraphs": 32, "phase3_reserve_fraction": 0.4}})");
+        R"({"search": {"skew_max_subgraphs": 32, "phase3_reserve_fraction": 0.4},
+            "tactics": {"slice_pyramid_hoist_priority": -500000, "local_rewrite_priority": -10000}})");
     PGAS_CHECK(gcfg.to_json() == TuningConfig{}.to_json());
     return true;
 }
 
-// Verify TacticsConfig priorities parse, serialize, and round-trip.
+// Verify GrammarConfig envelope and TacticsConfig bounds parse, serialize, and round-trip.
 PGAS_TEST(tactics_config_json_overrides) {
     const TuningConfig tcfg = TuningConfig::parse_json(R"({
+        "grammar": {
+            "enable_polymorphic_envelopes": false
+        },
         "tactics": {
-            "slice_pyramid_hoist_priority": -900000,
-            "sibling_fusion_priority": -35000,
-            "local_rewrite_priority": -5000,
+            "max_output_compute_with_peers": 6,
             "fallback_l1d_budget_bytes": 16384,
             "fallback_l2_budget_bytes": 131072,
             "fallback_stack_budget_bytes": 8192,
@@ -111,10 +113,8 @@ PGAS_TEST(tactics_config_json_overrides) {
             "max_register_bound_extent": 32
         }
     })");
-    PGAS_CHECK(std::abs(tcfg.tactics.slice_pyramid_hoist_priority - (-900000.0)) < 1e-9);
-    PGAS_CHECK(std::abs(tcfg.tactics.sibling_fusion_priority - (-35000.0)) < 1e-9);
-    PGAS_CHECK(std::abs(tcfg.tactics.local_rewrite_priority - (-5000.0)) < 1e-9);
-    PGAS_CHECK(std::abs(tcfg.tactics.matrix_tile_priority - (-400000.0)) < 1e-9);
+    PGAS_CHECK(!tcfg.grammar.enable_polymorphic_envelopes);
+    PGAS_CHECK(tcfg.tactics.max_output_compute_with_peers == 6);
     PGAS_CHECK(tcfg.tactics.fallback_l1d_budget_bytes == 16384);
     PGAS_CHECK(tcfg.tactics.fallback_l2_budget_bytes == 131072);
     PGAS_CHECK(tcfg.tactics.fallback_stack_budget_bytes == 8192);

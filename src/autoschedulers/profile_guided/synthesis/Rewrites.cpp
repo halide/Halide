@@ -17,13 +17,13 @@ namespace {
 constexpr int kSplitConeGpuBlockX = 16;
 constexpr int kSplitConeGpuBlockY = 8;
 
-// The spec of `func_idx`, or nullptr if `tree` has no such Func or `lock` is set on it.
+// The spec of `func_idx`, or nullptr if `tree` has no such Func or any bit in `lock` is set on it.
 FuncScheduleSpec *unlocked_spec(ScheduleTree &tree, int func_idx, uint32_t lock) {
     if (func_idx < 0 || static_cast<size_t>(func_idx) >= tree.funcs.size()) {
         return nullptr;
     }
     FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(func_idx)];
-    return (lock != ScheduleLock::None && spec.has_lock(lock)) ? nullptr : &spec;
+    return (lock != ScheduleLock::None && (spec.lock_mask & lock) != 0u) ? nullptr : &spec;
 }
 
 // As above, but also requires `func_idx` to name a node of `dag`.
@@ -221,7 +221,9 @@ bool set_rfactor(ScheduleTree &tree,
     }
     StageScheduleSpec *st = find_stage_spec(*spec, stage_idx);
     if (st == nullptr) {
-        spec->stages.push_back(StageScheduleSpec{stage_idx});
+        StageScheduleSpec added;
+        added.stage_index = stage_idx;
+        spec->stages.push_back(std::move(added));
         st = &spec->stages.back();
     }
     st->splits.erase(std::remove_if(st->splits.begin(), st->splits.end(),
@@ -315,6 +317,182 @@ bool set_storage_layout(ScheduleTree &tree,
             spec->align_modulus = align_modulus;
         }
     }
+    return true;
+}
+
+bool bind_storage(ScheduleTree &tree,
+                  int func_idx,
+                  const std::vector<std::string> &storage_order,
+                  const std::string &align_dim,
+                  int align_modulus,
+                  bool reset_storage_order,
+                  bool clear_alignment,
+                  MemoryType mem_type,
+                  bool set_mem_type,
+                  const std::vector<BoundExtentSpec> &bound_extents,
+                  bool replace_bounds) {
+    if (!set_storage_layout(tree, func_idx, storage_order, align_dim, align_modulus,
+                            reset_storage_order, clear_alignment)) {
+        return false;
+    }
+    FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Storage);
+    if (spec == nullptr) {
+        return false;
+    }
+    if (set_mem_type) {
+        spec->memory_type = mem_type;
+    }
+    if (replace_bounds) {
+        spec->bound_extents = bound_extents;
+    } else if (!bound_extents.empty()) {
+        spec->bound_extents.insert(spec->bound_extents.end(), bound_extents.begin(), bound_extents.end());
+    }
+    return true;
+}
+
+bool fuse_siblings(ScheduleTree &tree,
+                   const FuncGraphInfo &dag,
+                   int func_idx,
+                   const std::string &peer_func,
+                   const std::string &var_name,
+                   LoopAlignStrategy align) {
+    FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
+    const FuncScheduleSpec *peer = tree.find_func(peer_func);
+    if (spec == nullptr || peer == nullptr || peer_func.empty() || var_name.empty() ||
+        spec->func_name == peer_func) {
+        return false;
+    }
+    spec->compute_with_func = peer_func;
+    spec->compute_with_var = var_name;
+    spec->compute_with_align = align;
+    return true;
+}
+
+bool apply_staging_spec(ScheduleTree &tree,
+                        const FuncGraphInfo &dag,
+                        int func_idx,
+                        StagingSpec spec,
+                        bool replace_matching) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= dag.nodes.size() ||
+        is_extern_func(dag.nodes[static_cast<size_t>(func_idx)])) {
+        return false;
+    }
+    switch (spec.kind) {
+    case StagingKind::WrapEdge: {
+        if (!replace_matching) {
+            return add_wrapper_in(tree, dag, func_idx, std::move(spec));
+        }
+        FuncScheduleSpec *fspec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Storage);
+        if (fspec == nullptr) {
+            return false;
+        }
+        const std::string eff_anc = spec.effective_anchor_func();
+        for (StagingSpec &cur : fspec->stagings) {
+            if (cur.kind == StagingKind::WrapEdge &&
+                cur.consumer_funcs == spec.consumer_funcs &&
+                (eff_anc.empty() || cur.effective_anchor_func() == eff_anc)) {
+                cur = std::move(spec);
+                return true;
+            }
+        }
+        fspec->stagings.erase(
+            std::remove_if(fspec->stagings.begin(), fspec->stagings.end(),
+                           [](const StagingSpec &s) { return s.kind == StagingKind::WrapEdge; }),
+            fspec->stagings.end());
+        fspec->stagings.push_back(std::move(spec));
+        return true;
+    }
+    case StagingKind::SelfWrapRoot: {
+        if (spec.memory_type == MemoryType::Tile || !spec.anchor_func.empty()) {
+            FuncScheduleSpec *fspec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Placement);
+            if (fspec == nullptr || fspec->placement != PlacementKind::ComputeRoot ||
+                spec.compute_at_var.empty()) {
+                return false;
+            }
+            if (replace_matching) {
+                fspec->stagings.clear();
+            }
+            fspec->stagings.push_back(std::move(spec));
+            return true;
+        }
+        return add_self_wrapper(tree, dag, func_idx, spec.compute_at_var, spec.memory_type, spec.vec_lanes);
+    }
+    case StagingKind::SplitCone: {
+        const int req_bx = spec.bx;
+        const int req_by = spec.by;
+        if (!add_clone_in(tree, dag, func_idx, spec.consumer_funcs, spec.effective_anchor_func(),
+                          spec.compute_at_var, spec.store_at_var, spec.memory_type, spec.vec_lanes,
+                          spec.hoist_storage, spec.est_bytes)) {
+            return false;
+        }
+        if (req_bx > 0 && req_by > 0) {
+            StagingSpec &added = tree.funcs[static_cast<size_t>(func_idx)].stagings.back();
+            added.bx = req_bx;
+            added.by = req_by;
+        }
+        return true;
+    }
+    case StagingKind::FactorReduction: {
+        FuncScheduleSpec *fspec = unlocked_spec(tree, dag, func_idx, ScheduleLock::Stages);
+        if (fspec == nullptr) {
+            return false;
+        }
+        fspec->stagings.push_back(std::move(spec));
+        return true;
+    }
+    }
+    return false;
+}
+
+bool specialize_func(ScheduleTree &tree,
+                     int func_idx,
+                     const std::vector<DimSpecializationSpec> &dim_specs,
+                     const std::vector<ParamGuardSpec> &param_guards,
+                     const std::vector<StageSpecialization> &stage_specs,
+                     bool replace) {
+    FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Stages);
+    if (spec == nullptr) {
+        return false;
+    }
+    if (replace) {
+        if (dim_specs.empty() && param_guards.empty() && stage_specs.empty()) {
+            spec->specializations.clear();
+            spec->param_guards.clear();
+            spec->stage_specializations.clear();
+            return true;
+        }
+        if (!dim_specs.empty()) {
+            spec->specializations = dim_specs;
+        }
+        if (!param_guards.empty()) {
+            spec->param_guards = param_guards;
+        }
+        if (!stage_specs.empty()) {
+            spec->stage_specializations = stage_specs;
+        }
+    } else {
+        spec->specializations.insert(spec->specializations.end(), dim_specs.begin(), dim_specs.end());
+        spec->param_guards.insert(spec->param_guards.end(), param_guards.begin(), param_guards.end());
+        spec->stage_specializations.insert(spec->stage_specializations.end(),
+                                           stage_specs.begin(), stage_specs.end());
+    }
+    return true;
+}
+
+bool replace_func_spec(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       int func_idx,
+                       FuncScheduleSpec new_spec,
+                       uint32_t required_unlocked_mask) {
+    FuncScheduleSpec *spec = unlocked_spec(tree, dag, func_idx, required_unlocked_mask);
+    if (spec == nullptr) {
+        return false;
+    }
+    const uint32_t saved_lock = spec->lock_mask;
+    new_spec.func_index = func_idx;
+    new_spec.func_name = dag.nodes[static_cast<size_t>(func_idx)].name;
+    new_spec.lock_mask |= saved_lock;
+    *spec = std::move(new_spec);
     return true;
 }
 

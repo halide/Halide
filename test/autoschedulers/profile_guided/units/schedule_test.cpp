@@ -4,7 +4,9 @@
 
 #include "Config.h"
 #include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
 #include "runner/Bindings.h"
+#include "runner/Runner.h"
 #include "schedule/Emitter.h"
 #include "schedule/Explainer.h"
 #include "schedule/Guards.h"
@@ -706,6 +708,221 @@ PGAS_TEST(specialize_policy_opt_in_and_user_branches_preserved) {
         in.set(in_interleaved);
         cloned.realize(out_interleaved, host_t);
         PGAS_CHECK(std::abs(out_interleaved(10, 5, 2) - 9.0f) < 1e-5f);
+    }
+    return true;
+}
+
+PGAS_TEST(polymorphic_envelope_ir_json_and_multiregime_execution) {
+    const Target host_t = get_host_target();
+    HardwareProfile hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/true);
+    hw.core_topology.performance_cores = (std::max)(4, hw.core_topology.performance_cores);
+    const TuningConfig tuning;
+    const HardwareModel hm = HardwareModel::from_profile(host_t, hw, tuning);
+
+    // 1. JSON, C++ emitter, and `lift_from_pipeline` round-trip for `WorkGatedParallel`,
+    //    `LoopBinding::partition`, `BoundExtentSpec::storage_only`, and `StageSpecialization`.
+    {
+        Var x("x"), y("y");
+        ImageParam ir_in(Float(32), 2, "pe_ir_in");
+        ir_in.set_estimates({{0, 64}, {0, 64}});
+        Func mid("pe_ir_mid"), out("pe_ir_out");
+        mid(x, y) = ir_in(clamp(x, 0, 63), clamp(y, 0, 63)) * 1.5f;
+        out(x, y) = mid(x, y) + 2.0f;
+        out.set_estimates({{0, 64}, {0, 64}});
+        Pipeline ir_pipe(out);
+
+        FuncGraphInfo ir_dag = analyze_func_graph(ir_pipe, host_t, hw);
+        ScheduleTree ir_tree = safe_root_schedule(ir_dag, host_t, hw);
+        FuncScheduleSpec *ms = ir_tree.find_func(mid.name());
+        FuncScheduleSpec *os = ir_tree.find_func(out.name());
+        PGAS_CHECK(ms != nullptr && os != nullptr);
+
+        ms->placement = PlacementKind::ComputeRoot;
+        ms->bound_extents = {BoundExtentSpec{"x", 64, /*storage_only=*/true}};
+        StageScheduleSpec mid_st;
+        mid_st.stage_index = 0;
+        mid_st.reorder_vars = {"x", "y"};
+        mid_st.bindings = {
+            LoopBinding{"x", LoopAnnotation::Serial, false, Partition::Always},
+            LoopBinding{"y", LoopAnnotation::Serial, false, Partition::Never},
+        };
+        ms->stages = {mid_st};
+
+        StageScheduleSpec out_st;
+        out_st.stage_index = 0;
+        out_st.splits = {
+            SplitDirective{"x", "pg_xo", "pg_xi", 4, TailStrategy::GuardWithIf, false},
+            SplitDirective{"y", "pg_yo", "pg_yi", 8, TailStrategy::GuardWithIf, false,
+                           SymbolicSplitKind::WorkGatedParallel, 4096, 0},
+        };
+        out_st.reorder_vars = {"pg_xi", "pg_xo", "pg_yi", "pg_yo"};
+        out_st.bindings = {
+            LoopBinding{"pg_xi", LoopAnnotation::Vectorize, false, Partition::Auto},
+            LoopBinding{"pg_yi", LoopAnnotation::Serial, false, Partition::Never},
+            LoopBinding{"pg_yo", LoopAnnotation::Parallel, false, Partition::Always},
+        };
+        os->stages = {out_st};
+
+        StageScheduleSpec fast_st = out_st;
+        fast_st.splits[0].tail = TailStrategy::ShiftInwards;
+        StageSpecialization spec_branch;
+        spec_branch.stage_index = 0;
+        spec_branch.guards = {
+            GuardAtom{GuardKind::DimAtLeast, "", 0, 0, 16},
+            GuardAtom{GuardKind::StrideEq, "", 0, 0, 1},
+        };
+        spec_branch.stage_override = fast_st;
+        os->stage_specializations = {spec_branch};
+
+        const ScheduleTree rt = ScheduleTree::parse_json(ir_tree.to_json());
+        PGAS_CHECK(rt.structural_hash() == ir_tree.structural_hash());
+        const FuncScheduleSpec *rt_ms = rt.find_func(mid.name());
+        const FuncScheduleSpec *rt_os = rt.find_func(out.name());
+        PGAS_CHECK(rt_ms != nullptr && rt_os != nullptr);
+        PGAS_CHECK(rt_ms->bound_extents.size() == 1 && rt_ms->bound_extents[0].storage_only &&
+                   rt_ms->bound_extents[0].extent == 64);
+        PGAS_CHECK(rt_ms->stages.size() == 1 && rt_ms->stages[0].bindings.size() == 2 &&
+                   rt_ms->stages[0].bindings[0].partition == Partition::Always &&
+                   rt_ms->stages[0].bindings[1].partition == Partition::Never);
+        PGAS_CHECK(rt_os->stages.size() == 1 && rt_os->stages[0].splits.size() == 2 &&
+                   rt_os->stages[0].splits[1].symbolic_kind == SymbolicSplitKind::WorkGatedParallel &&
+                   rt_os->stages[0].splits[1].min_work_units == 4096);
+        PGAS_CHECK(rt_os->stage_specializations.size() == 1 &&
+                   rt_os->stage_specializations[0].guards.size() == 2 &&
+                   rt_os->stage_specializations[0].stage_override.has_value());
+
+        const std::string cpp = emit_schedule_source(rt, ir_dag, host_t);
+        PGAS_CHECK(contains(cpp, ".bound_storage("));
+        PGAS_CHECK(contains(cpp, "::Halide::Partition::Always"));
+        PGAS_CHECK(contains(cpp, "::Halide::Partition::Never"));
+        PGAS_CHECK(contains(cpp, "::Halide::select("));
+        PGAS_CHECK(contains(cpp, ".specialize("));
+
+        rt.apply_to_pipeline(ir_pipe, host_t);
+        FuncGraphInfo lifted_dag = analyze_func_graph(ir_pipe, host_t, hw);
+        const FuncNode *lifted_out_n = lifted_dag.find_node(out.name());
+        PGAS_CHECK(lifted_out_n != nullptr && lifted_out_n->has_user_specializations);
+        const ScheduleTree lifted = ScheduleTree::lift_from_pipeline(lifted_dag);
+        const FuncScheduleSpec *lf_ms = lifted.find_func(mid.name());
+        const FuncScheduleSpec *lf_os = lifted.find_func(out.name());
+        PGAS_CHECK(lf_ms != nullptr && lf_os != nullptr);
+        PGAS_CHECK(lf_ms->bound_extents.size() == 1 && lf_ms->bound_extents[0].storage_only &&
+                   lf_ms->bound_extents[0].extent == 64);
+        bool saw_always = false;
+        bool saw_never = false;
+        for (const LoopBinding &lb : lf_ms->stages[0].bindings) {
+            if (lb.partition == Partition::Always) saw_always = true;
+            if (lb.partition == Partition::Never) saw_never = true;
+        }
+        PGAS_CHECK(saw_always && saw_never);
+        PGAS_CHECK(!lf_os->stages.empty() && lf_os->stages[0].splits.size() == 2 &&
+                   lf_os->has_lock(ScheduleLock::SplitFactors));
+    }
+
+    // 2. Polymorphic 3D `W x H x C` envelope synthesis, confirmation, and multi-regime execution.
+    {
+        Var x("x"), y("y"), c("c");
+        ImageParam in(Float(32), 3, "poly_in");
+        in.dim(0).set_stride(Expr());
+        in.set_estimates({{0, 128}, {0, 96}, {0, 3}});
+        Func out("poly_out");
+        out(x, y, c) = in(clamp(x, 0, in.dim(0).extent() - 1),
+                          clamp(y, 0, in.dim(1).extent() - 1),
+                          c) *
+                           2.0f +
+                       1.0f;
+        out.output_buffer().dim(0).set_stride(Expr());
+        out.set_estimates({{0, 128}, {0, 96}, {0, 3}});
+        Pipeline pipe(out);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, hw, tuning);
+        ScheduleTree tree = generate_baseline_schedule(dag, host_t, hw, tuning);
+        synthesize_polymorphic_envelope(tree, dag, host_t, hm, tuning);
+
+        const FuncScheduleSpec *os = tree.find_func(out.name());
+        PGAS_CHECK(os != nullptr);
+
+        auto stage_has_work_gated_parallel = [](const StageScheduleSpec &st) {
+            std::set<std::string> par_vars;
+            for (const LoopBinding &lb : st.bindings) {
+                if (lb.annotation == LoopAnnotation::Parallel) {
+                    par_vars.insert(lb.var);
+                }
+            }
+            for (const SplitDirective &sp : st.splits) {
+                if (sp.symbolic_kind == SymbolicSplitKind::WorkGatedParallel &&
+                    sp.min_work_units > 0 && par_vars.count(sp.outer_var) > 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        bool saw_work_gated = false;
+        for (const StageScheduleSpec &st : os->stages) {
+            if (stage_has_work_gated_parallel(st)) {
+                saw_work_gated = true;
+            }
+        }
+        bool saw_planar_branch = false;
+        bool saw_hwc_branch = false;
+        for (const StageSpecialization &sp : os->stage_specializations) {
+            if (!sp.stage_override.has_value()) {
+                continue;
+            }
+            if (stage_has_work_gated_parallel(*sp.stage_override)) {
+                saw_work_gated = true;
+            }
+            bool stride0_eq_1 = false;
+            bool stride2_eq_1 = false;
+            bool stride0_eq_3 = false;
+            for (const GuardAtom &g : sp.guards) {
+                if (g.param_name.empty() && g.kind == GuardKind::StrideEq) {
+                    if (g.dim_index == 0 && g.value == 1) stride0_eq_1 = true;
+                    if (g.dim_index == 2 && g.value == 1) stride2_eq_1 = true;
+                    if (g.dim_index == 0 && g.value == 3) stride0_eq_3 = true;
+                }
+            }
+            if (stride0_eq_1) saw_planar_branch = true;
+            if (stride2_eq_1 && stride0_eq_3) saw_hwc_branch = true;
+        }
+        PGAS_CHECK(saw_work_gated);
+        PGAS_CHECK(saw_planar_branch && saw_hwc_branch);
+
+        const std::string poly_cpp = emit_schedule_source(tree, dag, host_t);
+        PGAS_CHECK(contains(poly_cpp, ".specialize("));
+        PGAS_CHECK(contains(poly_cpp, "::Halide::select("));
+
+        PGAS_CHECK(confirm_polymorphic_schedule_regimes(pipe, dag, tree, host_t, Options{}));
+
+        tree.apply_to_pipeline(pipe, host_t);
+        auto check_regime = [&](Buffer<float> in_buf, Buffer<float> out_buf) -> bool {
+            for (int c_i = 0; c_i < in_buf.dim(2).extent(); ++c_i) {
+                for (int y_i = 0; y_i < in_buf.dim(1).extent(); ++y_i) {
+                    for (int x_i = 0; x_i < in_buf.dim(0).extent(); ++x_i) {
+                        in_buf(x_i, y_i, c_i) =
+                            0.125f * static_cast<float>(x_i + 3 * y_i + 7 * c_i);
+                    }
+                }
+            }
+            in.set(in_buf);
+            pipe.realize(out_buf, host_t);
+            for (int c_i = 0; c_i < out_buf.dim(2).extent(); ++c_i) {
+                for (int y_i = 0; y_i < out_buf.dim(1).extent(); ++y_i) {
+                    for (int x_i = 0; x_i < out_buf.dim(0).extent(); ++x_i) {
+                        const float expected = in_buf(x_i, y_i, c_i) * 2.0f + 1.0f;
+                        PGAS_CHECK(std::abs(out_buf(x_i, y_i, c_i) - expected) <= 1e-5f);
+                    }
+                }
+            }
+            return true;
+        };
+
+        PGAS_CHECK(check_regime(Buffer<float>(128, 96, 3), Buffer<float>(128, 96, 3)));
+        PGAS_CHECK(check_regime(Buffer<float>::make_interleaved(128, 96, 3),
+                                Buffer<float>::make_interleaved(128, 96, 3)));
+        PGAS_CHECK(check_regime(Buffer<float>(17, 19, 3), Buffer<float>(17, 19, 3)));
+        PGAS_CHECK(check_regime(Buffer<float>(1, 7, 3), Buffer<float>(1, 7, 3)));
     }
     return true;
 }

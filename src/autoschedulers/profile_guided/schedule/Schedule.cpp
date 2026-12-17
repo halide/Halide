@@ -156,11 +156,22 @@ std::string resolve_legal_hoist_var(const Func &anchor, const std::string &ancho
             return;
         }
     };
+    std::function<void(const Definition &)> visit_def = [&](const Definition &def) {
+        if (!def.defined()) {
+            return;
+        }
+        add_chain(def.schedule().dims());
+        for (const Specialization &sp : def.specializations()) {
+            if (sp.failure_message.empty() && sp.definition.defined()) {
+                visit_def(sp.definition);
+            }
+        }
+    };
     if (!anchor.is_extern() && anchor.function().has_pure_definition()) {
-        add_chain(anchor.function().definition().schedule().dims());
+        visit_def(anchor.function().definition());
     }
     for (const auto &upd : anchor.function().updates()) {
-        add_chain(upd.schedule().dims());
+        visit_def(upd);
     }
     return select_legal_hoist_var(chains, anchor_var);
 }
@@ -182,6 +193,11 @@ bool has_unsafe_race_directive(const ScheduleTree &tree) {
     for (const FuncScheduleSpec &fs : tree.funcs) {
         for (const StageScheduleSpec &st : fs.stages) {
             if (st.allow_race_conditions) {
+                return true;
+            }
+        }
+        for (const StageSpecialization &sp : fs.stage_specializations) {
+            if (sp.stage_override.has_value() && sp.stage_override->allow_race_conditions) {
                 return true;
             }
         }
@@ -255,6 +271,11 @@ void visit_fields(V &v, SplitDirective &s) {
     v.field("factor", s.factor);
     v.field("tail", s.tail);
     v.field("is_rvar", s.is_rvar);
+    if (!V::kIsHasher || s.symbolic_kind != SymbolicSplitKind::Constant) {
+        v.field("symbolic_kind", s.symbolic_kind);
+        v.field("min_work_units", s.min_work_units);
+        v.field("target_tasks", s.target_tasks);
+    }
 }
 
 template<typename V>
@@ -283,6 +304,9 @@ void visit_fields(V &v, LoopBinding &b) {
     v.field("var", b.var);
     v.field("annotation", b.annotation);
     v.field("is_rvar", b.is_rvar);
+    if (!V::kIsHasher || b.partition != Partition::Auto) {
+        v.field("partition", b.partition);
+    }
 }
 
 template<typename V>
@@ -332,6 +356,9 @@ template<typename V>
 void visit_fields(V &v, BoundExtentSpec &b) {
     v.field("dim_var", b.dim_var);
     v.field("extent", b.extent);
+    if (!V::kIsHasher || b.storage_only) {
+        v.field("storage_only", b.storage_only);
+    }
 }
 
 template<typename V>
@@ -349,6 +376,23 @@ void visit_fields(V &v, ParamGuardSpec &g) {
     v.field("dim_index", g.dim_index);
     v.field("min_val", g.min_val);
     v.field("value", g.value);
+}
+
+template<typename V>
+void visit_fields(V &v, GuardAtom &g) {
+    v.field("kind", g.kind);
+    v.field("param_name", g.param_name);
+    v.field("dim_index", g.dim_index);
+    v.field("min_val", g.min_val);
+    v.field("value", g.value);
+    v.field("check_min_modulus", g.check_min_modulus);
+}
+
+template<typename V>
+void visit_fields(V &v, StageSpecialization &sp) {
+    v.field("stage_index", sp.stage_index);
+    v.field("guards", sp.guards);
+    v.field("stage_override", sp.stage_override);
 }
 
 template<typename V>
@@ -419,6 +463,9 @@ void visit_fields(V &v, FuncScheduleSpec &f) {
     v.field("stagings", f.stagings);
     v.field("specializations", f.specializations);
     v.field("param_guards", f.param_guards);
+    if (!V::kIsHasher || !f.stage_specializations.empty()) {
+        v.field("stage_specializations", f.stage_specializations);
+    }
     v.field("compute_with_func", f.compute_with_func);
     v.field("compute_with_var", f.compute_with_var);
     v.field("compute_with_align", f.compute_with_align);
@@ -473,6 +520,15 @@ const char *enum_to_name(StagingKind e) {
 const char *enum_to_name(ParamGuardKind e) {
     return param_guard_kind_name(e);
 }
+const char *enum_to_name(SymbolicSplitKind e) {
+    return symbolic_split_kind_name(e);
+}
+const char *enum_to_name(Partition e) {
+    return partition_name(e);
+}
+const char *enum_to_name(GuardKind e) {
+    return guard_kind_name(e);
+}
 const char *enum_to_name(TailStrategy e) {
     return tail_strategy_name(e);
 }
@@ -497,6 +553,15 @@ std::optional<StagingKind> enum_from_name(const std::string &s, StagingKind) {
 }
 std::optional<ParamGuardKind> enum_from_name(const std::string &s, ParamGuardKind) {
     return parse_enum_name(kParamGuardKindNames, s, true);
+}
+std::optional<SymbolicSplitKind> enum_from_name(const std::string &s, SymbolicSplitKind) {
+    return parse_enum_name(kSymbolicSplitKindNames, s, true);
+}
+std::optional<Partition> enum_from_name(const std::string &s, Partition) {
+    return parse_enum_name(kPartitionNames, s, true);
+}
+std::optional<GuardKind> enum_from_name(const std::string &s, GuardKind) {
+    return parse_enum_name(kGuardKindNames, s, true);
 }
 std::optional<TailStrategy> enum_from_name(const std::string &s, TailStrategy) {
     return parse_enum_name(kTailStrategyNames, s, true);
@@ -575,6 +640,8 @@ template<>
 constexpr bool kJsonMultiline<StageScheduleSpec> = true;
 template<>
 constexpr bool kJsonMultiline<StagingSpec> = true;
+template<>
+constexpr bool kJsonMultiline<StageSpecialization> = true;
 
 class JsonFieldWriter {
 public:
@@ -780,6 +847,14 @@ void drop_incomplete_entries(FuncScheduleSpec &f) {
                                  [](const BoundExtentSpec &be) { return be.dim_var.empty() || be.extent <= 0; }),
                   bes.end());
     };
+    auto drop_bad_prefetches = [](std::vector<PrefetchSpec> &pfs) {
+        pfs.erase(std::remove_if(pfs.begin(), pfs.end(),
+                                 [](const PrefetchSpec &pf) {
+                                     return pf.target_func.empty() || pf.at_var.empty() ||
+                                            pf.from_var.empty();
+                                 }),
+                  pfs.end());
+    };
     drop_bad_extents(f.bound_extents);
     for (StagingSpec &vn : f.stagings) {
         drop_bad_extents(vn.bound_extents);
@@ -787,44 +862,107 @@ void drop_incomplete_entries(FuncScheduleSpec &f) {
                                 vn.consumer_funcs.end());
     }
     for (StageScheduleSpec &st : f.stages) {
-        st.prefetches.erase(std::remove_if(st.prefetches.begin(), st.prefetches.end(),
-                                           [](const PrefetchSpec &pf) {
-                                               return pf.target_func.empty() || pf.at_var.empty() ||
-                                                      pf.from_var.empty();
-                                           }),
-                            st.prefetches.end());
+        drop_bad_prefetches(st.prefetches);
     }
     f.param_guards.erase(std::remove_if(f.param_guards.begin(), f.param_guards.end(),
                                         [](const ParamGuardSpec &pg) { return pg.param_name.empty(); }),
                          f.param_guards.end());
+    for (StageSpecialization &sp : f.stage_specializations) {
+        sp.guards.erase(std::remove_if(sp.guards.begin(), sp.guards.end(),
+                                       [](const GuardAtom &ga) {
+                                           return (ga.kind == GuardKind::ScalarEq ||
+                                                   ga.kind == GuardKind::ScalarLe) &&
+                                                  ga.param_name.empty();
+                                       }),
+                        sp.guards.end());
+        if (sp.stage_override.has_value()) {
+            drop_bad_prefetches(sp.stage_override->prefetches);
+        }
+    }
+    f.stage_specializations.erase(
+        std::remove_if(f.stage_specializations.begin(), f.stage_specializations.end(),
+                       [](const StageSpecialization &sp) { return sp.guards.empty(); }),
+        f.stage_specializations.end());
+}
+
+// Builds the runtime `Halide::Expr` split factor for a `WorkGatedParallel` or `WaveBalanced`
+// pure-loop split over `out_buf`, or returns an undefined `Expr` when constant `sp.factor` applies.
+Expr build_symbolic_split_factor_expr(const OutputImageParam &out_buf,
+                                      int dim_index,
+                                      int cum_div,
+                                      const SplitDirective &sp) {
+    if (sp.symbolic_kind == SymbolicSplitKind::Constant || !out_buf.defined() ||
+        dim_index < 0 || dim_index >= out_buf.dimensions()) {
+        return Expr();
+    }
+    const int n_dims = out_buf.dimensions();
+    Expr raw_ext = out_buf.dim(dim_index).extent();
+    Expr dim_ext = (cum_div > 1) ?
+                       Halide::max((raw_ext + (cum_div - 1)) / cum_div, 1) :
+                       Halide::max(raw_ext, 1);
+
+    switch (sp.symbolic_kind) {
+    case SymbolicSplitKind::Constant:
+        return Expr();
+    case SymbolicSplitKind::WorkGatedParallel: {
+        if (sp.min_work_units <= 0 || n_dims <= 0) {
+            return Expr();
+        }
+        Expr work = Halide::cast<int64_t>(out_buf.dim(0).extent());
+        for (int d = 1; d < n_dims; ++d) {
+            work = work * Halide::cast<int64_t>(out_buf.dim(d).extent());
+        }
+        return Halide::select(work >= IntImm::make(Int(64), sp.min_work_units),
+                              Expr(sp.factor),
+                              dim_ext);
+    }
+    case SymbolicSplitKind::WaveBalanced: {
+        if (sp.target_tasks < 1) {
+            return Expr();
+        }
+        const int tasks = sp.target_tasks;
+        const int64_t eff_min = (std::max<int64_t>)(tasks, sp.min_work_units);
+        Expr cond = (Halide::cast<int64_t>(dim_ext) >= IntImm::make(Int(64), eff_min)) &&
+                    ((dim_ext / tasks) * tasks == dim_ext);
+        return Halide::select(cond, dim_ext / tasks, Expr(sp.factor));
+    }
+    }
+    return Expr();
 }
 
 // Applies Func-level storage layout directives (`gpu_max_registers`, `reorder_storage`,
-// `store_in`, `align_storage`, `fold_storage`) to `f`. Mutates `f`.
+// `store_in`, `align_storage`, `bound_extent`, `bound_storage`, `fold_storage`) to `f`.
 void apply_func_storage_directives(Func &f,
                                    const FuncScheduleSpec &spec,
                                    bool is_output,
                                    const Target &target,
+                                   int func_handle,
                                    ScheduleExecutionLog *exec_log) {
-    TargetDirectiveRegistry::instance().apply_func_directives(f, spec, is_output, target);
-    if (exec_log != nullptr) {
-        for (const TargetDirective &td : spec.target_directives) {
-            exec_log->record(spec.func_name, -1, target_directive_name(td.kind), td.var_name);
-        }
-    }
+    TargetDirectiveRegistry::instance().apply_func_directives(
+        f, spec, is_output, target, func_handle, exec_log);
     if (spec.storage_order.size() >= 2) {
         std::vector<Var> storage_vars;
+        std::vector<LoggedVarRef> logged_vars;
         std::set<std::string> seen;
         for (const auto &vname : spec.storage_order) {
             if (!vname.empty() && !seen.count(vname) && has_storage_dim(f, vname)) {
                 seen.insert(vname);
                 storage_vars.emplace_back(vname);
+                logged_vars.push_back(LoggedVarRef::named(vname, false));
             }
         }
         if (storage_vars.size() >= 2) {
             f.reorder_storage(storage_vars);
-            if (exec_log != nullptr) {
-                exec_log->record(spec.func_name, -1, "reorder_storage");
+            if (exec_log != nullptr && func_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::ReorderStorage;
+                op.func_name = spec.func_name;
+                op.target_handle = func_handle;
+                op.stage_index = -1;
+                op.vars = std::move(logged_vars);
+                op.op = "reorder_storage";
+                exec_log->push(std::move(op));
             }
         }
     }
@@ -834,23 +972,54 @@ void apply_func_storage_directives(Func &f,
     }
     if (spec.memory_type != MemoryType::Auto) {
         f.store_in(spec.memory_type);
-        if (exec_log != nullptr) {
-            exec_log->record(spec.func_name, -1, "store_in", memory_type_name(spec.memory_type));
+        if (exec_log != nullptr && func_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::StoreIn;
+            op.func_name = spec.func_name;
+            op.target_handle = func_handle;
+            op.stage_index = -1;
+            op.mem_type = spec.memory_type;
+            op.op = "store_in";
+            op.detail = memory_type_name(spec.memory_type);
+            exec_log->push(std::move(op));
         }
     }
     if (!spec.align_dim_var.empty() && spec.align_modulus > 0 && has_storage_dim(f, spec.align_dim_var)) {
         f.align_storage(Var(spec.align_dim_var), spec.align_modulus);
-        if (exec_log != nullptr) {
-            exec_log->record(spec.func_name, -1, "align_storage",
-                             spec.align_dim_var + "," + std::to_string(spec.align_modulus));
+        if (exec_log != nullptr && func_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::AlignStorage;
+            op.func_name = spec.func_name;
+            op.target_handle = func_handle;
+            op.stage_index = -1;
+            op.vars.push_back(LoggedVarRef::named(spec.align_dim_var, false));
+            op.int_val = spec.align_modulus;
+            op.op = "align_storage";
+            op.detail = spec.align_dim_var + "," + std::to_string(spec.align_modulus);
+            exec_log->push(std::move(op));
         }
     }
     for (const BoundExtentSpec &be : spec.bound_extents) {
         if (!be.dim_var.empty() && be.extent > 0 && has_storage_dim(f, be.dim_var)) {
-            f.bound_extent(Var(be.dim_var), be.extent);
-            if (exec_log != nullptr) {
-                exec_log->record(spec.func_name, -1, "bound_extent",
-                                 be.dim_var + "," + std::to_string(be.extent));
+            if (be.storage_only) {
+                f.bound_storage(Var(be.dim_var), be.extent);
+            } else {
+                f.bound_extent(Var(be.dim_var), be.extent);
+            }
+            if (exec_log != nullptr && func_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = be.storage_only ? ScheduleOpKind::BoundStorage : ScheduleOpKind::BoundExtent;
+                op.func_name = spec.func_name;
+                op.target_handle = func_handle;
+                op.stage_index = -1;
+                op.vars.push_back(LoggedVarRef::named(be.dim_var, false));
+                op.int_val = be.extent;
+                op.op = be.storage_only ? "bound_storage" : "bound_extent";
+                op.detail = be.dim_var + "," + std::to_string(be.extent);
+                exec_log->push(std::move(op));
             }
         }
     }
@@ -861,9 +1030,19 @@ void apply_func_storage_directives(Func &f,
         f.fold_storage(Var(spec.fold_storage->dim_var),
                        spec.fold_storage->factor,
                        spec.fold_storage->fold_forward);
-        if (exec_log != nullptr) {
-            exec_log->record(spec.func_name, -1, "fold_storage",
-                             spec.fold_storage->dim_var + "," + std::to_string(spec.fold_storage->factor));
+        if (exec_log != nullptr && func_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::FoldStorage;
+            op.func_name = spec.func_name;
+            op.target_handle = func_handle;
+            op.stage_index = -1;
+            op.vars.push_back(LoggedVarRef::named(spec.fold_storage->dim_var, false));
+            op.int_val = spec.fold_storage->factor;
+            op.bool_val = spec.fold_storage->fold_forward;
+            op.op = "fold_storage";
+            op.detail = spec.fold_storage->dim_var + "," + std::to_string(spec.fold_storage->factor);
+            exec_log->push(std::move(op));
         }
     }
 }
@@ -877,7 +1056,11 @@ void apply_stage_rfactor_directive(Func &f,
                                    const StageScheduleSpec &st,
                                    bool is_output,
                                    const Target &target,
-                                   std::map<int, Func> &rfactor_handles_out) {
+                                   int func_handle,
+                                   int owner_func_pos,
+                                   std::map<int, Func> &rfactor_handles_out,
+                                   std::map<int, int> &rfactor_handle_ids_out,
+                                   ScheduleExecutionLog *exec_log) {
     if (!st.rfactor.enabled || st.stage_index < 1) {
         return;
     }
@@ -902,27 +1085,115 @@ void apply_stage_rfactor_directive(Func &f,
     rfactor_handles_out[st.stage_index] = inter;
     stage = f.update(st.stage_index - 1);
 
+    int inter_h = -1;
+    if (exec_log != nullptr && func_handle >= 0) {
+        RecordedScheduleOp sp_op;
+        sp_op.pass = ScheduleOpPass::StageAndGuard;
+        sp_op.kind = ScheduleOpKind::Split;
+        sp_op.func_name = spec.func_name;
+        sp_op.target_handle = func_handle;
+        sp_op.stage_index = st.stage_index;
+        sp_op.vars = {LoggedVarRef::named(rf.rvar_name, true),
+                      LoggedVarRef::named(rf.outer_rvar_name, true),
+                      LoggedVarRef::named(rf.inner_rvar_name, true)};
+        sp_op.int_val = rf.factor;
+        sp_op.tail = TailStrategy::GuardWithIf;
+        sp_op.op = "split";
+        exec_log->push(std::move(sp_op));
+
+        const std::string base = (!spec.func_name.empty() ? spec.func_name : f.name()) + "_intm";
+        inter_h = exec_log->add_handle(
+            LoggedHandle{LoggedHandleKind::RFactorFunc, -1, owner_func_pos, base, ""});
+        rfactor_handle_ids_out[st.stage_index] = inter_h;
+
+        RecordedScheduleOp rf_op;
+        rf_op.pass = ScheduleOpPass::StageAndGuard;
+        rf_op.kind = ScheduleOpKind::DeclareRFactor;
+        rf_op.func_name = spec.func_name;
+        rf_op.target_handle = func_handle;
+        rf_op.stage_index = st.stage_index;
+        rf_op.result_handle = inter_h;
+        rf_op.vars = {LoggedVarRef::named(rf.outer_rvar_name, true),
+                      LoggedVarRef::named(rf.helper_var_name, false)};
+        rf_op.op = "rfactor";
+        rf_op.detail = rf.rvar_name + "," + std::to_string(rf.factor);
+        exec_log->push(std::move(rf_op));
+    }
+
     if (spec.placement == PlacementKind::ComputeRoot || is_output) {
         inter.compute_root();
+        if (exec_log != nullptr && inter_h >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::ComputeRoot;
+            op.target_handle = inter_h;
+            op.stage_index = 0;
+            op.op = "compute_root";
+            exec_log->push(std::move(op));
+        }
     } else {
         inter.compute_at(f, Var::outermost());
+        if (exec_log != nullptr && inter_h >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::ComputeAt;
+            op.target_handle = inter_h;
+            op.stage_index = 0;
+            op.ref_handle = func_handle;
+            op.vars.push_back(LoggedVarRef::named("__outermost", false));
+            op.op = "compute_at";
+            exec_log->push(std::move(op));
+        }
     }
 
     if (rf.vectorize_intermediate) {
         const Type elem_t = f.types().empty() ? Float(32) : f.types()[0];
         const int vec_w = std::max(2, target.natural_vector_size(elem_t));
+        auto log_vec_whole = [&](int stg) {
+            if (exec_log != nullptr && inter_h >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::LoopBind;
+                op.target_handle = inter_h;
+                op.stage_index = stg;
+                op.annotation = LoopAnnotation::Vectorize;
+                op.vars.push_back(LoggedVarRef::named(rf.helper_var_name, false));
+                op.op = "Vectorize";
+                exec_log->push(std::move(op));
+            }
+        };
+        auto log_vec_factored = [&](int stg) {
+            if (exec_log != nullptr && inter_h >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::VectorizeFactored;
+                op.target_handle = inter_h;
+                op.stage_index = stg;
+                op.vars.push_back(LoggedVarRef::named(rf.helper_var_name, false));
+                op.int_val = vec_w;
+                op.tail = TailStrategy::GuardWithIf;
+                op.op = "vectorize";
+                exec_log->push(std::move(op));
+            }
+        };
         if (orig_ext.has_value() && *orig_ext > 0) {
             const int64_t outer_ext = (*orig_ext + rf.factor - 1) / rf.factor;
             if (outer_ext >= kRFactorMinVectorSlices && outer_ext <= kRFactorMaxWholeVectorSlices) {
                 inter.vectorize(Var(rf.helper_var_name));
                 inter.update(0).vectorize(Var(rf.helper_var_name));
+                log_vec_whole(0);
+                log_vec_whole(1);
             } else if (outer_ext > kRFactorMaxWholeVectorSlices) {
                 inter.vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
                 inter.update(0).vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
+                log_vec_factored(0);
+                log_vec_factored(1);
             }
         } else {
             inter.vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
             inter.update(0).vectorize(Var(rf.helper_var_name), vec_w, TailStrategy::GuardWithIf);
+            log_vec_factored(0);
+            log_vec_factored(1);
         }
         return;
     }
@@ -936,29 +1207,102 @@ void apply_stage_rfactor_directive(Func &f,
         const int cl_elems = std::max(2, line_bytes / std::max(1, elem_t.bytes()));
         if (inter.args().size() >= 2) {
             inter.align_storage(inter.args()[0], cl_elems);
+            if (exec_log != nullptr && inter_h >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::AlignStorage;
+                op.target_handle = inter_h;
+                op.stage_index = 0;
+                op.vars.push_back(LoggedVarRef::wrapper_arg(inter_h, 0));
+                op.int_val = cl_elems;
+                op.op = "align_storage";
+                exec_log->push(std::move(op));
+            }
         }
+        inter.parallel(Var(rf.helper_var_name));
+        if (exec_log != nullptr && inter_h >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::LoopBind;
+            op.target_handle = inter_h;
+            op.stage_index = 0;
+            op.annotation = LoopAnnotation::Parallel;
+            op.vars.push_back(LoggedVarRef::named(rf.helper_var_name, false));
+            op.op = "Parallel";
+            exec_log->push(std::move(op));
+        }
+
         std::vector<VarOrRVar> upd_order;
-        for (const Dim &d : inter.update(0).get_schedule().dims()) {
-            if (d.var != Var::outermost().name() && d.var != rf.helper_var_name) {
-                upd_order.push_back(d.is_rvar() ? VarOrRVar(RVar(d.var)) : VarOrRVar(Var(d.var)));
+        std::vector<LoggedVarRef> logged_upd_order;
+        const auto &intm_upd_dims = inter.update(0).get_schedule().dims();
+        for (size_t di = 0; di < intm_upd_dims.size(); ++di) {
+            const Dim &d = intm_upd_dims[di];
+            const std::string sname = short_dim_name(d.var);
+            if (d.var != Var::outermost().name() && sname != rf.helper_var_name) {
+                upd_order.push_back(d.is_rvar() ? VarOrRVar(RVar(sname)) : VarOrRVar(Var(sname)));
+                if (d.is_rvar() && inter_h >= 0) {
+                    logged_upd_order.push_back(
+                        LoggedVarRef::stage_dim(inter_h, /*stg_idx=*/1, static_cast<int>(di), true));
+                } else {
+                    logged_upd_order.push_back(LoggedVarRef::named(sname, d.is_rvar()));
+                }
             }
         }
         upd_order.emplace_back(Var(rf.helper_var_name));
+        logged_upd_order.push_back(LoggedVarRef::named(rf.helper_var_name, false));
         if (upd_order.size() >= 2) {
             inter.update(0).reorder(upd_order);
+            if (exec_log != nullptr && inter_h >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::Reorder;
+                op.target_handle = inter_h;
+                op.stage_index = 1;
+                op.vars = std::move(logged_upd_order);
+                op.op = "reorder";
+                exec_log->push(std::move(op));
+            }
         }
-        inter.parallel(Var(rf.helper_var_name));
         inter.update(0).parallel(Var(rf.helper_var_name));
+        if (exec_log != nullptr && inter_h >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::LoopBind;
+            op.target_handle = inter_h;
+            op.stage_index = 1;
+            op.annotation = LoopAnnotation::Parallel;
+            op.vars.push_back(LoggedVarRef::named(rf.helper_var_name, false));
+            op.op = "Parallel";
+            exec_log->push(std::move(op));
+        }
     }
 }
 
-// Applies `.split`, `.fuse`, `.reorder`, atomicity, loop-type bindings, and CPU `.prefetch` to `stage`.
-void apply_stage_reshaping_and_bindings(Stage &stage,
+// Applies `.split`, `.fuse`, `.reorder`, atomicity, loop-type bindings, per-loop `.partition`,
+// target directives, and CPU `.prefetch` to `stage`.
+void apply_stage_reshaping_and_bindings(const Func &f,
+                                        Stage &stage,
                                         const FuncScheduleSpec &spec,
                                         const StageScheduleSpec &st,
+                                        bool self_wrapped,
                                         const std::map<std::string, Func> &name_to_func,
                                         const std::map<std::string, PlacementKind> &name_to_placement,
-                                        const Target &target) {
+                                        const std::map<std::string, int> &name_to_handle,
+                                        const Target &target,
+                                        int target_handle,
+                                        int log_stage_index,
+                                        int func_handle_for_sym_split,
+                                        ScheduleExecutionLog *exec_log) {
+    const std::vector<OutputImageParam> out_bufs = f.output_buffers();
+    const std::vector<std::string> &pure_args = f.function().args();
+    std::map<std::string, std::pair<int, int>> pure_dim_origin;
+    if (!out_bufs.empty()) {
+        const size_t n_dim = (std::min)(pure_args.size(), static_cast<size_t>(out_bufs[0].dimensions()));
+        for (size_t d = 0; d < n_dim; ++d) {
+            pure_dim_origin[pure_args[d]] = {static_cast<int>(d), 1};
+        }
+    }
+
     for (const auto &sp : st.splits) {
         if (sp.factor <= 0 || sp.old_var.empty() || sp.outer_var.empty() ||
             sp.inner_var.empty() || sp.outer_var == sp.inner_var) {
@@ -973,10 +1317,64 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
         }
         const bool is_rv = d->is_rvar();
         const TailStrategy tail = sanitize_tail_strategy(sp.tail, is_rv, st.stage_index);
+
+        LoggedSymbolicSplit sym_info;
+        Expr sym_factor_expr;
+        if (!is_rv && sp.symbolic_kind != SymbolicSplitKind::Constant && !out_bufs.empty()) {
+            auto oit = pure_dim_origin.find(sp.old_var);
+            if (oit != pure_dim_origin.end()) {
+                const int dim_idx = oit->second.first;
+                const int cum_div = oit->second.second;
+                sym_factor_expr = build_symbolic_split_factor_expr(out_bufs[0], dim_idx, cum_div, sp);
+                if (sym_factor_expr.defined()) {
+                    sym_info.kind = sp.symbolic_kind;
+                    sym_info.func_handle = func_handle_for_sym_split;
+                    sym_info.dim_index = dim_idx;
+                    sym_info.cum_div = cum_div;
+                    sym_info.num_output_dims = out_bufs[0].dimensions();
+                    sym_info.min_work_units = sp.min_work_units;
+                    sym_info.target_tasks = sp.target_tasks;
+                }
+            }
+        }
+        if (!is_rv) {
+            auto oit = pure_dim_origin.find(sp.old_var);
+            if (oit != pure_dim_origin.end()) {
+                const int dim_idx = oit->second.first;
+                const int cum_div = oit->second.second;
+                pure_dim_origin.erase(sp.inner_var);
+                if (!sym_factor_expr.defined()) {
+                    pure_dim_origin[sp.outer_var] = {dim_idx, cum_div * (std::max)(1, sp.factor)};
+                } else {
+                    pure_dim_origin.erase(sp.outer_var);
+                }
+            }
+        }
+
         if (is_rv) {
             stage.split(RVar(sp.old_var), RVar(sp.outer_var), RVar(sp.inner_var), sp.factor, tail);
+        } else if (sym_factor_expr.defined()) {
+            stage.split(Var(sp.old_var), Var(sp.outer_var), Var(sp.inner_var), sym_factor_expr, tail);
         } else {
             stage.split(Var(sp.old_var), Var(sp.outer_var), Var(sp.inner_var), sp.factor, tail);
+        }
+
+        if (exec_log != nullptr && target_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::Split;
+            op.func_name = spec.func_name;
+            op.target_handle = target_handle;
+            op.stage_index = log_stage_index;
+            op.vars = {LoggedVarRef::named(sp.old_var, is_rv),
+                       LoggedVarRef::named(sp.outer_var, is_rv),
+                       LoggedVarRef::named(sp.inner_var, is_rv)};
+            op.int_val = sp.factor;
+            op.tail = tail;
+            op.symbolic_split = sym_info;
+            op.op = "split";
+            op.detail = sp.old_var + "," + std::to_string(sp.factor);
+            exec_log->push(std::move(op));
         }
     }
 
@@ -990,10 +1388,24 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
             if (!d1 || !d2 || d1->is_rvar() != d2->is_rvar()) {
                 continue;
             }
-            if (d1->is_rvar()) {
+            const bool is_rv = d1->is_rvar();
+            if (is_rv) {
                 stage.fuse(RVar(fu.var1), RVar(fu.var2), RVar(fu.fused_var));
             } else {
                 stage.fuse(Var(fu.var1), Var(fu.var2), Var(fu.fused_var));
+            }
+            if (exec_log != nullptr && target_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::Fuse;
+                op.func_name = spec.func_name;
+                op.target_handle = target_handle;
+                op.stage_index = log_stage_index;
+                op.vars = {LoggedVarRef::named(fu.var1, is_rv),
+                           LoggedVarRef::named(fu.var2, is_rv),
+                           LoggedVarRef::named(fu.fused_var, is_rv)};
+                op.op = "fuse";
+                exec_log->push(std::move(op));
             }
         }
     };
@@ -1003,6 +1415,7 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
             return;
         }
         std::vector<VarOrRVar> order;
+        std::vector<LoggedVarRef> logged_order;
         std::set<std::string> seen_dims;
         for (size_t ri = 0; ri < st.reorder_vars.size(); ++ri) {
             std::string vname = st.reorder_vars[ri];
@@ -1013,6 +1426,7 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
                 if (ri + 1 == st.reorder_vars.size() && !seen_dims.count("__outermost")) {
                     seen_dims.insert("__outermost");
                     order.emplace_back(Var::outermost());
+                    logged_order.push_back(LoggedVarRef::named("__outermost", false));
                 }
                 continue;
             }
@@ -1022,9 +1436,21 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
             }
             seen_dims.insert(d->var);
             order.push_back(d->is_rvar() ? VarOrRVar(RVar(vname)) : VarOrRVar(Var(vname)));
+            logged_order.push_back(LoggedVarRef::named(vname, d->is_rvar()));
         }
         if (order.size() >= 2) {
             stage.reorder(order);
+            if (exec_log != nullptr && target_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::Reorder;
+                op.func_name = spec.func_name;
+                op.target_handle = target_handle;
+                op.stage_index = log_stage_index;
+                op.vars = std::move(logged_order);
+                op.op = "reorder";
+                exec_log->push(std::move(op));
+            }
         }
     };
 
@@ -1038,55 +1464,130 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
 
     if (st.allow_race_conditions) {
         stage.allow_race_conditions();
+        if (exec_log != nullptr && target_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::AllowRaceConditions;
+            op.func_name = spec.func_name;
+            op.target_handle = target_handle;
+            op.stage_index = log_stage_index;
+            op.op = "allow_race_conditions";
+            exec_log->push(std::move(op));
+        }
     }
     if (st.use_atomic) {
         stage.atomic();
+        if (exec_log != nullptr && target_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::Atomic;
+            op.func_name = spec.func_name;
+            op.target_handle = target_handle;
+            op.stage_index = log_stage_index;
+            op.op = "atomic";
+            exec_log->push(std::move(op));
+        }
     }
     if (spec.never_partition_all) {
         stage.never_partition_all();
+        if (exec_log != nullptr && target_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::NeverPartitionAll;
+            op.func_name = spec.func_name;
+            op.target_handle = target_handle;
+            op.stage_index = log_stage_index;
+            op.op = "never_partition_all";
+            exec_log->push(std::move(op));
+        }
     }
 
     int gpu_block_count = 0;
     int gpu_thread_count = 0;
     for (const auto &b : st.bindings) {
-        if (b.annotation == LoopAnnotation::Serial || b.var.empty()) {
+        if (b.var.empty()) {
             continue;
         }
-        if (b.var != "__outermost" && find_stage_dim(stage, b.var) == nullptr) {
+        const Dim *dim_entry = (b.var == "__outermost") ? nullptr : find_stage_dim(stage, b.var);
+        if (b.var != "__outermost" && dim_entry == nullptr) {
             continue;
         }
-        const VarOrRVar loop_var = make_stage_var_or_rvar(stage, b.var, b.is_rvar);
+        const bool is_rv = (dim_entry != nullptr) ? dim_entry->is_rvar() : b.is_rvar;
+        const VarOrRVar loop_var = (b.var == "__outermost") ?
+                                       VarOrRVar(Var::outermost()) :
+                                       (is_rv ? VarOrRVar(RVar(b.var)) : VarOrRVar(Var(b.var)));
+
+        bool applied_ann = false;
         switch (b.annotation) {
         case LoopAnnotation::Serial:
             break;
         case LoopAnnotation::Vectorize:
             stage.vectorize(loop_var);
+            applied_ann = true;
             break;
         case LoopAnnotation::Parallel:
-            stage.parallel(loop_var);
+            if (!(self_wrapped && !target.has_gpu_feature())) {
+                stage.parallel(loop_var);
+                applied_ann = true;
+            }
             break;
         case LoopAnnotation::Unroll:
             stage.unroll(loop_var);
+            applied_ann = true;
             break;
         case LoopAnnotation::GPUBlock:
-            if (gpu_block_count < kMaxGpuLoopDims) {
+            if (!self_wrapped && gpu_block_count < kMaxGpuLoopDims) {
                 stage.gpu_blocks(loop_var);
                 ++gpu_block_count;
+                applied_ann = true;
             }
             break;
         case LoopAnnotation::GPUThread:
             if (gpu_thread_count < kMaxGpuLoopDims) {
                 stage.gpu_threads(loop_var);
                 ++gpu_thread_count;
+                applied_ann = true;
             }
             break;
         case LoopAnnotation::GPULane:
             stage.gpu_lanes(loop_var);
+            applied_ann = true;
             break;
+        }
+        if (applied_ann && exec_log != nullptr && target_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::StageAndGuard;
+            op.kind = ScheduleOpKind::LoopBind;
+            op.func_name = spec.func_name;
+            op.target_handle = target_handle;
+            op.stage_index = log_stage_index;
+            op.annotation = b.annotation;
+            op.vars.push_back(LoggedVarRef::named(b.var, is_rv));
+            op.op = loop_annotation_name(b.annotation);
+            op.detail = b.var;
+            exec_log->push(std::move(op));
+        }
+
+        if (b.partition != Partition::Auto) {
+            stage.partition(loop_var, b.partition);
+            if (exec_log != nullptr && target_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::StageAndGuard;
+                op.kind = ScheduleOpKind::PartitionLoop;
+                op.func_name = spec.func_name;
+                op.target_handle = target_handle;
+                op.stage_index = log_stage_index;
+                op.partition = b.partition;
+                op.vars.push_back(LoggedVarRef::named(b.var, is_rv));
+                op.op = "partition";
+                op.detail = b.var + "," + partition_name(b.partition);
+                exec_log->push(std::move(op));
+            }
         }
     }
 
-    TargetDirectiveRegistry::instance().apply_stage_directives(stage, st, target);
+    TargetDirectiveRegistry::instance().apply_stage_directives(
+        stage, st, target, target_handle, log_stage_index, exec_log);
 
     if (!target.has_gpu_feature()) {
         for (const PrefetchSpec &pf : st.prefetches) {
@@ -1099,8 +1600,9 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
                 p_it->second != PlacementKind::ComputeRoot) {
                 continue;
             }
-            if (find_stage_dim(stage, pf.at_var) == nullptr ||
-                find_stage_dim(stage, pf.from_var) == nullptr) {
+            const Dim *at_d = find_stage_dim(stage, pf.at_var);
+            const Dim *from_d = find_stage_dim(stage, pf.from_var);
+            if (at_d == nullptr || from_d == nullptr) {
                 continue;
             }
             stage.prefetch(f_it->second,
@@ -1108,6 +1610,24 @@ void apply_stage_reshaping_and_bindings(Stage &stage,
                            make_stage_var_or_rvar(stage, pf.from_var, false),
                            pf.offset,
                            PrefetchBoundStrategy::NonFaulting);
+            if (exec_log != nullptr && target_handle >= 0) {
+                auto h_it = name_to_handle.find(pf.target_func);
+                const int pf_h = (h_it != name_to_handle.end()) ? h_it->second : -1;
+                if (pf_h >= 0) {
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::StageAndGuard;
+                    op.kind = ScheduleOpKind::Prefetch;
+                    op.func_name = spec.func_name;
+                    op.target_handle = target_handle;
+                    op.stage_index = log_stage_index;
+                    op.ref_handle = pf_h;
+                    op.vars = {LoggedVarRef::named(pf.at_var, at_d->is_rvar()),
+                               LoggedVarRef::named(pf.from_var, from_d->is_rvar())};
+                    op.int_val = pf.offset;
+                    op.op = "prefetch";
+                    exec_log->push(std::move(op));
+                }
+            }
         }
     }
 }
@@ -1202,9 +1722,11 @@ void apply_stage_to_user_specializations(Func &f,
                                          const Definition &def,
                                          const FuncScheduleSpec &spec,
                                          const StageScheduleSpec &st,
+                                         bool self_wrapped,
                                          const std::set<std::string> &anchored_vars,
                                          const std::map<std::string, Func> &name_to_func,
                                          const std::map<std::string, PlacementKind> &name_to_placement,
+                                         const std::map<std::string, int> &name_to_handle,
                                          const Target &target) {
     if (!def.defined() || def.specializations().empty()) {
         return;
@@ -1218,10 +1740,90 @@ void apply_stage_to_user_specializations(Func &f,
         const StageScheduleSpec branch_st =
             adapt_stage_for_user_specialization(f, st, sp.condition, anchored_vars, target);
         apply_stage_reshaping_and_bindings(
-            branch, spec, branch_st, name_to_func, name_to_placement, target);
+            f, branch, spec, branch_st, self_wrapped,
+            name_to_func, name_to_placement, name_to_handle, target,
+            /*target_handle=*/-1, /*log_stage_index=*/0, /*func_handle_for_sym_split=*/-1, nullptr);
         apply_stage_to_user_specializations(
-            f, branch, sp.definition, spec, branch_st, anchored_vars,
-            name_to_func, name_to_placement, target);
+            f, branch, sp.definition, spec, branch_st, self_wrapped, anchored_vars,
+            name_to_func, name_to_placement, name_to_handle, target);
+    }
+}
+
+// Applies flat 1-level `StageSpecialization` entries with `stage_override.has_value()` onto
+// unsplit stage definitions of `f` prior to mutating `f`'s fallback stage schedules.
+void apply_stage_override_specializations(Pipeline &pipeline,
+                                          Func &f,
+                                          const FuncScheduleSpec &spec,
+                                          bool self_wrapped,
+                                          const std::set<int> &stages_with_user_specs,
+                                          const std::map<std::string, Func> &name_to_func,
+                                          const std::map<std::string, PlacementKind> &name_to_placement,
+                                          const std::map<std::string, int> &name_to_handle,
+                                          const Target &target,
+                                          int func_handle,
+                                          int owner_func_pos,
+                                          ScheduleExecutionLog *exec_log) {
+    if (spec.stage_specializations.empty() || f.is_extern() ||
+        !spec.compute_with_func.empty() || spec.async_producer) {
+        return;
+    }
+    for (const StageSpecialization &sp : spec.stage_specializations) {
+        if (!sp.stage_override.has_value()) {
+            continue;
+        }
+        if (sp.stage_index < 0 ||
+            (sp.stage_index == 0 && !f.function().has_pure_definition()) ||
+            (sp.stage_index >= 1 && sp.stage_index - 1 >= f.num_update_definitions()) ||
+            stages_with_user_specs.count(sp.stage_index) > 0) {
+            continue;
+        }
+        std::vector<GuardAtom> resolved_atoms;
+        Expr cond = evaluate_guard_atoms(pipeline, f, sp.guards, /*has_override=*/true, &resolved_atoms);
+        if (!cond.defined() || resolved_atoms.empty()) {
+            continue;
+        }
+        Stage target_stage = (sp.stage_index == 0) ? Stage(f) : f.update(sp.stage_index - 1);
+        Stage branch = target_stage.specialize(cond);
+
+        int branch_handle = -1;
+        if (exec_log != nullptr && func_handle >= 0) {
+            RecordedScheduleOp b_open;
+            b_open.pass = ScheduleOpPass::StageAndGuard;
+            b_open.kind = ScheduleOpKind::BeginBlock;
+            b_open.target_handle = func_handle;
+            b_open.op = "begin_block";
+            exec_log->push(std::move(b_open));
+
+            branch_handle = exec_log->add_handle(
+                LoggedHandle{LoggedHandleKind::SpecializeStage, -1, owner_func_pos, "pg_spec_st", ""});
+            RecordedScheduleOp sp_op;
+            sp_op.pass = ScheduleOpPass::StageAndGuard;
+            sp_op.kind = ScheduleOpKind::Specialize;
+            sp_op.func_name = spec.func_name;
+            sp_op.target_handle = func_handle;
+            sp_op.stage_index = sp.stage_index;
+            sp_op.result_handle = branch_handle;
+            sp_op.guard_atoms = std::move(resolved_atoms);
+            sp_op.op = "specialize";
+            exec_log->push(std::move(sp_op));
+        }
+
+        StageScheduleSpec override_st = *sp.stage_override;
+        override_st.stage_index = sp.stage_index;
+        override_st.rfactor.enabled = false;
+        apply_stage_reshaping_and_bindings(
+            f, branch, spec, override_st, self_wrapped,
+            name_to_func, name_to_placement, name_to_handle, target,
+            branch_handle, /*log_stage_index=*/0, func_handle, exec_log);
+
+        if (exec_log != nullptr && branch_handle >= 0) {
+            RecordedScheduleOp b_close;
+            b_close.pass = ScheduleOpPass::StageAndGuard;
+            b_close.kind = ScheduleOpKind::EndBlock;
+            b_close.target_handle = func_handle;
+            b_close.op = "end_block";
+            exec_log->push(std::move(b_close));
+        }
     }
 }
 
@@ -1229,13 +1831,30 @@ void apply_func_placement_directives(Func &f,
                                      const FuncScheduleSpec &spec,
                                      bool is_output,
                                      const std::map<std::string, Func> &name_to_func,
+                                     const std::map<std::string, int> &name_to_handle,
                                      const Target &target,
+                                     int func_handle,
                                      ScheduleExecutionLog *exec_log) {
+    auto log_root = [&]() {
+        if (exec_log != nullptr && func_handle >= 0) {
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::Placement;
+            op.kind = ScheduleOpKind::ComputeRoot;
+            op.func_name = spec.func_name;
+            op.target_handle = func_handle;
+            op.stage_index = -1;
+            op.op = "compute_root";
+            exec_log->push(std::move(op));
+        }
+    };
+    auto lookup_handle = [&](const std::string &fn_name) -> int {
+        auto it = name_to_handle.find(fn_name);
+        return it != name_to_handle.end() ? it->second : -1;
+    };
+
     if (is_output) {
         f.compute_root();
-        if (exec_log != nullptr) {
-            exec_log->record(spec.func_name, -1, "compute_root");
-        }
+        log_root();
         return;
     }
 
@@ -1243,35 +1862,48 @@ void apply_func_placement_directives(Func &f,
     case PlacementKind::ComputeInline:
         if (f.function().is_pure() && f.function().can_be_inlined()) {
             f.compute_inline();
-            if (exec_log != nullptr) {
-                exec_log->record(spec.func_name, -1, "compute_inline");
+            if (exec_log != nullptr && func_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::Placement;
+                op.kind = ScheduleOpKind::ComputeInline;
+                op.func_name = spec.func_name;
+                op.target_handle = func_handle;
+                op.stage_index = -1;
+                op.op = "compute_inline";
+                exec_log->push(std::move(op));
             }
         }
         break;
 
     case PlacementKind::ComputeRoot:
         f.compute_root();
-        if (exec_log != nullptr) {
-            exec_log->record(spec.func_name, -1, "compute_root");
-        }
+        log_root();
         break;
 
     case PlacementKind::ComputeAt: {
         auto cons_it = name_to_func.find(spec.compute_at_func);
         if (cons_it == name_to_func.end() || spec.compute_at_var.empty()) {
             f.compute_root();
-            if (exec_log != nullptr) {
-                exec_log->record(spec.func_name, -1, "compute_root");
-            }
+            log_root();
             break;
         }
         const Func &cons = cons_it->second;
+        const int cons_h = lookup_handle(spec.compute_at_func);
         compute_at_target(f, cons, spec.compute_at_var);
-        if (exec_log != nullptr) {
-            exec_log->resolved_rvar_vars[{spec.compute_at_func, spec.compute_at_var}] =
-                is_rvar_on_func(cons, spec.compute_at_var);
-            exec_log->record(spec.func_name, -1, "compute_at",
-                             spec.compute_at_func + "." + spec.compute_at_var);
+        if (exec_log != nullptr && func_handle >= 0 && cons_h >= 0) {
+            const bool is_rv = is_rvar_on_func(cons, spec.compute_at_var);
+            exec_log->resolved_rvar_vars[{spec.compute_at_func, spec.compute_at_var}] = is_rv;
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::Placement;
+            op.kind = ScheduleOpKind::ComputeAt;
+            op.func_name = spec.func_name;
+            op.target_handle = func_handle;
+            op.stage_index = -1;
+            op.ref_handle = cons_h;
+            op.vars.push_back(LoggedVarRef::named(spec.compute_at_var, is_rv));
+            op.op = "compute_at";
+            op.detail = spec.compute_at_func + "." + spec.compute_at_var;
+            exec_log->push(std::move(op));
         }
         if (spec.hoist_storage && !f.is_extern()) {
             const std::string hoist_var = resolve_legal_hoist_var(cons, spec.compute_at_var);
@@ -1280,9 +1912,20 @@ void apply_func_placement_directives(Func &f,
             }
             if (!hoist_var.empty() && hoist_var != spec.compute_at_var) {
                 hoist_storage_target(f, cons, hoist_var);
-                if (exec_log != nullptr) {
-                    exec_log->record(spec.func_name, -1, "hoist_storage",
-                                     spec.compute_at_func + "." + hoist_var);
+                if (exec_log != nullptr && func_handle >= 0 && cons_h >= 0) {
+                    const bool h_rv = is_rvar_on_func(cons, hoist_var);
+                    exec_log->resolved_rvar_vars[{spec.compute_at_func, hoist_var}] = h_rv;
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::Placement;
+                    op.kind = ScheduleOpKind::HoistStorage;
+                    op.func_name = spec.func_name;
+                    op.target_handle = func_handle;
+                    op.stage_index = -1;
+                    op.ref_handle = cons_h;
+                    op.vars.push_back(LoggedVarRef::named(hoist_var, h_rv));
+                    op.op = "hoist_storage";
+                    op.detail = spec.compute_at_func + "." + hoist_var;
+                    exec_log->push(std::move(op));
                 }
             }
         }
@@ -1295,48 +1938,89 @@ void apply_func_placement_directives(Func &f,
         auto store_it = name_to_func.find(store_func_name);
         if (comp_it == name_to_func.end() || spec.compute_at_var.empty()) {
             f.compute_root();
-            if (exec_log != nullptr) {
-                exec_log->record(spec.func_name, -1, "compute_root");
-            }
+            log_root();
             break;
         }
         const Func &comp_cons = comp_it->second;
+        const int comp_h = lookup_handle(spec.compute_at_func);
         const bool has_distinct_store = (store_it != name_to_func.end() && !spec.store_at_var.empty());
+        const int store_h = has_distinct_store ? lookup_handle(store_func_name) : -1;
         if (has_distinct_store) {
             store_at_target(f, store_it->second, spec.store_at_var);
-            if (exec_log != nullptr) {
-                exec_log->resolved_rvar_vars[{store_func_name, spec.store_at_var}] =
-                    is_rvar_on_func(store_it->second, spec.store_at_var);
-                exec_log->record(spec.func_name, -1, "store_at",
-                                 store_func_name + "." + spec.store_at_var);
+            if (exec_log != nullptr && func_handle >= 0 && (spec.store_at_var == "__root" || store_h >= 0)) {
+                const bool s_rv = (spec.store_at_var != "__root") &&
+                                  is_rvar_on_func(store_it->second, spec.store_at_var);
+                if (spec.store_at_var != "__root") {
+                    exec_log->resolved_rvar_vars[{store_func_name, spec.store_at_var}] = s_rv;
+                }
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::Placement;
+                op.kind = ScheduleOpKind::StoreAt;
+                op.func_name = spec.func_name;
+                op.target_handle = func_handle;
+                op.stage_index = -1;
+                op.ref_handle = store_h;
+                op.vars.push_back(LoggedVarRef::named(spec.store_at_var, s_rv));
+                op.op = "store_at";
+                op.detail = store_func_name + "." + spec.store_at_var;
+                exec_log->push(std::move(op));
             }
         }
         compute_at_target(f, comp_cons, spec.compute_at_var);
-        if (exec_log != nullptr) {
-            exec_log->resolved_rvar_vars[{spec.compute_at_func, spec.compute_at_var}] =
-                is_rvar_on_func(comp_cons, spec.compute_at_var);
-            exec_log->record(spec.func_name, -1, "compute_at",
-                             spec.compute_at_func + "." + spec.compute_at_var);
+        if (exec_log != nullptr && func_handle >= 0 && comp_h >= 0) {
+            const bool c_rv = is_rvar_on_func(comp_cons, spec.compute_at_var);
+            exec_log->resolved_rvar_vars[{spec.compute_at_func, spec.compute_at_var}] = c_rv;
+            RecordedScheduleOp op;
+            op.pass = ScheduleOpPass::Placement;
+            op.kind = ScheduleOpKind::ComputeAt;
+            op.func_name = spec.func_name;
+            op.target_handle = func_handle;
+            op.stage_index = -1;
+            op.ref_handle = comp_h;
+            op.vars.push_back(LoggedVarRef::named(spec.compute_at_var, c_rv));
+            op.op = "compute_at";
+            op.detail = spec.compute_at_func + "." + spec.compute_at_var;
+            exec_log->push(std::move(op));
         }
         if (spec.hoist_storage && !f.is_extern() && spec.store_at_var != "__root") {
             const Func &anchor_cons = has_distinct_store ? store_it->second : comp_cons;
             const std::string &anchor_name = has_distinct_store ? store_func_name : spec.compute_at_func;
             const std::string &anchor_var = has_distinct_store ? spec.store_at_var : spec.compute_at_var;
+            const int anchor_h = has_distinct_store ? store_h : comp_h;
             const std::string hoist_var = resolve_legal_hoist_var(anchor_cons, anchor_var);
             if (exec_log != nullptr) {
                 exec_log->resolved_hoist_vars[{anchor_name, anchor_var}] = hoist_var;
             }
             if (!hoist_var.empty() && hoist_var != anchor_var) {
                 hoist_storage_target(f, anchor_cons, hoist_var);
-                if (exec_log != nullptr) {
-                    exec_log->record(spec.func_name, -1, "hoist_storage", anchor_name + "." + hoist_var);
+                if (exec_log != nullptr && func_handle >= 0 && anchor_h >= 0) {
+                    const bool h_rv = is_rvar_on_func(anchor_cons, hoist_var);
+                    exec_log->resolved_rvar_vars[{anchor_name, hoist_var}] = h_rv;
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::Placement;
+                    op.kind = ScheduleOpKind::HoistStorage;
+                    op.func_name = spec.func_name;
+                    op.target_handle = func_handle;
+                    op.stage_index = -1;
+                    op.ref_handle = anchor_h;
+                    op.vars.push_back(LoggedVarRef::named(hoist_var, h_rv));
+                    op.op = "hoist_storage";
+                    op.detail = anchor_name + "." + hoist_var;
+                    exec_log->push(std::move(op));
                 }
             }
         } else if (spec.async_producer && !spec.hoist_storage && !target.has_gpu_feature() &&
                    has_distinct_store && spec.fold_storage.has_value() && !f.is_extern()) {
             f.async();
-            if (exec_log != nullptr) {
-                exec_log->record(spec.func_name, -1, "async");
+            if (exec_log != nullptr && func_handle >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::Placement;
+                op.kind = ScheduleOpKind::Async;
+                op.func_name = spec.func_name;
+                op.target_handle = func_handle;
+                op.stage_index = -1;
+                op.op = "async";
+                exec_log->push(std::move(op));
             }
         }
         break;
@@ -1466,6 +2150,13 @@ bool lift_func_storage_from_schedule(const Function &fn,
                 explicit_storage = true;
             }
         }
+        if (sd.bound.defined()) {
+            if (auto bd = as_const_int(simplify(sd.bound)); bd && *bd >= 1) {
+                spec.bound_extents.push_back(
+                    BoundExtentSpec{sd.var, static_cast<int>(*bd), /*storage_only=*/true});
+                explicit_storage = true;
+            }
+        }
         if (sd.fold_factor.defined()) {
             if (auto ff = as_const_int(simplify(sd.fold_factor)); ff && *ff > 1) {
                 spec.fold_storage = StorageFoldSpec{sd.var, static_cast<int>(*ff), sd.fold_forward};
@@ -1553,10 +2244,14 @@ void lift_stage_schedule_from_definition(int s_idx,
 
     int pure_dim_cnt = 0;
     int never_part_cnt = 0;
+    bool outermost_is_never = false;
     int unroll_prod = 1;
 
     for (const Dim &d : ss.dims()) {
         if (d.var == Var::outermost().name()) {
+            if (d.partition_policy == Partition::Never) {
+                outermost_is_never = true;
+            }
             if (d.device_api == DeviceAPI::SMEStreaming && st.sme_streaming_var().empty()) {
                 add_target_directive(st.target_directives,
                                      TargetDirective{TargetDirectiveKind::SMEStreaming, "__outermost", 0});
@@ -1576,8 +2271,8 @@ void lift_stage_schedule_from_definition(int s_idx,
             }
         }
         const LoopAnnotation ann = map_for_type_to_annotation(d.for_type);
-        if (ann != LoopAnnotation::Serial) {
-            st.bindings.push_back(LoopBinding{short_v, ann, d.is_rvar()});
+        if (ann != LoopAnnotation::Serial || d.partition_policy != Partition::Auto) {
+            st.bindings.push_back(LoopBinding{short_v, ann, d.is_rvar(), d.partition_policy});
             if (ann == LoopAnnotation::Unroll && !d.is_rvar()) {
                 if (auto fit = inner_split_factors.find(short_v); fit != inner_split_factors.end()) {
                     unroll_prod = std::min(kMaxLiftedUnrollFactor, unroll_prod * std::max(1, fit->second));
@@ -1595,8 +2290,20 @@ void lift_stage_schedule_from_definition(int s_idx,
     }
 
     if (s_idx == 0) {
-        if (pure_dim_cnt > 0 && never_part_cnt == pure_dim_cnt) {
+        if (pure_dim_cnt > 0 && never_part_cnt == pure_dim_cnt && outermost_is_never) {
             spec.never_partition_all = true;
+            for (LoopBinding &lb : st.bindings) {
+                if (lb.partition == Partition::Never) {
+                    lb.partition = Partition::Auto;
+                }
+            }
+            st.bindings.erase(
+                std::remove_if(st.bindings.begin(), st.bindings.end(),
+                               [](const LoopBinding &lb) {
+                                   return lb.annotation == LoopAnnotation::Serial &&
+                                          lb.partition == Partition::Auto;
+                               }),
+                st.bindings.end());
         }
         spec.unroll_factor = std::max(1, unroll_prod);
         for (const SplitDirective &sd : st.splits) {
@@ -1748,27 +2455,75 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
         return;
     }
 
+    if (exec_log != nullptr) {
+        exec_log->handles.clear();
+        exec_log->initial_vars.clear();
+        exec_log->ops.clear();
+        exec_log->resolved_hoist_vars.clear();
+        exec_log->resolved_rvar_vars.clear();
+    }
+
     std::set<std::string> output_names;
+    std::vector<Function> pipe_out_fns;
     for (const Func &out_f : pipeline.outputs()) {
         output_names.insert(out_f.name());
+        pipe_out_fns.push_back(out_f.function());
     }
+    const std::map<std::string, Function> pipe_env = build_environment(pipe_out_fns);
+    const std::vector<std::string> pipe_order = topological_order(pipe_out_fns, pipe_env);
 
     // Fetch all Func handles up front before any rfactor() call alters topological function indices.
     std::vector<Func> idx_to_func;
     idx_to_func.reserve(funcs.size());
+    std::vector<int> idx_to_handle(funcs.size(), -1);
     std::map<std::string, Func> name_to_func;
     std::map<std::string, PlacementKind> name_to_placement;
-    for (const auto &spec : funcs) {
-        Func fh = pipeline.get_func(static_cast<size_t>(spec.func_index));
+    std::map<std::string, int> name_to_handle;
+    auto make_stable_func = [](const Function &fn) {
+        FunctionPtr ptr = fn.get_contents();
+        ptr.follow_global_wrappers = false;
+        return Func(Function(ptr));
+    };
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        const auto &spec = funcs[i];
+        Func fh;
+        if (spec.func_index >= 0 && static_cast<size_t>(spec.func_index) < pipe_order.size()) {
+            const std::string &ord_name = pipe_order[static_cast<size_t>(spec.func_index)];
+            if (spec.func_name.empty() || ord_name == spec.func_name ||
+                pipe_env.count(spec.func_name) == 0) {
+                fh = make_stable_func(pipe_env.at(ord_name));
+            }
+        }
+        if (!fh.defined() && !spec.func_name.empty()) {
+            if (auto eit = pipe_env.find(spec.func_name); eit != pipe_env.end()) {
+                fh = make_stable_func(eit->second);
+            }
+        }
+        if (!fh.defined()) {
+            fh = pipeline.get_func(static_cast<size_t>(spec.func_index));
+        }
         idx_to_func.push_back(fh);
         const bool is_out = output_names.count(fh.name()) > 0;
         const PlacementKind eff_place = is_out ? PlacementKind::ComputeRoot : spec.placement;
+        const std::string pref = !spec.func_name.empty() ? spec.func_name : fh.name();
+        const int h_id =
+            exec_log != nullptr ?
+                exec_log->add_handle(
+                    LoggedHandle{LoggedHandleKind::PipelineFunc, spec.func_index, static_cast<int>(i), pref, ""}) :
+                -1;
+        idx_to_handle[i] = h_id;
         if (!spec.func_name.empty()) {
             name_to_func.emplace(spec.func_name, fh);
             name_to_placement.emplace(spec.func_name, eff_place);
+            if (h_id >= 0) {
+                name_to_handle.emplace(spec.func_name, h_id);
+            }
         }
         name_to_func.emplace(fh.name(), fh);
         name_to_placement.emplace(fh.name(), eff_place);
+        if (h_id >= 0) {
+            name_to_handle.emplace(fh.name(), h_id);
+        }
     }
 
     std::vector<size_t> rev_order(funcs.size());
@@ -1779,23 +2534,74 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
         return funcs[a].func_index > funcs[b].func_index;
     });
 
-    // Pass 0: Create clean unsplit `clone_in` handles before Pass 1 mutates producer stage schedules.
-    auto clone_handles = create_clone_handles(funcs, idx_to_func, name_to_func);
-    std::vector<std::map<int, Func>> rfactor_handles(funcs.size());
+    // Snapshot initial unsplit pure and reduction dim names before Pass 1 mutates stage schedules.
+    if (exec_log != nullptr) {
+        for (size_t idx : rev_order) {
+            const Func &fh = idx_to_func[idx];
+            const int h_id = idx_to_handle[idx];
+            if (fh.is_extern()) {
+                continue;
+            }
+            if (fh.function().has_pure_definition()) {
+                const auto &pargs = fh.function().args();
+                for (size_t d = 0; d < pargs.size(); ++d) {
+                    exec_log->initial_vars.push_back(
+                        LoggedInitialVar{h_id, 0, static_cast<int>(d), pargs[d], false});
+                }
+            }
+            for (int u = 0; u < fh.num_update_definitions(); ++u) {
+                const auto &rvars = fh.function().update(u).schedule().rvars();
+                for (size_t r = 0; r < rvars.size(); ++r) {
+                    exec_log->initial_vars.push_back(
+                        LoggedInitialVar{h_id, u + 1, static_cast<int>(r), rvars[r].var, true});
+                }
+            }
+        }
+    }
 
-    // Pass 1: Storage layout, rfactor, loop reshaping, and bindings on non-inlined Funcs.
+    // Pass 0: Create clean unsplit `clone_in` handles before Pass 1 mutates producer stage schedules.
+    std::vector<std::vector<int>> clone_handle_ids;
+    auto clone_handles = create_clone_handles(
+        funcs, idx_to_func, name_to_func, &rev_order,
+        exec_log != nullptr ? &idx_to_handle : nullptr,
+        exec_log != nullptr ? &name_to_handle : nullptr,
+        exec_log != nullptr ? &clone_handle_ids : nullptr,
+        exec_log);
+    std::vector<std::map<int, Func>> rfactor_handles(funcs.size());
+    std::vector<std::map<int, int>> rfactor_handle_ids(funcs.size());
+
+    // Pass 1: Storage layout, rfactor, loop reshaping, bindings, and specializations on non-inlined Funcs.
     for (size_t idx : rev_order) {
         const FuncScheduleSpec &spec = funcs[idx];
         Func &f = idx_to_func[idx];
+        const int func_handle = idx_to_handle[idx];
         const bool is_output = output_names.count(f.name()) > 0;
         if (spec.placement == PlacementKind::ComputeInline && !is_output) {
             continue;
         }
 
-        apply_func_storage_directives(f, spec, is_output, target, exec_log);
+        apply_func_storage_directives(f, spec, is_output, target, func_handle, exec_log);
         if (f.function().has_extern_definition()) {
             continue;
         }
+
+        // Snapshot pre-existing user-authored specializations before PGAS attaches any branches.
+        std::set<int> stages_with_user_specs;
+        if (f.function().has_pure_definition() &&
+            !f.function().definition().specializations().empty()) {
+            stages_with_user_specs.insert(0);
+        }
+        for (int u = 0; u < f.num_update_definitions(); ++u) {
+            if (!f.function().update(u).specializations().empty()) {
+                stages_with_user_specs.insert(u + 1);
+            }
+        }
+
+        const bool self_wrapped = will_apply_self_wrap_root(f, spec, name_to_func, target);
+        apply_stage_override_specializations(
+            pipeline, f, spec, self_wrapped, stages_with_user_specs,
+            name_to_func, name_to_placement, name_to_handle, target,
+            func_handle, static_cast<int>(idx), exec_log);
 
         for (const auto &st : spec.stages) {
             if (st.stage_index < 0 ||
@@ -1806,13 +2612,15 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
             Stage stage = (st.stage_index == 0) ? Stage(f) : f.update(st.stage_index - 1);
             const Definition &stage_def =
                 (st.stage_index == 0) ? f.function().definition() : f.function().update(st.stage_index - 1);
-            const bool has_user_specs = stage_def.defined() && !stage_def.specializations().empty();
-            apply_stage_rfactor_directive(f, stage, spec, st, is_output, target, rfactor_handles[idx]);
-            if (exec_log != nullptr && st.rfactor.enabled && st.stage_index >= 1) {
-                exec_log->record(spec.func_name, st.stage_index, "rfactor",
-                                 st.rfactor.rvar_name + "," + std::to_string(st.rfactor.factor));
-            }
-            apply_stage_reshaping_and_bindings(stage, spec, st, name_to_func, name_to_placement, target);
+            const bool has_user_specs = stages_with_user_specs.count(st.stage_index) > 0;
+            apply_stage_rfactor_directive(
+                f, stage, spec, st, is_output, target,
+                func_handle, static_cast<int>(idx),
+                rfactor_handles[idx], rfactor_handle_ids[idx], exec_log);
+            apply_stage_reshaping_and_bindings(
+                f, stage, spec, st, self_wrapped,
+                name_to_func, name_to_placement, name_to_handle, target,
+                func_handle, st.stage_index, func_handle, exec_log);
             if (has_user_specs) {
                 std::set<std::string> anchored_vars;
                 for (const FuncScheduleSpec &other : funcs) {
@@ -1824,21 +2632,13 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
                     }
                 }
                 apply_stage_to_user_specializations(
-                    f, stage, stage_def, spec, st, anchored_vars,
-                    name_to_func, name_to_placement, target);
-            }
-            if (exec_log != nullptr) {
-                for (const SplitDirective &sp : st.splits) {
-                    exec_log->record(spec.func_name, st.stage_index, "split",
-                                     sp.old_var + "," + std::to_string(sp.factor));
-                }
-                for (const LoopBinding &lb : st.bindings) {
-                    if (lb.annotation != LoopAnnotation::Serial) {
-                        exec_log->record(spec.func_name, st.stage_index, loop_annotation_name(lb.annotation), lb.var);
-                    }
-                }
+                    f, stage, stage_def, spec, st, self_wrapped, anchored_vars,
+                    name_to_func, name_to_placement, name_to_handle, target);
             }
         }
+
+        apply_synthesized_guards_to_func(
+            pipeline, f, spec, is_output, func_handle, exec_log, &stages_with_user_specs);
 
         bool any_stage_touched = f.function().has_pure_definition() &&
                                  f.function().definition().schedule().touched();
@@ -1849,17 +2649,27 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
             for (int u = 0; u < f.num_update_definitions(); ++u) {
                 if (!f.function().update(u).schedule().touched()) {
                     f.update(u).unscheduled();
+                    if (exec_log != nullptr && func_handle >= 0) {
+                        RecordedScheduleOp op;
+                        op.pass = ScheduleOpPass::StageAndGuard;
+                        op.kind = ScheduleOpKind::Unscheduled;
+                        op.func_name = spec.func_name;
+                        op.target_handle = func_handle;
+                        op.stage_index = u + 1;
+                        op.op = "unscheduled";
+                        exec_log->push(std::move(op));
+                    }
                 }
             }
         }
-        apply_synthesized_guards_to_func(pipeline, f, spec, is_output);
     }
 
     // Pass 2: Placement and sibling `compute_with` in reverse topological order.
     for (size_t idx : rev_order) {
         Func &f = idx_to_func[idx];
         apply_func_placement_directives(
-            f, funcs[idx], output_names.count(f.name()) > 0, name_to_func, target, exec_log);
+            f, funcs[idx], output_names.count(f.name()) > 0,
+            name_to_func, name_to_handle, target, idx_to_handle[idx], exec_log);
     }
 
     for (size_t idx : rev_order) {
@@ -1880,14 +2690,36 @@ void ScheduleTree::apply_to_pipeline(Pipeline &pipeline,
             !peer_it->second.function().has_pure_definition()) {
             continue;
         }
+        const Dim *cw_dim = find_stage_dim(Stage(f), spec.compute_with_var);
+        const bool cw_is_rv = cw_dim != nullptr && cw_dim->is_rvar();
         const VarOrRVar cw_var = make_stage_var_or_rvar(Stage(f), spec.compute_with_var, false);
         Stage(f).compute_with(Stage(peer_it->second), cw_var, spec.compute_with_align);
+        if (exec_log != nullptr && idx_to_handle[idx] >= 0) {
+            auto ph_it = name_to_handle.find(spec.compute_with_func);
+            if (ph_it != name_to_handle.end() && ph_it->second >= 0) {
+                RecordedScheduleOp op;
+                op.pass = ScheduleOpPass::ComputeWith;
+                op.kind = ScheduleOpKind::ComputeWith;
+                op.func_name = spec.func_name;
+                op.target_handle = idx_to_handle[idx];
+                op.stage_index = 0;
+                op.ref_handle = ph_it->second;
+                op.vars.push_back(LoggedVarRef::named(spec.compute_with_var, cw_is_rv));
+                op.loop_align = spec.compute_with_align;
+                op.op = "compute_with";
+                exec_log->push(std::move(op));
+            }
+        }
     }
 
     for (size_t idx : rev_order) {
         apply_staging_to_pipeline(
-            idx_to_func[idx], funcs[idx], clone_handles[idx],
-            rfactor_handles[idx], name_to_func, target);
+            idx_to_func[idx], funcs[idx], clone_handles[idx], rfactor_handles[idx],
+            name_to_func, target, idx_to_handle[idx],
+            exec_log != nullptr ? &clone_handle_ids[idx] : nullptr,
+            exec_log != nullptr ? &rfactor_handle_ids[idx] : nullptr,
+            exec_log != nullptr ? &name_to_handle : nullptr,
+            exec_log);
     }
 }
 
@@ -2106,9 +2938,12 @@ void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag) {
             pinned_dims.insert(spec.fold_storage->dim_var);
         }
         for (const BoundExtentSpec &b : spec.bound_extents) {
-            pinned_dims.insert(b.dim_var);
+            if (!b.storage_only) {
+                pinned_dims.insert(b.dim_var);
+            }
         }
         const std::vector<std::string> pure_args = get_pure_storage_args(node);
+        bool any_promoted = false;
         for (StageScheduleSpec &st : spec.stages) {
             if (st.stage_index != 0) {
                 continue;
@@ -2123,11 +2958,32 @@ void promote_round_up_tails(ScheduleTree &tree, const FuncGraphInfo &dag) {
                     continue;  // fused or reduction var: leave as generated
                 }
                 const std::string root = it->second;
-                root_dim[sp.outer_var] = root;
-                root_dim[sp.inner_var] = root;
-                if (!pinned_dims.count(root) &&
-                    (sp.tail == TailStrategy::ShiftInwards || sp.tail == TailStrategy::Auto)) {
-                    sp.tail = TailStrategy::RoundUp;
+                if (sp.symbolic_kind == SymbolicSplitKind::Constant) {
+                    root_dim[sp.outer_var] = root;
+                    root_dim[sp.inner_var] = root;
+                    if (!pinned_dims.count(root) &&
+                        (sp.tail == TailStrategy::ShiftInwards || sp.tail == TailStrategy::Auto)) {
+                        sp.tail = TailStrategy::RoundUp;
+                        any_promoted = true;
+                    }
+                }
+            }
+        }
+        if (any_promoted && !spec.bound_extents.empty()) {
+            std::vector<int64_t> req(pure_args.size(), 1);
+            for (size_t d = 0; d < pure_args.size(); ++d) {
+                for (const BoundExtentSpec &b : spec.bound_extents) {
+                    if (b.storage_only && b.dim_var == pure_args[d] && b.extent > 0) {
+                        req[d] = b.extent;
+                    }
+                }
+            }
+            const std::vector<int64_t> padded = round_up_computed_extents(spec, pure_args, req);
+            for (size_t d = 0; d < pure_args.size() && d < padded.size(); ++d) {
+                for (BoundExtentSpec &b : spec.bound_extents) {
+                    if (b.storage_only && b.dim_var == pure_args[d] && b.extent > 0) {
+                        b.extent = static_cast<int>((std::max<int64_t>)(b.extent, padded[d]));
+                    }
                 }
             }
         }

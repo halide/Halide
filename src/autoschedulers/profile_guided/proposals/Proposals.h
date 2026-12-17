@@ -1,21 +1,20 @@
 #ifndef HALIDE_PROFILE_GUIDED_PROPOSALS_PROPOSALS_H
 #define HALIDE_PROFILE_GUIDED_PROPOSALS_PROPOSALS_H
 
-// Unified `Estimate -> Propose -> Synthesize -> Constrain` tactic pipeline.
-//
-// Tactics inspect a read-only `ScheduleEstimate` and emit plain-data `Proposal` records without
-// cloning `ScheduleTree`, using `std::function`, or duplicating legality/provenance boilerplate.
-// The shared pipeline materializes each surviving proposal through Level-A `synthesis/Rewrites`
-// primitives (`Synthesize`), records provenance + locks uniformly, and enforces legality +
-// deduplication + ranking (`Constrain`).
+// Unified `Estimate -> Propose -> Synthesize -> Constrain` tactic pipeline backed by composable
+// plain-data `EditOp` scripts (zero `ScheduleTree` copies during `Propose`) and `DecisionCursor`.
 
+#include "search/Diagnostics.h"
 #include "synthesis/Synthesis.h"
 #include "tactics/Tactics.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
+#include <variant>
 #include <vector>
 
 namespace Halide {
@@ -23,133 +22,224 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
-enum class ProposalKind : uint8_t {
-    PrebuiltTree = 0,     // Coupled multi-Func transform stored in `prebuilt`
-    Inline = 1,           // `place_inline(target_func_idx)`
-    ComputeAt = 2,        // `place_compute_at(target_func_idx, host_func, compute_var, ...)`
-    SlidingWindow = 3,    // `place_sliding_window(target_func_idx, host_func, store_var, compute_var, fold_dim, factor)`
-    StorageLayout = 4,    // `set_storage_layout(target_func_idx, storage_order, align_dim, align_modulus, ...)`
-    StageLoops = 5,       // `set_stage_loops(target_func_idx, stage_plan)`
-    NeverPartition = 6,   // `set_never_partition(target_func_idx, flag)`
-    Prefetch = 7,         // `add_prefetch(target_func_idx, stage_idx, prefetch)`
-    TargetDirective = 8,  // `set_loop_bindings(target_func_idx, 0, {}, {}, {directive})`
-    RFactor = 9,          // `set_rfactor(target_func_idx, stage_idx, rvar_name, factor, flag)`
-    SelfWrapper = 10,     // `add_self_wrapper(target_func_idx, compute_var, mem_type, factor)`
-    RootKeepLoops = 11,   // `place_root_keep_loops(target_func_idx, flag)`
+struct PlaceInlineOp {
+    int func_idx = -1;
+    double scale_roofline = 1.0;
 };
 
-// Bitmask of optional action modifiers carried on a `Proposal`.
-namespace ProposalFlags {
-constexpr uint32_t None = 0u;
-constexpr uint32_t ClearComputeWith = 1u << 0;       // Clear stale compute_with links first
-constexpr uint32_t ClearBoundExtents = 1u << 1;      // Clear bound_extents after placement
-constexpr uint32_t HoistStorage = 1u << 2;           // ComputeAt: hoist_storage
-constexpr uint32_t Enable = 1u << 3;                 // NeverPartition: enable flag
-constexpr uint32_t ResetStorageOrder = 1u << 4;      // StorageLayout: reset storage_order
-constexpr uint32_t ClearAlignment = 1u << 5;         // StorageLayout: clear storage alignment
-constexpr uint32_t VectorizeIntermediate = 1u << 6;  // RFactor: vectorize intermediate Func
-constexpr uint32_t ParallelizeOutermost = 1u << 7;   // RootKeepLoops: parallelize outer loop
-constexpr uint32_t RetileAfterPlace = 1u << 8;       // Re-tile attached Func after placement
-constexpr uint32_t RetileGpuShared = 1u << 9;        // Re-tile attached Func into GPUShared
-}  // namespace ProposalFlags
+struct PlaceRootOp {
+    int func_idx = -1;
+    bool keep_loops = false;
+    bool parallelize_outermost = false;
+};
 
-// Plain-data declarative tactic intent emitted during `Propose` and materialized in `Synthesize`.
+struct PlaceComputeAtOp {
+    int func_idx = -1;
+    std::string host_func{};
+    std::string compute_var{};
+    std::string store_var{};
+    std::string fold_dim{};
+    int fold_factor = 0;
+    MemoryType mem_type = MemoryType::Auto;
+    bool hoist_storage = false;
+    bool clear_bound_extents = false;
+    bool retile_after = false;
+    bool retile_gpu_shared = false;
+    FusionDepth retile_depth = FusionDepth::OuterTileComputeAt;
+    std::vector<int64_t> retile_box{};
+    bool async_producer = false;
+    double scale_roofline = 1.0;
+    uint32_t add_lock_mask = ScheduleLock::None;
+};
+
+struct BindStorageOp {
+    int func_idx = -1;
+    std::vector<std::string> storage_order{};
+    std::string align_dim{};
+    int align_modulus = 0;
+    bool reset_storage_order = false;
+    bool clear_alignment = false;
+    MemoryType mem_type = MemoryType::Auto;
+    bool set_mem_type = false;
+    std::vector<BoundExtentSpec> bound_extents{};
+    bool replace_bounds = false;
+};
+
+struct SetStagePlanOp {
+    int func_idx = -1;
+    StageScheduleSpec plan{};
+    int tile_x = -1;
+    int tile_y = -1;
+    int unroll_factor = -1;
+    bool resync_gpu_shared = false;
+    bool check_split_factors_lock = false;
+    std::string adjust_fold_dim{};
+    uint32_t add_lock_mask = ScheduleLock::None;
+    std::vector<int> tile_extents{};
+};
+
+struct SetLoopBindingsOp {
+    int func_idx = -1;
+    int stage_idx = 0;
+    std::vector<LoopBinding> bindings{};
+    std::vector<TargetDirective> stage_directives{};
+    std::vector<TargetDirective> func_directives{};
+    MemoryType mem_override = MemoryType::Auto;
+};
+
+struct FuseSiblingsOp {
+    int func_idx = -1;
+    std::string peer_func{};
+    std::string var_name{};
+    LoopAlignStrategy align = LoopAlignStrategy::Auto;
+};
+
+struct AddStagingOp {
+    int func_idx = -1;
+    StagingSpec spec{};
+    bool replace_matching = false;
+};
+
+struct SetRFactorOp {
+    int func_idx = -1;
+    int stage_idx = 1;
+    std::string rvar_name{};
+    int factor = 4;
+    bool vectorize_intermediate = true;
+};
+
+struct SetNeverPartitionOp {
+    int func_idx = -1;
+    bool enable = true;
+};
+
+struct AddPrefetchOp {
+    int func_idx = -1;
+    int stage_idx = 0;
+    PrefetchSpec prefetch{};
+};
+
+struct SpecializeFuncOp {
+    int func_idx = -1;
+    std::vector<DimSpecializationSpec> dim_specs{};
+    std::vector<ParamGuardSpec> param_guards{};
+    std::vector<StageSpecialization> stage_specs{};
+    bool replace = true;
+};
+
+struct ReplaceFuncSpecOp {
+    int func_idx = -1;
+    FuncScheduleSpec spec{};
+    uint32_t required_unlocked_mask = ScheduleLock::None;
+};
+
+using EditOp = std::variant<PlaceInlineOp,
+                            PlaceRootOp,
+                            PlaceComputeAtOp,
+                            BindStorageOp,
+                            SetStagePlanOp,
+                            SetLoopBindingsOp,
+                            FuseSiblingsOp,
+                            AddStagingOp,
+                            SetRFactorOp,
+                            SetNeverPartitionOp,
+                            AddPrefetchOp,
+                            SpecializeFuncOp,
+                            ReplaceFuncSpecOp>;
+
+// Plain-data transactional edit script emitted during `Propose` and materialized in `Synthesize`.
 struct Proposal {
-    ProposalKind kind = ProposalKind::PrebuiltTree;
+    DecisionStage stage = DecisionStage::Topology;
     std::string tactic_name;
     std::string target_func;
-    int target_func_idx = -1;
     int subgraph_id = -1;
     double estimated_delta_ns = 0.0;
     uint32_t domains_mask = 0;
     std::set<std::string> mutated_funcs;
     std::string rationale;
+    bool clear_compute_with_on_targets = false;
+    std::vector<EditOp> edits;
+};
 
-    // Action modifiers & parameters (plain data; only fields for `kind` are read).
-    uint32_t flags = ProposalFlags::None;
-    int stage_idx = 0;
-    int factor = 0;  // fold_factor / align_modulus / rfactor / vec_lanes
-    MemoryType mem_type = MemoryType::Auto;
-    std::string host_func;
-    std::string store_var;
-    std::string compute_var;
-    std::string dim_var;  // fold_dim / align_dim / rvar_name
-    std::vector<std::string> storage_order;
-    StageScheduleSpec stage_plan;
-    PrefetchSpec prefetch;
-    TargetDirective directive;
-    // Optional post-placement retiling parameters (used when RetileAfterPlace / RetileGpuShared is set).
-    FusionDepth retile_depth = FusionDepth::OuterTileComputeAt;
-    std::vector<int64_t> retile_box;
-    std::optional<ScheduleTree> prebuilt;
+// Lightweight plain-data cursor passed through the 4 stratified decision trees.
+struct DecisionCursor {
+    const TacticContext &ctx;
+    const ScheduleTree &base;
+    std::vector<Proposal> &out;
+    DecisionLog *missed_log = nullptr;
+    DecisionStage default_stage = DecisionStage::Topology;
 
-    bool has_flag(uint32_t mask) const {
-        return (flags & mask) != 0u;
+    void emit(std::string_view tactic_id,
+              const FuncNode &target_node,
+              int subgraph_id,
+              double est_delta_ns,
+              std::string rationale,
+              std::vector<EditOp> edits,
+              bool clear_compute_with = false,
+              uint32_t domains_mask = 0,
+              std::set<std::string> mutated = {}) const {
+        Proposal p;
+        p.stage = default_stage;
+        p.tactic_name = std::string(tactic_id);
+        p.target_func = target_node.name;
+        p.subgraph_id = subgraph_id;
+        p.estimated_delta_ns = est_delta_ns;
+        p.domains_mask = domains_mask;
+        p.mutated_funcs = std::move(mutated);
+        p.rationale = std::move(rationale);
+        p.clear_compute_with_on_targets = clear_compute_with;
+        p.edits = std::move(edits);
+        out.push_back(std::move(p));
+    }
+
+    void emit(std::string_view tactic_id,
+              int subgraph_id,
+              double est_delta_ns,
+              std::string rationale,
+              std::vector<EditOp> edits) const {
+        Proposal p;
+        p.stage = default_stage;
+        p.tactic_name = std::string(tactic_id);
+        p.subgraph_id = subgraph_id;
+        p.estimated_delta_ns = est_delta_ns;
+        p.rationale = std::move(rationale);
+        p.edits = std::move(edits);
+        out.push_back(std::move(p));
+    }
+
+    void emit(std::string_view tactic_id,
+              int subgraph_id,
+              double est_delta_ns,
+              std::string rationale,
+              std::initializer_list<EditOp> edits) const {
+        emit(tactic_id, subgraph_id, est_delta_ns, std::move(rationale),
+             std::vector<EditOp>(edits.begin(), edits.end()));
+    }
+
+    void skip(std::string_view tactic_id, int func_idx, std::string_view reason) const {
+        if (missed_log != nullptr) {
+            missed_log->record_skip(tactic_id, func_idx, reason);
+        }
     }
 };
 
-// Appends an already-synthesized multi-Func `ScheduleTree` as a `ProposalKind::PrebuiltTree` proposal.
-inline void add_synthesized_proposal(std::vector<Proposal> &out,
-                                     std::string tactic_name,
-                                     std::string target_func,
-                                     ScheduleTree candidate,
-                                     int subgraph_id,
-                                     std::set<std::string> mutated_funcs,
-                                     double priority_delta_ns,
-                                     std::string rationale,
-                                     uint32_t domains_mask) {
-    Proposal p;
-    p.kind = ProposalKind::PrebuiltTree;
-    p.tactic_name = std::move(tactic_name);
-    p.target_func = std::move(target_func);
-    p.subgraph_id = subgraph_id;
-    p.estimated_delta_ns = priority_delta_ns;
-    p.domains_mask = domains_mask;
-    p.mutated_funcs = std::move(mutated_funcs);
-    p.rationale = std::move(rationale);
-    p.prebuilt = std::move(candidate);
-    out.push_back(std::move(p));
-}
+// Populates omitted `domains_mask`, `mutated_funcs`, `target_func`, and `subgraph_id` from `p.edits`.
+void infer_proposal_metadata(const FuncGraphInfo &dag, Proposal &proposal);
 
-// Materializes a single plain-data `Proposal` onto `cand_out`.
-//
-// What it does:
-//   - Translates a declarative `Proposal` (`ProposalKind` + `ProposalFlags` + value fields)
-//     into a concrete mutated `ScheduleTree` without calling `std::function`.
-// How it does it:
-//   - For `PrebuiltTree`, moves `proposal.prebuilt` directly. Otherwise clones `base_tree`,
-//     optionally clears `compute_with` links, dispatches via `switch (proposal.kind)` to the
-//     corresponding Level-A `synthesis/Rewrites` primitive, and applies any post-placement
-//     retiling (`RetileAfterPlace` / `RetileGpuShared`) or `ClearBoundExtents` modifier.
-// Results:
-//   - Writes the synthesized tree to `cand_out` and returns `true` on success; returns `false`
-//     (leaving `cand_out` unused) when locks or rewrite preconditions reject the edit.
+// Clones `base_tree` once, executes `proposal.edits` transactionally through `synthesis/Rewrites`,
+// enforces `ScheduleLock` bits, and resynchronizes attached `GPUShared` children when requested.
 bool synthesize_proposal(const TacticContext &ctx,
                          const ScheduleTree &base_tree,
                          Proposal &proposal,
                          ScheduleTree &cand_out);
 
-// Executes the four-stage `Estimate -> Propose -> Synthesize -> Constrain` pipeline on `base_tree`.
-//
-// What it does:
-//   - Produces all legal, deduplicated, ranked `ScheduleMove`s from every tactic in `registry`
-//     whose `triggers` match `trigger_mask`.
-// How it does it:
-//   1. Estimate:   computes one shared `ScheduleEstimate` snapshot (if `ctx.estimate == nullptr`).
-//   2. Propose:    calls `tactic->make_proposals(eff_ctx, base_tree, proposals)` in registration
-//                  order to collect plain-data `Proposal` records.
-//   3. Synthesize: materializes each `Proposal` via `synthesize_proposal`, stamping provenance
-//                  (`TacticAttribution`) and `domains_mask` uniformly via `emit_move`.
-//   4. Constrain:  filters to `ctx.target_subgraph_id`, runs `legalize_schedule`, deduplicates
-//                  against `base_tree` and prior moves by `structural_hash()`, and stable-sorts
-//                  ascending by `estimated_delta_ns` (most negative = highest priority first).
-// Results:
-//   - Returns a vector of legal, unique, priority-ranked `ScheduleMove`s ready for beam expansion
-//     or hardware evaluation.
-std::vector<ScheduleMove> run_tactic_pipeline(const TacticRegistry &registry,
-                                              const TacticContext &ctx,
-                                              const ScheduleTree &base_tree,
-                                              uint32_t trigger_mask);
+// Executes `Estimate -> Propose -> Synthesize -> Constrain` across matching tactics in `registry`.
+std::vector<ScheduleMove> run_tactic_pipeline(
+    const TacticRegistry &registry,
+    const TacticContext &ctx,
+    const ScheduleTree &base_tree,
+    uint32_t trigger_mask,
+    std::optional<DecisionStage> stage_filter = std::nullopt);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

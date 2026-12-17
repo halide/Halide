@@ -211,6 +211,47 @@ int64_t estimate_stage_work_ops(const FuncNode &node, const StageDimsInfo &dims,
     return (stage0_pts > (int64_t{1} << 40) / stage0_ops_per_pt) ? (int64_t{1} << 40) : (stage0_pts * stage0_ops_per_pt);
 }
 
+bool has_all_static_bounds(const FuncNode &node) {
+    if (node.root_bounds.empty() ||
+        !std::all_of(node.root_bounds.begin(), node.root_bounds.end(),
+                     [](const DimBound &db) { return db.is_constant; })) {
+        return false;
+    }
+    for (const StageAnalysis &sa : node.stages) {
+        for (const DimBound &rv : sa.rvars) {
+            if (!rv.is_constant) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool should_mark_outer_y_never_partition(const FuncNode &node) {
+    if (!node.is_output && node.has_boundary_clamp_select) {
+        return true;
+    }
+    return std::any_of(
+        node.incoming_edges.begin(), node.incoming_edges.end(), [](const EdgeFootprint &ef) {
+            return ef.stencil_span_per_dim.size() >= 2 && ef.stencil_span_per_dim[1] >= 2;
+        });
+}
+
+void set_cpu_loop_partition_never(StageScheduleSpec &st, const std::string &var) {
+    if (var.empty()) {
+        return;
+    }
+    for (LoopBinding &lb : st.bindings) {
+        if (lb.var == var) {
+            if (lb.annotation != LoopAnnotation::Vectorize) {
+                lb.partition = Partition::Never;
+            }
+            return;
+        }
+    }
+    st.bindings.push_back(LoopBinding{var, LoopAnnotation::Serial, false, Partition::Never});
+}
+
 struct CPURootVecSplit {
     std::string xo_var;
     std::string xi_var;
@@ -485,8 +526,9 @@ CPURootZSplit split_cpu_root_z_unroll(StageScheduleSpec &st,
 }
 
 // Orders inner vectorized/unrolled loops and outer parallelizable tile dimensions, then fuses
-// and parallelizes the outermost axes when stage work exceeds `gtune.min_parallel_work_ops`.
-void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
+// and parallelizes the outermost axes when stage work exceeds the hardware barrier payoff.
+void reorder_and_parallelize_cpu_root(FuncScheduleSpec &spec,
+                                      StageScheduleSpec &st,
                                       const FuncNode &node,
                                       const StageDimsInfo &dims,
                                       const CPUVectorDims &sel,
@@ -497,6 +539,7 @@ void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
                                       const CPURootSecSplit &ss,
                                       const CPURootYSplit &ys,
                                       const CPURootZSplit &zs,
+                                      const Target &target,
                                       const HardwareProfile &hw,
                                       const CPUCandidateConfig &cpu_cfg,
                                       const GrammarConfig &gtune,
@@ -600,8 +643,28 @@ void reorder_and_parallelize_cpu_root(StageScheduleSpec &st,
     }
 
     const int eff_threads = (std::max)(1, hw.core_topology.effective_threads());
+    const int64_t stage_work_ops = estimate_stage_work_ops(node, dims, st.stage_index);
+    const bool all_dims_constant = has_all_static_bounds(node);
+    bool hw_costs_parallel_payoff = false;
+    if (all_dims_constant && eff_threads > 1) {
+        TuningConfig model_tuning;
+        model_tuning.grammar = gtune;
+        const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+        hw_costs_parallel_payoff = hw_model.costs.parallel_payoff_positive(
+            eff_threads, stage_work_ops, (std::max)(int64_t{0}, node.estimated_root_bytes) * 2);
+    }
+    const bool static_below_payoff =
+        all_dims_constant &&
+        !hw_costs_parallel_payoff &&
+        stage_work_ops < gtune.min_parallel_work_ops &&
+        node.estimated_root_bytes < 65536;
+    if (static_below_payoff && is_directive_allowed(gtune, ScheduleDirective::NeverPartitionAll)) {
+        spec.never_partition_all = true;
+    }
     const bool worthwhile_parallel =
-        (eff_threads > 1) && (estimate_stage_work_ops(node, dims, st.stage_index) >= gtune.min_parallel_work_ops);
+        (eff_threads > 1) && !static_below_payoff &&
+        (stage_work_ops >= gtune.min_parallel_work_ops ||
+         (all_dims_constant && hw_costs_parallel_payoff));
     if (!worthwhile_parallel || outer_dims.empty()) {
         return;
     }
@@ -696,7 +759,23 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
         st, dims, sel, y_idx, want_transpose_l1, ss.do_inner_sec, ux, ys, eff_unroll_cap, cpu_cfg, used_vars);
 
     reorder_and_parallelize_cpu_root(
-        st, node, dims, sel, y_idx, want_transpose_l1, ux, vs, ss, ys, zs, hw, cpu_cfg, gtune, used_vars);
+        spec, st, node, dims, sel, y_idx, want_transpose_l1, ux, vs, ss, ys, zs,
+        target, hw, cpu_cfg, gtune, used_vars);
+
+    if (y_idx >= 0 && !spec.never_partition_all &&
+        is_directive_allowed(gtune, ScheduleDirective::Partition) &&
+        should_mark_outer_y_never_partition(node)) {
+        std::string eff_yo = ys.yo_var;
+        for (const FuseDirective &fd : st.fuses) {
+            if (fd.var1 == eff_yo || fd.var2 == eff_yo) {
+                eff_yo = fd.fused_var;
+            }
+        }
+        set_cpu_loop_partition_never(st, eff_yo);
+        if (!ys.yi_var.empty() && !want_transpose_l1) {
+            set_cpu_loop_partition_never(st, ys.yi_var);
+        }
+    }
 
     // Match internal 3D storage layout `(x, c, y)` to the inner-channel loop order `(x, c, y)` so
     // each row's channels are contiguous instead of striding across full image planes (avoiding
@@ -818,6 +897,20 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
                 continue;
             }
             st.reorder_vars.push_back(dims.pure_dims[i].var);
+        }
+    }
+
+    if (dims.pure_dims.size() >= 2 && !spec.never_partition_all &&
+        is_directive_allowed(gtune, ScheduleDirective::Partition) &&
+        should_mark_outer_y_never_partition(node)) {
+        const int y_idx = select_cpu_tile_y_dim(dims, sel);
+        if (y_idx >= 0) {
+            const std::string y_loop =
+                (y_idx == phase_y_idx && !py_outer.empty()) ? py_outer : dims.pure_dims[y_idx].var;
+            set_cpu_loop_partition_never(st, y_loop);
+            if (y_idx == phase_y_idx && !py_inner.empty()) {
+                set_cpu_loop_partition_never(st, py_inner);
+            }
         }
     }
 

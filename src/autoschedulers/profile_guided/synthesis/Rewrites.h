@@ -110,6 +110,49 @@ bool set_storage_layout(ScheduleTree &tree,
                         bool reset_storage_order = false,
                         bool clear_alignment = false);
 
+// Binds storage order, alignment, memory type, and extent/storage bounds onto `func_idx`.
+bool bind_storage(ScheduleTree &tree,
+                  int func_idx,
+                  const std::vector<std::string> &storage_order,
+                  const std::string &align_dim,
+                  int align_modulus = 0,
+                  bool reset_storage_order = false,
+                  bool clear_alignment = false,
+                  MemoryType mem_type = MemoryType::Auto,
+                  bool set_mem_type = false,
+                  const std::vector<BoundExtentSpec> &bound_extents = {},
+                  bool replace_bounds = false);
+
+// Pairs `func_idx` with `peer_func` at `var_name` via `.compute_with(...)`.
+bool fuse_siblings(ScheduleTree &tree,
+                   const FuncGraphInfo &dag,
+                   int func_idx,
+                   const std::string &peer_func,
+                   const std::string &var_name,
+                   LoopAlignStrategy align = LoopAlignStrategy::Auto);
+
+// Attaches or updates a `StagingSpec` (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`).
+bool apply_staging_spec(ScheduleTree &tree,
+                        const FuncGraphInfo &dag,
+                        int func_idx,
+                        StagingSpec spec,
+                        bool replace_matching = false);
+
+// Attaches or replaces `.specialize(...)` specs and guards on `func_idx` (honoring `ScheduleLock::Stages`).
+bool specialize_func(ScheduleTree &tree,
+                     int func_idx,
+                     const std::vector<DimSpecializationSpec> &dim_specs,
+                     const std::vector<ParamGuardSpec> &param_guards,
+                     const std::vector<StageSpecialization> &stage_specs,
+                     bool replace = true);
+
+// Replaces `func_idx`'s `FuncScheduleSpec` when none of `required_unlocked_mask` is locked.
+bool replace_func_spec(ScheduleTree &tree,
+                       const FuncGraphInfo &dag,
+                       int func_idx,
+                       FuncScheduleSpec new_spec,
+                       uint32_t required_unlocked_mask = ScheduleLock::None);
+
 // Updates one stage split's integer factor (honoring `ScheduleLock::Stages`, `SplitFactors`,
 //  and `Storage`), keeping `tile_x`/`tile_y` and `fold_storage` consistent.
 bool set_split_factor(ScheduleTree &tree,

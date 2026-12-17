@@ -1039,6 +1039,34 @@ bool AccessRelation::supports_sliding_along(int consumer_pure_dim) const {
     return found_dim;
 }
 
+bool AccessRelation::has_crossed_stride1() const {
+    if (dims.empty() || consumer_pure_dims < 2) {
+        return false;
+    }
+    const DimRelation &d0 = dims[0];
+    return (d0.kind == CoordKind::Affine || d0.kind == CoordKind::Monotone) &&
+           !d0.depends_on_rvar &&
+           d0.var_ordinal >= 1 &&
+           d0.var_ordinal < consumer_pure_dims;
+}
+
+double AccessRelation::reuse_ratio(const std::vector<int64_t> &consumer_box,
+                                   const std::vector<int64_t> &producer_box) const {
+    if (consumer_box.empty()) {
+        return 1.0;
+    }
+    int64_t consumer_points = 1;
+    for (int64_t ext : consumer_box) {
+        consumer_points = saturating_mul_i64(consumer_points, std::max<int64_t>(1, ext));
+    }
+    int64_t producer_points = 1;
+    for (int64_t ext : producer_box) {
+        producer_points = saturating_mul_i64(producer_points, std::max<int64_t>(1, ext));
+    }
+    return static_cast<double>(consumer_points) /
+           static_cast<double>(std::max<int64_t>(1, producer_points));
+}
+
 int64_t AccessRelation::evaluated_points_per_consumer_point(
     const std::vector<int64_t> &prod_extents) const {
     int64_t pts = 1;
@@ -1234,6 +1262,208 @@ BranchFoldTrait branch_fold_trait(const std::vector<std::string> &func_pure_args
     return bf;
 }
 
+// Extracts integer `scale` when `e == base + scale * rvar_name` with `base` completely
+// independent of `rvar_name` (and therefore free of any `Load`/`Call` varying with `rvar_name`).
+bool try_extract_affine_in_rvar(const Expr &e, const std::string &rvar_name, int64_t &scale_out) {
+    constexpr int64_t kMaxAffineScale = int64_t{1} << 20;
+    if (!e.defined() || rvar_name.empty()) {
+        return false;
+    }
+    const Type t = e.type();
+    if (t.is_handle() || (!t.is_int() && !t.is_uint()) || t.bits() < 32 || t.lanes() != 1) {
+        return false;
+    }
+    const std::set<std::string> rvar_singleton{rvar_name};
+    if (!expr_uses_any_var(e, rvar_singleton)) {
+        scale_out = 0;
+        return true;
+    }
+    if (const Variable *v = e.as<Variable>()) {
+        if (v->name == rvar_name && !v->param.defined()) {
+            scale_out = 1;
+            return true;
+        }
+        return false;
+    }
+    if (const Add *add = e.as<Add>()) {
+        int64_t sa = 0, sb = 0;
+        if (try_extract_affine_in_rvar(add->a, rvar_name, sa) &&
+            try_extract_affine_in_rvar(add->b, rvar_name, sb) &&
+            std::abs(sa + sb) <= kMaxAffineScale) {
+            scale_out = sa + sb;
+            return true;
+        }
+        return false;
+    }
+    if (const Sub *sub = e.as<Sub>()) {
+        int64_t sa = 0, sb = 0;
+        if (try_extract_affine_in_rvar(sub->a, rvar_name, sa) &&
+            try_extract_affine_in_rvar(sub->b, rvar_name, sb) &&
+            std::abs(sa - sb) <= kMaxAffineScale) {
+            scale_out = sa - sb;
+            return true;
+        }
+        return false;
+    }
+    if (const Mul *mul = e.as<Mul>()) {
+        int64_t sub_s = 0;
+        if (auto ca = as_const_int(mul->a);
+            ca && std::abs(*ca) <= kMaxAffineScale &&
+            try_extract_affine_in_rvar(mul->b, rvar_name, sub_s) &&
+            std::abs((*ca) * sub_s) <= kMaxAffineScale) {
+            scale_out = (*ca) * sub_s;
+            return true;
+        }
+        if (auto cb = as_const_int(mul->b);
+            cb && std::abs(*cb) <= kMaxAffineScale &&
+            try_extract_affine_in_rvar(mul->a, rvar_name, sub_s) &&
+            std::abs(sub_s * (*cb)) <= kMaxAffineScale) {
+            scale_out = sub_s * (*cb);
+            return true;
+        }
+        return false;
+    }
+    if (const Call *call = e.as<Call>()) {
+        int64_t sub_s = 0;
+        if (call->is_intrinsic(Call::shift_left) && call->args.size() == 2) {
+            if (auto sh = as_const_int(call->args[1]);
+                sh && *sh >= 0 && *sh <= 20 &&
+                try_extract_affine_in_rvar(call->args[0], rvar_name, sub_s) &&
+                std::abs(sub_s * (int64_t{1} << static_cast<int>(*sh))) <= kMaxAffineScale) {
+                scale_out = sub_s * (int64_t{1} << static_cast<int>(*sh));
+                return true;
+            }
+        }
+        return false;
+    }
+    if (const Let *let = e.as<Let>()) {
+        if (let->name == rvar_name) {
+            scale_out = 0;
+            return true;
+        }
+        if (!expr_uses_any_var(let->value, rvar_singleton)) {
+            return try_extract_affine_in_rvar(let->body, rvar_name, scale_out);
+        }
+        return false;
+    }
+    return false;
+}
+
+// Computes the bitmask of `def.schedule().rvars()` (`k < 32`) whose LHS writes are provably
+// pairwise disjoint (with no self-read race) when unmarked outer RVars are held serial.
+uint32_t compute_injective_rvar_mask(const std::string &func_name,
+                                     const Definition &def,
+                                     const CanonicalStage &canon,
+                                     const std::vector<SimpleCallSite> &calls,
+                                     bool has_seq_self_dep) {
+    if (has_seq_self_dep || canon.args.empty()) {
+        return 0;
+    }
+    const auto &sched_rvars = def.schedule().rvars();
+    const size_t n_rvars = std::min<size_t>(32, sched_rvars.size());
+    if (n_rvars == 0) {
+        return 0;
+    }
+
+    // Check per-LHS-dimension self-call safety: any self-read must match `canon.args[d]` so
+    // disjoint stores on dim `d` also imply disjoint self-reads.
+    std::vector<bool> dim_self_call_safe(canon.args.size(), true);
+    bool all_self_calls_point_local = true;
+    for (const SimpleCallSite &cs : calls) {
+        if (cs.call_type != Call::Halide || cs.name != func_name) {
+            continue;
+        }
+        if (cs.args.size() != canon.args.size()) {
+            all_self_calls_point_local = false;
+            std::fill(dim_self_call_safe.begin(), dim_self_call_safe.end(), false);
+            break;
+        }
+        for (size_t d = 0; d < canon.args.size(); ++d) {
+            if (!is_const_zero(simplify(cs.args[d] - canon.args[d]))) {
+                dim_self_call_safe[d] = false;
+                all_self_calls_point_local = false;
+            }
+        }
+    }
+
+    // (a) RVars already proven race-free by Halide (`DimType::PureRVar`).
+    uint32_t pure_rvar_mask = 0;
+    if (!def.schedule().allow_race_conditions() && all_self_calls_point_local) {
+        for (size_t k = 0; k < n_rvars; ++k) {
+            const std::string &rv_name = sched_rvars[k].var;
+            for (const Dim &dim : def.schedule().dims()) {
+                if (dim.var == rv_name && dim.dim_type == DimType::PureRVar) {
+                    pure_rvar_mask |= (uint32_t{1} << k);
+                    break;
+                }
+            }
+        }
+    }
+
+    // (b) Strictly-monotonic affine LHS ownership (`base + scale * rv_k`, `scale != 0`) across
+    // distinct LHS dimensions with triangular/diagonal independence among marked RVars.
+    std::vector<uint32_t> lhs_rvar_mask(canon.args.size(), 0);
+    std::vector<std::vector<bool>> affine_owner(n_rvars, std::vector<bool>(canon.args.size(), false));
+    for (size_t k = 0; k < n_rvars; ++k) {
+        const std::string &rv_name = sched_rvars[k].var;
+        const std::set<std::string> rv_singleton{rv_name};
+        for (size_t d = 0; d < canon.args.size(); ++d) {
+            if (expr_uses_any_var(canon.args[d], rv_singleton)) {
+                lhs_rvar_mask[d] |= (uint32_t{1} << k);
+            }
+            if (!dim_self_call_safe[d]) {
+                continue;
+            }
+            int64_t scale = 0;
+            if (try_extract_affine_in_rvar(canon.args[d], rv_name, scale) && scale != 0) {
+                affine_owner[k][d] = true;
+            }
+        }
+    }
+
+    auto is_valid_injective_mask = [&](uint32_t cand_mask) -> bool {
+        uint32_t resolved = pure_rvar_mask & cand_mask;
+        std::vector<bool> used_dim(canon.args.size(), false);
+        while (resolved != cand_mask) {
+            bool progress = false;
+            const uint32_t unresolved = cand_mask & ~resolved;
+            for (size_t k = 0; k < n_rvars; ++k) {
+                const uint32_t bit = uint32_t{1} << k;
+                if ((unresolved & bit) == 0) {
+                    continue;
+                }
+                for (size_t d = 0; d < canon.args.size(); ++d) {
+                    if (used_dim[d] || !affine_owner[k][d]) {
+                        continue;
+                    }
+                    if ((lhs_rvar_mask[d] & unresolved & ~bit) == 0) {
+                        used_dim[d] = true;
+                        resolved |= bit;
+                        progress = true;
+                        break;
+                    }
+                }
+            }
+            if (!progress) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    uint32_t mask = pure_rvar_mask;
+    for (size_t k = 0; k < n_rvars; ++k) {
+        const uint32_t bit = uint32_t{1} << k;
+        if ((mask & bit) != 0) {
+            continue;
+        }
+        if (is_valid_injective_mask(mask | bit)) {
+            mask |= bit;
+        }
+    }
+    return mask;
+}
+
 // Sets `alg.scan` when the update stage reads itself at a different RVar-dependent coordinate,
 // and `alg.scatter` when an LHS coordinate is data-dependent (or RVar-driven without a scan).
 void scan_and_scatter_traits(const std::string &func_name,
@@ -1269,14 +1499,6 @@ void scan_and_scatter_traits(const std::string &func_name,
         }
     }
 
-    bool any_impure_rvar = false;
-    for (const Dim &d : def.schedule().dims()) {
-        if (d.dim_type == DimType::ImpureRVar) {
-            any_impure_rvar = true;
-            break;
-        }
-    }
-
     std::vector<int> pure_lhs_dims;
     bool has_scattered_lhs_dim = false;
     Scope<int> empty_scope;
@@ -1293,7 +1515,7 @@ void scan_and_scatter_traits(const std::string &func_name,
             continue;
         }
         if (expr_has_data_load(canon.args[d], empty_scope) ||
-            (!has_seq_self_dep && any_impure_rvar && expr_uses_any_var(canon.args[d], rvar_set))) {
+            (!has_seq_self_dep && expr_uses_any_var(canon.args[d], rvar_set))) {
             has_scattered_lhs_dim = true;
         }
     }
@@ -1303,6 +1525,8 @@ void scan_and_scatter_traits(const std::string &func_name,
         sc.pure_tileable_dims = std::move(pure_lhs_dims);
         sc.associative = assoc.associative();
         sc.commutative = assoc.commutative();
+        sc.injective_rvar_mask =
+            compute_injective_rvar_mask(func_name, def, canon, calls, has_seq_self_dep);
         alg.scatter = std::move(sc);
     }
     if (has_seq_self_dep) {

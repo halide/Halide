@@ -12,6 +12,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -21,6 +22,14 @@ namespace Halide {
 namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
+
+// Stratified vertical decision stages expanded top-down (`Topology -> Residency -> Mapping -> Envelope`).
+enum class DecisionStage : uint8_t {
+    Topology = 0,
+    Residency = 1,
+    Mapping = 2,
+    Envelope = 3,
+};
 
 // Trigger bitmask declaring which search phases and bottleneck symptoms a tactic responds to.
 namespace TacticTrigger {
@@ -75,6 +84,8 @@ struct TacticContext {
     uint32_t active_triggers = TacticTrigger::SeedAll;
     // Shared analytical estimate of `base_tree` populated by Stage 1 (`Estimate`).
     const ScheduleEstimate *estimate = nullptr;
+    // Optional sink for counterfactual gate-skip notes emitted via `DecisionCursor::skip`.
+    DecisionLog *missed_log = nullptr;
 
     bool wants_seed() const {
         const bool has_phase = (active_triggers & TacticTrigger::PhaseMask) != 0u;
@@ -83,6 +94,14 @@ struct TacticContext {
     }
     bool wants_cegar() const {
         return (active_triggers & TacticTrigger::CegarPhase) != 0u;
+    }
+    bool matches_triggers(uint32_t tactic_triggers) const {
+        if ((tactic_triggers & active_triggers) == 0u) {
+            return false;
+        }
+        const uint32_t req_phase = active_triggers & TacticTrigger::PhaseMask;
+        const uint32_t t_phase = tactic_triggers & TacticTrigger::PhaseMask;
+        return req_phase == 0u || t_phase == 0u || (t_phase & req_phase) != 0u;
     }
 
     TacticContext with_telemetry(const std::map<std::string, FuncProfileMetrics> *t) const {
@@ -105,6 +124,11 @@ struct TacticContext {
         c.target_subgraph_id = sg_id;
         return c;
     }
+    TacticContext with_missed_log(DecisionLog *log_ptr) const {
+        TacticContext c = *this;
+        c.missed_log = log_ptr;
+        return c;
+    }
 };
 
 struct ScheduleMove {
@@ -116,6 +140,7 @@ struct ScheduleMove {
     std::set<std::string> mutated_funcs;
     std::string rationale;
     uint32_t domains_mask = 0;
+    DecisionStage stage = DecisionStage::Topology;
 };
 
 // A scheduling tactic: a named, stateless set of functions dispatched by `TacticRegistry`
@@ -137,6 +162,8 @@ struct TacticDef {
     // but its algebra/cost trigger looks compelling, returns a short check note (without the
     // "Check: " prefix); otherwise empty.
     std::string (*diagnose_missed)(const ExplainContext &ctx, int func_idx) = nullptr;
+    // Stratified decision stage (`Topology`, `Residency`, `Mapping`, `Envelope`).
+    DecisionStage stage = DecisionStage::Topology;
 };
 
 class TacticRegistry {
@@ -150,31 +177,30 @@ public:
     }
 
     // Proposes raw, un-legalized `ScheduleMove`s across matching registered tactics.
-    //
-    // What it does: Runs Stages 1–3 (`Estimate -> Propose -> Synthesize`) without legalization or
-    //   deduplication (primarily used by unit tests and diagnostic inspection).
-    // How it does it: Computes one `ScheduleEstimate`, invokes `make_proposals` on each tactic
-    //   matching `trigger_mask`, and materializes each `Proposal` via `synthesize_proposal`.
-    // Results: Returns raw `ScheduleMove`s in registration order.
-    std::vector<ScheduleMove> propose_raw_moves(const TacticContext &ctx,
-                                                const ScheduleTree &base_tree,
-                                                uint32_t trigger_mask = TacticTrigger::SeedAll) const;
+    std::vector<ScheduleMove> propose_raw_moves(
+        const TacticContext &ctx,
+        const ScheduleTree &base_tree,
+        uint32_t trigger_mask = TacticTrigger::SeedAll,
+        std::optional<DecisionStage> stage_filter = std::nullopt) const;
 
-    // Proposes legal, deduplicated, priority-ranked `ScheduleMove`s across matching tactics.
-    //
-    // What it does: Executes the full `Estimate -> Propose -> Synthesize -> Constrain` pipeline.
-    // How it does it: Delegates to `proposals/Proposals::run_tactic_pipeline` using `trigger_mask`
-    //   to filter tactics by phase (`Seed`/`GroupMerge`/`CegarPhase`) and bottleneck symptoms.
-    // Results: Returns legalized, hash-deduplicated `ScheduleMove`s sorted ascending by
-    //   `estimated_delta_ns` (most negative = highest priority first).
-    std::vector<ScheduleMove> propose_legal_moves(const TacticContext &ctx,
-                                                  const ScheduleTree &base_tree,
-                                                  uint32_t trigger_mask = TacticTrigger::SeedAll) const;
+    // Proposes legal, deduplicated, analytical-delta-ranked `ScheduleMove`s across matching tactics.
+    std::vector<ScheduleMove> propose_legal_moves(
+        const TacticContext &ctx,
+        const ScheduleTree &base_tree,
+        uint32_t trigger_mask = TacticTrigger::SeedAll,
+        std::optional<DecisionStage> stage_filter = std::nullopt) const;
 
-    // Returns the process-wide default registry containing all 10 orthogonal tactics in
-    // canonical registration order (`FuseSubgraph`, `PlaceFunc`, `SplitConsumers`,
-    // `SchedulePyramid`, `TileReduction`, `ParallelizeReduction`, `StageOperand`, `TuneLoops`,
-    // `ReorderStorage`, `TuneExecution`), routed by `trigger_mask` and queried by `Explainer`.
+    // Proposes legal moves restricted to a single `DecisionStage`.
+    std::vector<ScheduleMove> propose_stage_moves(
+        const TacticContext &ctx,
+        const ScheduleTree &base_tree,
+        DecisionStage stage,
+        uint32_t trigger_mask = TacticTrigger::SeedAll) const {
+        return propose_legal_moves(ctx, base_tree, trigger_mask, stage);
+    }
+
+    // Returns the process-wide default registry containing the 4 stratified hierarchical decision
+    // trees (`TopologyTree`, `ResidencyTree`, `MappingTree`, `EnvelopeTree`).
     static const TacticRegistry &default_registry();
 
 private:

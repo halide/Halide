@@ -1,9 +1,9 @@
 #ifndef HALIDE_PROFILE_GUIDED_TACTICS_BEAM_SEARCH_H
 #define HALIDE_PROFILE_GUIDED_TACTICS_BEAM_SEARCH_H
 
-// Analytical multi-step tactic chaining: composes small orthogonal tactics from `TacticRegistry`
-// up to depth `max_depth` using the fast `ScheduleState` oracle (zero LLVM compiles), so deep
-// multi-step schedules emerge from simple tactics rather than monolithic recipes.
+// Stage-stratified analytical tactic beam search (`Topology -> Residency -> Mapping -> Envelope`):
+// expands canonical seeds top-down across `DecisionStage`s and chains multi-stage refinements
+// using the fast `ScheduleState` / `ScheduleEstimate` oracle (zero LLVM compiles).
 
 #include "tactics/Tactics.h"
 

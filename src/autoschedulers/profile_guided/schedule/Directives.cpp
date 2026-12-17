@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Halide {
@@ -58,35 +59,42 @@ TargetDirectiveRegistry::TargetDirectiveRegistry() {
             return !caps.is_gpu && caps.find_unit("arm_sme2_streaming") != nullptr;
         },
         /*apply_func=*/nullptr,
-        [](Stage &stage, const TargetDirective &td, const Target &target) {
+        [](Stage &stage,
+           const TargetDirective &td,
+           const Target &target,
+           int target_handle,
+           int stage_index,
+           ScheduleExecutionLog *exec_log) {
             if (td.var_name.empty() || target.has_gpu_feature() ||
                 !target.has_feature(Target::SME2) || target.sme_streaming_vector_bits() <= 0) {
                 return;
             }
             if (td.var_name == "__outermost") {
                 stage.sme_streaming(Var::outermost());
+                if (exec_log != nullptr && target_handle >= 0) {
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::StageAndGuard;
+                    op.kind = ScheduleOpKind::SMEStreaming;
+                    op.target_handle = target_handle;
+                    op.stage_index = stage_index;
+                    op.op = "SMEStreaming";
+                    op.detail = "__outermost";
+                    exec_log->push(std::move(op));
+                }
             } else if (const Dim *sd = find_stage_dim_entry(stage, td.var_name)) {
                 stage.sme_streaming(sd->is_rvar() ? VarOrRVar(RVar(td.var_name)) : VarOrRVar(Var(td.var_name)));
+                if (exec_log != nullptr && target_handle >= 0) {
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::StageAndGuard;
+                    op.kind = ScheduleOpKind::SMEStreaming;
+                    op.target_handle = target_handle;
+                    op.stage_index = stage_index;
+                    op.vars.push_back(LoggedVarRef::named(td.var_name, sd->is_rvar()));
+                    op.op = "SMEStreaming";
+                    op.detail = td.var_name;
+                    exec_log->push(std::move(op));
+                }
             }
-        },
-        /*emit_func_cpp=*/nullptr,
-        [](const TargetDirective &td,
-           const StageDirectiveEmitContext &ctx,
-           std::vector<std::string> &chain_out) {
-            if (td.var_name.empty() || ctx.target.has_gpu_feature() ||
-                !ctx.target.has_feature(Target::SME2) || ctx.target.sme_streaming_vector_bits() <= 0) {
-                return false;
-            }
-            if (td.var_name == "__outermost") {
-                chain_out.emplace_back(".sme_streaming()");
-                return true;
-            }
-            const auto [found, is_rvar] = ctx.lookup_dim(td.var_name);
-            if (!found) {
-                return false;
-            }
-            chain_out.push_back(".sme_streaming(" + ctx.var_ref(td.var_name, is_rvar) + ")");
-            return true;
         },
         /*explain_func=*/nullptr,
         [](const TargetDirective &td, const DirectiveExplainContext &ctx) -> std::string {
@@ -118,21 +126,28 @@ TargetDirectiveRegistry::TargetDirectiveRegistry() {
         [](const TargetDirective &td, bool, const HardwareCapabilities &caps) {
             return caps.supports_cuda_max_registers && td.int_value > 0;
         },
-        [](Func &f, const TargetDirective &td, bool, const Target &target) {
+        [](Func &f,
+           const TargetDirective &td,
+           bool,
+           const Target &target,
+           int func_handle,
+           ScheduleExecutionLog *exec_log) {
             if (td.int_value > 0 && target.has_feature(Target::CUDA)) {
                 f.gpu_max_registers(DeviceAPI::CUDA, td.int_value);
+                if (exec_log != nullptr && func_handle >= 0) {
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::StageAndGuard;
+                    op.kind = ScheduleOpKind::GPUMaxRegisters;
+                    op.func_name = f.name();
+                    op.target_handle = func_handle;
+                    op.stage_index = -1;
+                    op.int_val = td.int_value;
+                    op.op = "CUDAMaxRegisters";
+                    exec_log->push(std::move(op));
+                }
             }
         },
         /*apply_stage=*/nullptr,
-        [](const TargetDirective &td,
-           const FuncDirectiveEmitContext &ctx,
-           std::vector<std::string> &chain_out) {
-            if (td.int_value > 0 && ctx.target.has_feature(Target::CUDA)) {
-                chain_out.push_back(".gpu_max_registers(::Halide::DeviceAPI::CUDA, " +
-                                    std::to_string(td.int_value) + ")");
-            }
-        },
-        /*emit_stage_cpp=*/nullptr,
         [](const TargetDirective &td, const DirectiveExplainContext &ctx) -> std::string {
             if (td.int_value > 0 && ctx.target.has_feature(Target::CUDA)) {
                 return "Capped at " + std::to_string(td.int_value) +
@@ -154,20 +169,28 @@ TargetDirectiveRegistry::TargetDirectiveRegistry() {
         [](const TargetDirective &, bool is_output, const HardwareCapabilities &) {
             return !is_output;
         },
-        [](Func &f, const TargetDirective &, bool is_output, const Target &) {
+        [](Func &f,
+           const TargetDirective &,
+           bool is_output,
+           const Target &,
+           int func_handle,
+           ScheduleExecutionLog *exec_log) {
             if (!is_output) {
                 f.store_in(MemoryType::Tile);
+                if (exec_log != nullptr && func_handle >= 0) {
+                    RecordedScheduleOp op;
+                    op.pass = ScheduleOpPass::StageAndGuard;
+                    op.kind = ScheduleOpKind::StoreIn;
+                    op.func_name = f.name();
+                    op.target_handle = func_handle;
+                    op.stage_index = -1;
+                    op.mem_type = MemoryType::Tile;
+                    op.op = "StoreInTile";
+                    exec_log->push(std::move(op));
+                }
             }
         },
         /*apply_stage=*/nullptr,
-        [](const TargetDirective &,
-           const FuncDirectiveEmitContext &ctx,
-           std::vector<std::string> &chain_out) {
-            if (!ctx.is_output) {
-                chain_out.emplace_back(".store_in(MemoryType::Tile)");
-            }
-        },
-        /*emit_stage_cpp=*/nullptr,
         // MemoryType::Tile phrase is emitted via `effective_memory_type` so it never duplicates.
         /*explain_func=*/nullptr,
         /*explain_stage=*/nullptr,
@@ -185,30 +208,46 @@ TargetDirectiveRegistry::TargetDirectiveRegistry() {
         [](const TargetDirective &td, bool is_output, const HardwareCapabilities &) {
             return !is_output && !td.var_name.empty() && td.int_value >= 2;
         },
-        [](Func &f, const TargetDirective &td, bool is_output, const Target &) {
+        [](Func &f,
+           const TargetDirective &td,
+           bool is_output,
+           const Target &,
+           int func_handle,
+           ScheduleExecutionLog *exec_log) {
             if (!is_output && !td.var_name.empty() && td.int_value >= 2 &&
                 f.args().size() >= 2 && func_has_storage_dim(f, td.var_name)) {
                 Var pg_sko("pg_sko"), pg_ski("pg_ski");
                 f.split_storage(Var(td.var_name), pg_sko, pg_ski, td.int_value)
                     .reorder_storage(pg_ski, f.args()[0], pg_sko);
+                if (exec_log != nullptr && func_handle >= 0) {
+                    RecordedScheduleOp sp_op;
+                    sp_op.pass = ScheduleOpPass::StageAndGuard;
+                    sp_op.kind = ScheduleOpKind::SplitStorage;
+                    sp_op.func_name = f.name();
+                    sp_op.target_handle = func_handle;
+                    sp_op.stage_index = -1;
+                    sp_op.vars = {LoggedVarRef::named(td.var_name, false),
+                                  LoggedVarRef::named("pg_sko", false),
+                                  LoggedVarRef::named("pg_ski", false)};
+                    sp_op.int_val = td.int_value;
+                    sp_op.op = "VNNISplitStorage";
+                    exec_log->push(std::move(sp_op));
+
+                    RecordedScheduleOp ro_op;
+                    ro_op.pass = ScheduleOpPass::StageAndGuard;
+                    ro_op.kind = ScheduleOpKind::ReorderStorage;
+                    ro_op.func_name = f.name();
+                    ro_op.target_handle = func_handle;
+                    ro_op.stage_index = -1;
+                    ro_op.vars = {LoggedVarRef::named("pg_ski", false),
+                                  LoggedVarRef::named(f.args()[0].name(), false),
+                                  LoggedVarRef::named("pg_sko", false)};
+                    ro_op.op = "reorder_storage";
+                    exec_log->push(std::move(ro_op));
+                }
             }
         },
         /*apply_stage=*/nullptr,
-        [](const TargetDirective &td,
-           const FuncDirectiveEmitContext &ctx,
-           std::vector<std::string> &chain_out) {
-            if (!ctx.is_output && !td.var_name.empty() && td.int_value >= 2 &&
-                ctx.pure_args.size() >= 2 && ctx.has_storage_dim(td.var_name)) {
-                const std::string sko = ctx.var_ref("pg_sko", false);
-                const std::string ski = ctx.var_ref("pg_ski", false);
-                const std::string k_ref = ctx.var_ref(td.var_name, false);
-                const std::string x_ref = ctx.var_ref(ctx.pure_args[0], false);
-                chain_out.push_back(".split_storage(" + k_ref + ", " + sko + ", " + ski + ", " +
-                                    std::to_string(td.int_value) + ")");
-                chain_out.push_back(".reorder_storage(" + ski + ", " + x_ref + ", " + sko + ")");
-            }
-        },
-        /*emit_stage_cpp=*/nullptr,
         [](const TargetDirective &td, const DirectiveExplainContext &ctx) -> std::string {
             if (td.int_value >= 2 && !td.var_name.empty() && !ctx.node.is_output &&
                 ctx.storage_args.size() >= 2 && storage_args_contain(ctx.storage_args, td.var_name)) {
@@ -253,48 +292,29 @@ bool TargetDirectiveRegistry::is_profiler_incompatible(const TargetDirective &td
 void TargetDirectiveRegistry::apply_func_directives(Func &f,
                                                     const FuncScheduleSpec &spec,
                                                     bool is_output,
-                                                    const Target &target) const {
+                                                    const Target &target,
+                                                    int func_handle,
+                                                    ScheduleExecutionLog *exec_log) const {
     for (const TargetDirective &td : spec.target_directives) {
         const TargetDirectiveHandler *h = find(td.kind);
         if (h != nullptr && h->apply_func) {
-            h->apply_func(f, td, is_output, target);
+            h->apply_func(f, td, is_output, target, func_handle, exec_log);
         }
     }
 }
 
 void TargetDirectiveRegistry::apply_stage_directives(Stage &stage,
                                                      const StageScheduleSpec &st,
-                                                     const Target &target) const {
+                                                     const Target &target,
+                                                     int target_handle,
+                                                     int stage_index,
+                                                     ScheduleExecutionLog *exec_log) const {
     for (const TargetDirective &td : st.target_directives) {
         const TargetDirectiveHandler *h = find(td.kind);
         if (h != nullptr && h->apply_stage) {
-            h->apply_stage(stage, td, target);
+            h->apply_stage(stage, td, target, target_handle, stage_index, exec_log);
         }
     }
-}
-
-void TargetDirectiveRegistry::emit_func_directives_cpp(const FuncScheduleSpec &spec,
-                                                       const FuncDirectiveEmitContext &ctx,
-                                                       std::vector<std::string> &chain_out) const {
-    for (const TargetDirective &td : spec.target_directives) {
-        const TargetDirectiveHandler *h = find(td.kind);
-        if (h != nullptr && h->emit_func_cpp) {
-            h->emit_func_cpp(td, ctx, chain_out);
-        }
-    }
-}
-
-bool TargetDirectiveRegistry::emit_stage_directives_cpp(const StageScheduleSpec &st,
-                                                        const StageDirectiveEmitContext &ctx,
-                                                        std::vector<std::string> &chain_out) const {
-    bool emitted_any = false;
-    for (const TargetDirective &td : st.target_directives) {
-        const TargetDirectiveHandler *h = find(td.kind);
-        if (h != nullptr && h->emit_stage_cpp && h->emit_stage_cpp(td, ctx, chain_out)) {
-            emitted_any = true;
-        }
-    }
-    return emitted_any;
 }
 
 void TargetDirectiveRegistry::explain_func_directives(const DirectiveExplainContext &ctx,

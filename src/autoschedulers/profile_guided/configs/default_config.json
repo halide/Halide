@@ -60,6 +60,7 @@
     "enable_narrow_simd_widening": true,
     "enable_cpu_async": true,
     "enable_gpu_shared_async": true,
+    "enable_polymorphic_envelopes": true,
     "cpu_prefetch_offset": 2,
     "gpu_max_registers_candidates": [
       32,
@@ -150,18 +151,6 @@
     "gpu_isolated_sync_batch_max_sec": 0.002
   },
   "tactics": {
-    "slice_pyramid_hoist_priority": -500000,
-    "invert_broadcast_priority": -400000,
-    "matrix_tile_priority": -400000,
-    "gather_split_cone_priority": -200000,
-    "scatter_privatization_priority": -150000,
-    "gather_inline_priority": -100000,
-    "sme_streaming_priority": -100000,
-    "soft_cut_inline_priority": -100000,
-    "soft_cut_clone_priority": -80000,
-    "sibling_fusion_priority": -20000,
-    "guard_synthesis_priority": -15000,
-    "local_rewrite_priority": -10000,
     "max_merge_producers": 8,
     "max_lca_outward_steps": 3,
     "max_lca_inward_steps": 2,
@@ -215,6 +204,7 @@
     "inline_max_realized_siblings": 4,
     "pyramid_hoist_vec_mult": 2,
     "pyramid_hoist_unroll_y": 2,
-    "pyramid_graft_max_seeds": 2
+    "pyramid_graft_max_seeds": 2,
+    "max_output_compute_with_peers": 4
   }
 }

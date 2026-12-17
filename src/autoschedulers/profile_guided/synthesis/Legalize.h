@@ -17,6 +17,11 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
                                     const FuncGraphInfo &dag,
                                     const TraceReport *trace,
                                     const Subgraph &sg);
+void try_apply_sibling_compute_with(ScheduleTree &tree,
+                                    const FuncGraphInfo &dag,
+                                    const TraceReport *trace,
+                                    const Subgraph &sg,
+                                    int max_output_peers);
 
 // Builds a guaranteed-legal standalone ComputeRoot schedule for a single FuncNode.
 FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
@@ -34,7 +39,8 @@ void legalize_schedule(ScheduleTree &tree,
                        const TraceReport *trace,
                        const Target &target,
                        const HardwareProfile &hw,
-                       const TuningConfig &tuning = TuningConfig{});
+                       const TuningConfig &tuning = TuningConfig{},
+                       const std::set<std::string> *dirty_funcs = nullptr);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

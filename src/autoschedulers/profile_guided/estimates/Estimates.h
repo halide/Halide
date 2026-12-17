@@ -16,6 +16,7 @@
 #include "hardware/Model.h"
 #include "runner/Runner.h"
 #include "schedule/Schedule.h"
+#include "schedule/Simulation.h"
 
 #include <cstdint>
 #include <map>
@@ -36,11 +37,11 @@ struct FuncEstimate {
     bool realized = false;
 
     // Footprint & parallelism
-    uint64_t tile_x = 1;          // Effective tile width in elements along dim 0 (x).
-    uint64_t tile_y = 1;          // Effective tile height in elements along dim 1 (y).
-    uint64_t alloc_bytes = 0;     // Estimated buffer allocation size in bytes at the store site.
-    uint64_t active_l1_bytes = 0; // Active working-set bytes resident in L1D / GPUShared per tile.
-    uint64_t parallel_trips = 1;  // Total parallel tasks (CPU threads) or GPU threadblocks launched.
+    uint64_t tile_x = 1;           // Effective tile width in elements along dim 0 (x).
+    uint64_t tile_y = 1;           // Effective tile height in elements along dim 1 (y).
+    uint64_t alloc_bytes = 0;      // Estimated buffer allocation size in bytes at the store site.
+    uint64_t active_l1_bytes = 0;  // Active working-set bytes resident in L1D / GPUShared per tile.
+    uint64_t parallel_trips = 1;   // Total parallel tasks (CPU threads) or GPU threadblocks launched.
 
     // Occupancy
     // GPU threads per cooperative thread array (CTA = CUDA block / Metal threadgroup); 1 on CPU.
@@ -88,11 +89,12 @@ struct FuncEstimate {
 };
 
 struct ScheduleEstimate {
-    std::vector<FuncEstimate> funcs;  // Per-Func estimates indexed by `FuncNode::topo_index`.
-    double total_est_ns = 0.0;        // Sum of `est_ns` across realized Funcs in scope.
-    double avg_occupancy = 1.0;       // Latency-weighted mean occupancy across realized root Funcs.
-    double avg_efficiency = 1.0;      // Latency-weighted mean `combined_efficiency` across realized root Funcs.
-    double total_compile_cost = 0.0;  // Sum of `compile_cost` across realized Funcs in scope.
+    std::vector<FuncEstimate> funcs;    // Per-Func estimates indexed by `FuncNode::topo_index`.
+    ScheduleSimulation simulation;      // Cached loop, box-footprint, and liveness simulation for `tree`.
+    double total_est_ns = 0.0;          // Sum of `est_ns` across realized Funcs in scope.
+    double avg_occupancy = 1.0;         // Latency-weighted mean occupancy across realized root Funcs.
+    double avg_efficiency = 1.0;        // Latency-weighted mean `combined_efficiency` across realized root Funcs.
+    double total_compile_cost = 0.0;    // Sum of `compile_cost` across realized Funcs in scope.
     std::vector<int> bottleneck_order;  // Realized Func indices sorted descending by `est_ns`.
 
     const FuncEstimate *find(int func_idx) const {

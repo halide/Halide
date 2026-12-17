@@ -34,15 +34,11 @@ add_library(
     estimates/Roofline.cpp
     hardware/Calibration.cpp
     proposals/Builders.cpp
-    proposals/ExecutionProposals.cpp
-    proposals/FusionProposals.cpp
-    proposals/LoopProposals.cpp
-    proposals/PlacementProposals.cpp
+    proposals/EnvelopeProposals.cpp
+    proposals/MappingProposals.cpp
     proposals/Proposals.cpp
-    proposals/PyramidProposals.cpp
-    proposals/ReductionProposals.cpp
-    proposals/SplitProposals.cpp
-    proposals/StagingProposals.cpp
+    proposals/ResidencyProposals.cpp
+    proposals/TopologyProposals.cpp
     runner/Dispatch.cpp
     runner/RemoteHook.cpp
     runner/WorkerPool.cpp
@@ -69,18 +65,12 @@ add_library(
     synthesis/TilingCPU.cpp
     synthesis/TilingGPU.cpp
     tactics/BeamSearch.cpp
-    tactics/FuseSubgraph.cpp
-    tactics/ParallelizeReduction.cpp
-    tactics/PlaceFunc.cpp
-    tactics/ReorderStorage.cpp
-    tactics/SchedulePyramid.cpp
-    tactics/SplitConsumers.cpp
-    tactics/StageOperand.cpp
+    tactics/EnvelopeTree.cpp
+    tactics/MappingTree.cpp
+    tactics/ResidencyTree.cpp
     tactics/TacticSupport.cpp
     tactics/Tactics.cpp
-    tactics/TileReduction.cpp
-    tactics/TuneExecution.cpp
-    tactics/TuneLoops.cpp
+    tactics/TopologyTree.cpp
     util/Sha256.cpp
 )
 

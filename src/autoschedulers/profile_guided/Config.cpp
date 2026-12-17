@@ -56,7 +56,6 @@ const char *surrogate_mode_to_string(SurrogateMode mode) {
 // Validation rules attached to each field; they select the JSON reader in `FieldReader`.
 struct Positive {};       // finite number > 0
 struct NonNegative {};    // finite number >= 0
-struct Finite {};         // any finite number (including negative priorities)
 struct DirectiveList {};  // "all" or array of valid ScheduleDirective names
 struct IntRange {
     int min_val;
@@ -129,6 +128,7 @@ void visit(GrammarConfig &c, V &&v) {
     v("enable_narrow_simd_widening", c.enable_narrow_simd_widening);
     v("enable_cpu_async", c.enable_cpu_async);
     v("enable_gpu_shared_async", c.enable_gpu_shared_async);
+    v("enable_polymorphic_envelopes", c.enable_polymorphic_envelopes);
     v("cpu_prefetch_offset", c.cpu_prefetch_offset, 0);
     v("gpu_max_registers_candidates", c.gpu_max_registers_candidates, IntRange{16, 255});
     v("allowed_directives", c.allowed_directives, DirectiveList{});
@@ -217,18 +217,6 @@ void visit(SearchConfig &c, V &&v) {
 
 template<typename V>
 void visit(TacticsConfig &c, V &&v) {
-    v("slice_pyramid_hoist_priority", c.slice_pyramid_hoist_priority, Finite{});
-    v("invert_broadcast_priority", c.invert_broadcast_priority, Finite{});
-    v("matrix_tile_priority", c.matrix_tile_priority, Finite{});
-    v("gather_split_cone_priority", c.gather_split_cone_priority, Finite{});
-    v("scatter_privatization_priority", c.scatter_privatization_priority, Finite{});
-    v("gather_inline_priority", c.gather_inline_priority, Finite{});
-    v("sme_streaming_priority", c.sme_streaming_priority, Finite{});
-    v("soft_cut_inline_priority", c.soft_cut_inline_priority, Finite{});
-    v("soft_cut_clone_priority", c.soft_cut_clone_priority, Finite{});
-    v("sibling_fusion_priority", c.sibling_fusion_priority, Finite{});
-    v("guard_synthesis_priority", c.guard_synthesis_priority, Finite{});
-    v("local_rewrite_priority", c.local_rewrite_priority, Finite{});
     v("max_merge_producers", c.max_merge_producers, 1);
     v("max_lca_outward_steps", c.max_lca_outward_steps, 0);
     v("max_lca_inward_steps", c.max_lca_inward_steps, 0);
@@ -283,6 +271,7 @@ void visit(TacticsConfig &c, V &&v) {
     v("pyramid_hoist_vec_mult", c.pyramid_hoist_vec_mult, 1);
     v("pyramid_hoist_unroll_y", c.pyramid_hoist_unroll_y, 1);
     v("pyramid_graft_max_seeds", c.pyramid_graft_max_seeds, 1);
+    v("max_output_compute_with_peers", c.max_output_compute_with_peers, 0);
 }
 
 // Calls `f(name, section)` for each top-level section in canonical order.
@@ -311,16 +300,6 @@ struct FieldReader {
     }
     void operator()(const char *key, double &f, NonNegative) const {
         json_read_nonneg_double(obj, section, key, &f, kLabel);
-    }
-    void operator()(const char *key, double &f, Finite) const {
-        auto it = obj.find(key);
-        if (it == obj.end()) {
-            return;
-        }
-        user_assert(it->second.type == JsonType::Number && std::isfinite(it->second.num_val))
-            << "ProfileGuided: expected finite number for '" << section << "." << key
-            << "' in " << kLabel << "\n";
-        f = it->second.num_val;
     }
     void operator()(const char *key, std::vector<std::string> &f, DirectiveList) const {
         auto it = obj.find(key);

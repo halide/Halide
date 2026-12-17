@@ -1007,15 +1007,29 @@ void apply_gpu_api_defaults(const Target &t, HardwareProfile &hw) {
 
     if (t.has_feature(Target::CUDA)) {
         apply_gpu_preset(cuda_gpu_preset(t), hw);
+        hw.gpu.supports_fp64 = true;
+        hw.gpu.supports_int64 = true;
     } else if (t.has_feature(Target::Metal)) {
         apply_gpu_preset(metal_gpu_preset(t), hw);
         hw.gpu.unified_memory = (t.arch == Target::ARM);
+        hw.gpu.supports_fp64 = false;
+        hw.gpu.supports_int64 = true;
     } else {
         for (const PortableGpuPreset &p : kPortableGpuPresets) {
             if (t.has_feature(p.api)) {
                 apply_gpu_preset(p.preset, hw);
                 break;
             }
+        }
+        if (t.has_feature(Target::OpenCL)) {
+            hw.gpu.supports_fp64 = t.has_feature(Target::CLDoubles);
+            hw.gpu.supports_int64 = true;
+        } else if (t.has_feature(Target::Vulkan)) {
+            hw.gpu.supports_fp64 = t.has_feature(Target::VulkanFloat64);
+            hw.gpu.supports_int64 = t.has_feature(Target::VulkanInt64);
+        } else {
+            hw.gpu.supports_fp64 = false;
+            hw.gpu.supports_int64 = false;
         }
     }
 
@@ -1636,6 +1650,8 @@ void parse_gpu_info_json(const std::map<std::string, JsonValue> &gpu, GPUInfo *o
     json_read_int(gpu, "gpu", "shared_bank_width_bytes", 1, &out->shared_bank_width_bytes, kLabel);
     json_read_bool(gpu, "gpu", "unified_memory", &out->unified_memory, kLabel);
     json_read_bool(gpu, "gpu", "dynamic_caching", &out->dynamic_caching, kLabel);
+    json_read_bool(gpu, "gpu", "supports_fp64", &out->supports_fp64, kLabel);
+    json_read_bool(gpu, "gpu", "supports_int64", &out->supports_int64, kLabel);
 }
 
 }  // namespace
@@ -1805,6 +1821,12 @@ std::string HardwareProfile::to_json() const {
     }
     if (gpu.dynamic_caching) {
         w.field("dynamic_caching", true);
+    }
+    if (gpu.supports_fp64) {
+        w.field("supports_fp64", true);
+    }
+    if (gpu.supports_int64) {
+        w.field("supports_int64", true);
     }
     w.end_object();
 

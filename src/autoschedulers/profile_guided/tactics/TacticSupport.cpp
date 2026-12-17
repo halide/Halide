@@ -23,7 +23,8 @@ void emit_move(std::vector<ScheduleMove> &out,
                std::set<std::string> mutated_funcs,
                double delta_ns,
                std::string rationale,
-               uint32_t domains_mask) {
+               uint32_t domains_mask,
+               DecisionStage stage) {
     if (!rationale.empty()) {
         auto stamp = [&](const std::string &fname) {
             if (FuncScheduleSpec *fs = cand.find_func(fname)) {
@@ -41,7 +42,7 @@ void emit_move(std::vector<ScheduleMove> &out,
     }
     out.push_back(ScheduleMove{std::move(tactic_name), target_func, std::move(cand), delta_ns,
                                subgraph_id, std::move(mutated_funcs), std::move(rationale),
-                               domains_mask});
+                               domains_mask, stage});
 }
 
 std::vector<int> root_host_indices(const FuncGraphInfo &dag, const ScheduleTree &tree) {
@@ -238,6 +239,39 @@ FuncProfileMetrics lookup_func_metrics(const TacticContext &ctx, const std::stri
 
 int natural_output_lanes(const FuncNode &node, const HardwareModel &hw_model) {
     return !node.output_types.empty() ? hw_model.raw_profile.simd.natural_lanes(node.output_types[0]) : 4;
+}
+
+void resync_gpu_shared_children(ScheduleTree &tree,
+                                const FuncNode &host_node,
+                                const TacticContext &ctx) {
+    if (!ctx.hw_model.caps.is_gpu) {
+        return;
+    }
+    const FuncScheduleSpec *hspec = tree.find_func(host_node.name);
+    if (!hspec || hspec->placement != PlacementKind::ComputeRoot || hspec->stages.empty()) {
+        return;
+    }
+    std::string outer_var;
+    if (!find_root_host_anchors(host_node, ctx.trace, tree, /*is_gpu=*/true, &outer_var, nullptr)) {
+        return;
+    }
+    const auto hfp = compute_loop_footprint(host_node, ctx.trace, hspec->stages[0], outer_var);
+    if (!hfp.has_value()) {
+        return;
+    }
+    for (size_t fi = 0; fi < tree.funcs.size() && fi < ctx.dag.nodes.size(); ++fi) {
+        FuncScheduleSpec &ps = tree.funcs[fi];
+        if (ps.placement != PlacementKind::ComputeAt ||
+            ps.memory_type != MemoryType::GPUShared ||
+            ps.compute_at_func != host_node.name ||
+            ps.has_lock(ScheduleLock::Stages)) {
+            continue;
+        }
+        const FuncNode &pnode = ctx.dag.nodes[fi];
+        const std::vector<int64_t> pbox =
+            compute_exact_producer_box_extents(ctx.dag, pnode, host_node, hfp->pure_box);
+        retile_attached_gpu_shared(ps, pnode, ctx, pbox, hspec);
+    }
 }
 
 }  // namespace ProfileGuided

@@ -132,15 +132,22 @@ struct FusionCutContext {
     }
 };
 
-// Hard semantic boundaries required by Halide's execution model: outputs, extern stages, global
-// scatters, and recurrences without pure dims.
-void mark_semantic_cuts(FuncGraphInfo &dag, const FusionCutContext &ctx, FuncNode &node) {
+// Hard semantic boundaries required by Halide's execution model: outputs, extern stages,
+// unsupported 64-bit host-only stages on GPU targets, global scatters, and recurrences without pure dims.
+void mark_semantic_cuts(FuncGraphInfo &dag,
+                        const FusionCutContext &ctx,
+                        const HardwareCapabilities &caps,
+                        FuncNode &node) {
     const bool is_gpu = ctx.is_gpu;
     if (node.is_output) {
         mark_cut(node, CutReason::PipelineOutput);
     }
     if (node.is_extern) {
         mark_cut(node, CutReason::ExternStage);
+    }
+    if (is_gpu && !node.is_extern && !node.is_output &&
+        ((node.uses_fp64 && !caps.supports_fp64) || (node.uses_int64 && !caps.supports_int64))) {
+        mark_cut(node, CutReason::HostOnlyType);
     }
     for (const StageAnalysis &sa : node.stages) {
         if (sa.has_scatter_store) {
@@ -732,10 +739,11 @@ void solve_fusion_cuts(const Target &target,
         has_pyramid_ancestor[static_cast<size_t>(i)] = from_pyr;
     }
 
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     // Consumers before producers, so each rule sees its consumers' final cut state.
     for (int i = ctx.num_nodes - 1; i >= 0; --i) {
         FuncNode &node = dag.nodes[i];
-        mark_semantic_cuts(dag, ctx, node);
+        mark_semantic_cuts(dag, ctx, target_caps, node);
         const ConsumerEdgeSummary edges = summarize_consumer_edges(dag, node);
         mark_slice_pyramid_cuts(dag, ctx, edges, has_pyramid_ancestor, node);
         if (edges.has_gather_consumer) {

@@ -101,9 +101,9 @@ bool apply_simulated_splits(const FuncNode &node,
             }
         }
 
-        const int64_t f_i64 = (std::max)(int64_t{2}, static_cast<int64_t>(sp.factor));
         const int64_t prev_step = (std::max)(int64_t{1}, loops[pos].step_extent);
         const int64_t prev_total = (std::max)(int64_t{1}, loops[pos].total_extent_est);
+        const int64_t f_i64 = effective_split_factor_est(sp, prev_total);
 
         SimulatedLoop outer_l = loops[pos];
         outer_l.var = sp.outer_var;
@@ -111,7 +111,7 @@ bool apply_simulated_splits(const FuncNode &node,
         outer_l.total_extent_est = (prev_total + f_i64 - 1) / f_i64;
 
         loops[pos].var = sp.inner_var;
-        loops[pos].constant_extent = true;
+        loops[pos].constant_extent = (sp.symbolic_kind == SymbolicSplitKind::Constant);
         loops[pos].total_extent_est = f_i64;
         loops.insert(loops.begin() + pos + 1, std::move(outer_l));
     }
@@ -291,6 +291,17 @@ bool apply_simulated_bindings(const FuncNode &node,
 }
 
 }  // namespace
+
+int64_t effective_split_factor_est(const SplitDirective &sp, int64_t parent_extent_est) {
+    const int64_t base = (std::max)(int64_t{1}, static_cast<int64_t>(sp.factor));
+    if (sp.symbolic_kind == SymbolicSplitKind::WaveBalanced && sp.target_tasks >= 1) {
+        const int64_t eff_min = (std::max<int64_t>)(sp.target_tasks, sp.min_work_units);
+        if (parent_extent_est >= eff_min && (parent_extent_est % sp.target_tasks) == 0) {
+            return (std::max)(int64_t{1}, parent_extent_est / sp.target_tasks);
+        }
+    }
+    return base;
+}
 
 SimulatedStage simulate_stage_loops(const FuncNode &node,
                                     const TraceReport *trace,
@@ -488,12 +499,15 @@ std::optional<LoopFootprint> compute_loop_footprint(const FuncNode &node,
     }
 
     std::map<std::string, std::vector<std::pair<std::string, int64_t>>> comps;
+    std::map<std::string, int64_t> cur_ext;
     const StageDimsInfo dims = extract_stage_dims(node, trace, st.stage_index);
     for (const DimBound &d : dims.pure_dims) {
         comps[d.var] = {{d.var, 1}};
+        cur_ext[d.var] = (std::max)(int64_t{1}, d.extent_est);
     }
     for (const DimBound &d : dims.rvars) {
         comps[d.var] = {{d.var, 1}};
+        cur_ext[d.var] = (std::max)(int64_t{1}, d.extent_est);
     }
     for (const SplitDirective &sp : st.splits) {
         auto it = comps.find(sp.old_var);
@@ -501,8 +515,12 @@ std::optional<LoopFootprint> compute_loop_footprint(const FuncNode &node,
             return std::nullopt;
         }
         const auto [root, step] = it->second[0];
+        const int64_t parent_ext = cur_ext.count(sp.old_var) ? cur_ext[sp.old_var] : int64_t{1};
+        const int64_t eff_factor = effective_split_factor_est(sp, parent_ext);
         comps[sp.inner_var] = {{root, step}};
-        comps[sp.outer_var] = {{root, step * std::max<int64_t>(1, sp.factor)}};
+        comps[sp.outer_var] = {{root, step * eff_factor}};
+        cur_ext[sp.inner_var] = eff_factor;
+        cur_ext[sp.outer_var] = (parent_ext + eff_factor - 1) / eff_factor;
     }
     for (const FuseDirective &fz : st.fuses) {
         auto a = comps.find(fz.var1);
@@ -686,7 +704,9 @@ StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
         if (!be.dim_var.empty() && be.extent > 0) {
             auto it = meta.est_extent.find(be.dim_var);
             if (it != meta.est_extent.end()) {
-                it->second = static_cast<uint64_t>(be.extent);
+                it->second = be.storage_only ?
+                                 (std::min)(it->second, static_cast<uint64_t>(be.extent)) :
+                                 static_cast<uint64_t>(be.extent);
             }
         }
     }
@@ -696,16 +716,18 @@ StageLoopMetadata compute_stage_loop_metadata(const FuncNode &node,
     }
     const StageScheduleSpec &ss = *ss_ptr;
     for (const SplitDirective &sp : ss.splits) {
-        const uint64_t factor = static_cast<uint64_t>((std::max)(1, sp.factor));
         const auto eit = meta.est_extent.find(sp.old_var);
-        const uint64_t parent_est = (eit != meta.est_extent.end()) ? eit->second : factor;
+        const uint64_t parent_est =
+            (eit != meta.est_extent.end()) ? eit->second : static_cast<uint64_t>((std::max)(1, sp.factor));
+        const uint64_t factor = static_cast<uint64_t>(
+            effective_split_factor_est(sp, static_cast<int64_t>((std::min<uint64_t>)(parent_est, uint64_t{1} << 60))));
         meta.est_extent[sp.inner_var] = factor;
         meta.est_extent[sp.outer_var] = (std::max)(uint64_t{1}, (parent_est + factor - 1ULL) / factor);
 
         const int64_t ke = meta.known_extent.count(sp.old_var) ? meta.known_extent[sp.old_var] : 0;
         const int64_t kf = static_cast<int64_t>(factor);
         meta.known_extent[sp.outer_var] = ke > 0 ? (ke + kf - 1) / kf : 0;
-        meta.known_extent[sp.inner_var] = kf;
+        meta.known_extent[sp.inner_var] = (sp.symbolic_kind == SymbolicSplitKind::Constant) ? kf : 0;
 
         const std::string orig =
             meta.origin_dim.count(sp.old_var) ? meta.origin_dim[sp.old_var] : sp.old_var;
@@ -1027,11 +1049,73 @@ ScheduleSimulation simulate_schedule(const FuncGraphInfo &dag,
     diag.funcs.resize(n);
 
     // Funcs whose legality, capacity, and cost are reported (the subgraph, or every Func).
-    std::vector<bool> active(n, subgraph_id < 0 || subgraph_id >= static_cast<int>(dag.subgraphs.size()));
-    if (subgraph_id >= 0 && subgraph_id < static_cast<int>(dag.subgraphs.size())) {
+    const bool scoped_subgraph =
+        (subgraph_id >= 0 && subgraph_id < static_cast<int>(dag.subgraphs.size()));
+    std::vector<bool> active(n, !scoped_subgraph);
+    if (scoped_subgraph) {
         for (int idx : dag.subgraphs[static_cast<size_t>(subgraph_id)].func_indices) {
             if (idx >= 0 && static_cast<size_t>(idx) < n) {
                 active[static_cast<size_t>(idx)] = true;
+            }
+        }
+    }
+
+    std::vector<bool> needed = active;
+    if (scoped_subgraph) {
+        // Expand upward along anchors and inlined consumers so enclosing scopes and inline
+        // evaluation multipliers match whole-DAG simulation for every active Func.
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t i = 0; i < n; ++i) {
+                if (!needed[i]) {
+                    continue;
+                }
+                const FuncNode &fn = dag.nodes[i];
+                const FuncScheduleSpec &sp = tree.funcs[i];
+                auto mark_name = [&](const std::string &nm) {
+                    if (!nm.empty()) {
+                        if (const FuncNode *tn = dag.find_node(nm);
+                            tn != nullptr && tn->topo_index >= 0 &&
+                            static_cast<size_t>(tn->topo_index) < n &&
+                            !needed[static_cast<size_t>(tn->topo_index)]) {
+                            needed[static_cast<size_t>(tn->topo_index)] = true;
+                            changed = true;
+                        }
+                    }
+                };
+                mark_name(sp.compute_at_func);
+                mark_name(sp.store_at_func);
+                for (const StagingSpec &vn : sp.stagings) {
+                    mark_name(vn.effective_anchor_func());
+                }
+                if (sp.placement == PlacementKind::ComputeInline) {
+                    for (const std::string &cn : fn.consumers) {
+                        mark_name(cn);
+                    }
+                }
+            }
+        }
+        // Expand downward across inlined producers (for transitive AST ops) and any sibling
+        // nested inside an active root host (for GPU shared-memory liveness).
+        for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
+            if (!needed[static_cast<size_t>(i)] && hw_model.caps.is_gpu) {
+                const int rh = resolve_root_owner(dag, tree, i);
+                if (rh >= 0 && static_cast<size_t>(rh) < n && needed[static_cast<size_t>(rh)]) {
+                    needed[static_cast<size_t>(i)] = true;
+                }
+            }
+            if (!needed[static_cast<size_t>(i)]) {
+                continue;
+            }
+            for (const std::string &pn : dag.nodes[static_cast<size_t>(i)].producers) {
+                if (const FuncNode *pnode = dag.find_node(pn);
+                    pnode != nullptr && pnode->topo_index >= 0 &&
+                    static_cast<size_t>(pnode->topo_index) < n &&
+                    tree.funcs[static_cast<size_t>(pnode->topo_index)].placement ==
+                        PlacementKind::ComputeInline) {
+                    needed[static_cast<size_t>(pnode->topo_index)] = true;
+                }
             }
         }
     }
@@ -1045,6 +1129,9 @@ ScheduleSimulation simulate_schedule(const FuncGraphInfo &dag,
 
     // 1. Simulate stage loop nests and resolve root hosts in reverse topological order.
     for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
+        if (!needed[static_cast<size_t>(i)]) {
+            continue;
+        }
         const FuncNode &node = dag.nodes[static_cast<size_t>(i)];
         const FuncScheduleSpec &spec = tree.funcs[static_cast<size_t>(i)];
         const bool is_active = active[static_cast<size_t>(i)];
@@ -1127,6 +1214,9 @@ ScheduleSimulation simulate_schedule(const FuncGraphInfo &dag,
     // 1b. Propagate inlined AST ops in forward topological order so multi-hop inline chains
     //     charge their full transitive op count onto every realized consumer.
     for (size_t i = 0; i < n; ++i) {
+        if (!needed[i]) {
+            continue;
+        }
         const FuncNode &node = dag.nodes[i];
         const FuncScheduleSpec &spec = tree.funcs[i];
         if (spec.placement != PlacementKind::ComputeInline || node.is_output) {

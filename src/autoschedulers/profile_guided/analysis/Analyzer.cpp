@@ -1686,6 +1686,98 @@ struct GraphAnalysisInputs {
     const std::unordered_map<std::string, int> &lookup_index;
 };
 
+// Sets `uses_fp64` and `uses_int64` from `node.output_types` and non-handle value expressions
+// in `node.func`'s pure and update definitions.
+void detect_64bit_types_in_func_node(FuncNode &node) {
+    auto record_type = [&](Type raw_t) {
+        const Type t = raw_t.element_of();
+        if (t.is_handle() || t.bits() != 64) {
+            return;
+        }
+        if (t.is_float()) {
+            node.uses_fp64 = true;
+        } else if (t.is_int() || t.is_uint()) {
+            node.uses_int64 = true;
+        }
+    };
+    for (const Type &t : node.output_types) {
+        record_type(t);
+    }
+    if (node.is_extern || !node.func.get_contents().defined()) {
+        return;
+    }
+    std::unordered_set<const IRNode *> visited;
+    auto scan_expr = [&](const Expr &root) {
+        if (!root.defined() || (node.uses_fp64 && node.uses_int64)) {
+            return;
+        }
+        visit_with(
+            root,
+            [&](auto *self, const Let *op) {
+                if (!visited.insert(op).second) {
+                    return;
+                }
+                if (op->value.defined() && !op->value.type().is_handle()) {
+                    op->value.accept(self);
+                }
+                if (op->body.defined() && !op->type.is_handle()) {
+                    record_type(op->type);
+                    op->body.accept(self);
+                }
+            },
+            [&](auto *self, const Cast *op) {
+                if (!visited.insert(op).second || op->type.is_handle()) {
+                    return;
+                }
+                record_type(op->type);
+                if (op->value.defined() && !op->value.type().is_handle()) {
+                    op->value.accept(self);
+                }
+            },
+            [&](auto *, const Load *op) {
+                if (!visited.insert(op).second || op->type.is_handle()) {
+                    return;
+                }
+                record_type(op->type);
+            },
+            [&](auto *self, const Call *op) {
+                if (!visited.insert(op).second || op->type.is_handle()) {
+                    return;
+                }
+                record_type(op->type);
+                for (const Expr &a : op->args) {
+                    if (a.defined() && !a.type().is_handle()) {
+                        a.accept(self);
+                    }
+                }
+            },
+            [&](auto *self, const auto *op) {
+                if (!visited.insert(op).second) {
+                    return;
+                }
+                using NodeT = std::decay_t<decltype(*op)>;
+                if constexpr (std::is_base_of_v<BaseExprNode, NodeT>) {
+                    if (op->type.is_handle()) {
+                        return;
+                    }
+                    record_type(op->type);
+                }
+                self->visit_base(op);
+            });
+    };
+    const Function &fn = node.func;
+    if (fn.has_pure_definition()) {
+        for (const Expr &v : fn.definition().values()) {
+            scan_expr(v);
+        }
+    }
+    for (const Definition &upd : fn.updates()) {
+        for (const Expr &v : upd.values()) {
+            scan_expr(v);
+        }
+    }
+}
+
 // Sets `has_interleaved_output_stride` when the output buffer gives a later dim stride 1.
 void detect_output_layout(FuncNode &node) {
     const Function &fn = node.func;
@@ -2651,6 +2743,8 @@ const char *to_string(CutReason r) {
         return "pipeline_output";
     case CutReason::ExternStage:
         return "extern_stage";
+    case CutReason::HostOnlyType:
+        return "host_only_type";
     case CutReason::HistogramScatter:
         return "histogram_scatter";
     case CutReason::ScatterConsumerRoot:
@@ -2718,6 +2812,7 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
     for (int i = 0; i < num_nodes; ++i) {
         FuncNode &node = dag.nodes[i];
         const Function &fn = node.func;
+        detect_64bit_types_in_func_node(node);
         detect_output_layout(node);
 
         if (node.is_extern) {

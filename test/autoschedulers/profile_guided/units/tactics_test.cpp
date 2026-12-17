@@ -999,4 +999,359 @@ PGAS_TEST(gpu_edge_operand_skips_zero_spatial_reuse_and_split_cone_legality) {
     return true;
 }
 
+PGAS_TEST(universal_hierarchical_tactics_multi_output_transpose_reduction_and_scatter) {
+    const Target host_t = get_host_target();
+    HardwareProfile host_hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/true);
+    host_hw.core_topology.performance_cores = (std::max)(4, host_hw.core_topology.performance_cores);
+    const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile cuda_hw = load_hw_profile("cuda_sm80.json");
+    const Target metal_t("arm-64-macos-metal");
+    const HardwareProfile metal_hw = load_hw_profile("apple_m5_max_metal.json");
+    const TuningConfig tuning;
+    const HardwareModel host_hm = HardwareModel::from_profile(host_t, host_hw, tuning);
+    const HardwareModel cuda_hm = HardwareModel::from_profile(cuda_t, cuda_hw, tuning);
+    const HardwareModel metal_hm = HardwareModel::from_profile(metal_t, metal_hw, tuning);
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    // 1. Multi-output root `compute_with` (`FuseSubgraph:MultiOutputComputeWith`).
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "uht_mo_in");
+        in.set_estimates({{0, 128}, {0, 128}});
+        auto make_multi_out = [&]() {
+            Func src("uht_mo_src"), gx("uht_mo_gx"), gy("uht_mo_gy");
+            src(x, y) = in(clamp(x, 0, 127), clamp(y, 0, 127)) * 1.5f + 0.25f;
+            gx(x, y) = src(x + 1, y) - src(x - 1, y);
+            gy(x, y) = src(x, y + 1) - src(x, y - 1);
+            gx.set_estimates({{0, 128}, {0, 128}});
+            gy.set_estimates({{0, 128}, {0, 128}});
+            return std::make_tuple(Pipeline({gx, gy}), gx.name(), gy.name());
+        };
+
+        auto [pipe, gx_name, gy_name] = make_multi_out();
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, host_hw, tuning);
+        ScheduleTree seed = safe_root_schedule(dag, host_t, host_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, host_t, host_hm, tuning}.with_baseline(&seed), seed);
+
+        const ScheduleTree *cw_cand = nullptr;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "FuseSubgraph:MultiOutputComputeWith") {
+                const FuncScheduleSpec *gxs = mv.candidate.find_func(gx_name);
+                const FuncScheduleSpec *gys = mv.candidate.find_func(gy_name);
+                if ((gxs && !gxs->compute_with_func.empty()) ||
+                    (gys && !gys->compute_with_func.empty())) {
+                    cw_cand = &mv.candidate;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(cw_cand != nullptr);
+
+        Buffer<float> in_buf(128, 128);
+        for (int j = 0; j < 128; ++j) {
+            for (int i = 0; i < 128; ++i) {
+                in_buf(i, j) = 0.05f * static_cast<float>((i * 3 + j * 7) % 53);
+            }
+        }
+        in.set(in_buf);
+
+        auto [ref_pipe, _rx, _ry] = make_multi_out();
+        Buffer<float> ref_gx(128, 128), ref_gy(128, 128);
+        ref_pipe.realize(Realization({ref_gx, ref_gy}), host_t);
+
+        cw_cand->apply_to_pipeline(pipe, host_t);
+        Buffer<float> out_gx(128, 128), out_gy(128, 128);
+        pipe.realize(Realization({out_gx, out_gy}), host_t);
+        for (int j = 0; j < 128; ++j) {
+            for (int i = 0; i < 128; ++i) {
+                PGAS_CHECK(std::abs(out_gx(i, j) - ref_gx(i, j)) <= 1e-5f);
+                PGAS_CHECK(std::abs(out_gy(i, j) - ref_gy(i, j)) <= 1e-5f);
+            }
+        }
+    }
+
+    // 2. 1D axis-table hoisting (`StageOperand:EdgeOperand` via `reuse_ratio >= 2`) on `cuda_sm80`.
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "uht_ax_in");
+        in.set_estimates({{0, 256}, {0, 256}});
+        Func coord_x("uht_ax_coord_x"), warp("uht_ax_warp");
+        coord_x(x) = sin(cast<float>(x) * 0.05f);
+        warp(x, y) = in(clamp(x, 0, 255), clamp(y, 0, 255)) + coord_x(x);
+        warp.set_estimates({{0, 256}, {0, 256}});
+        Pipeline pipe(warp);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, cuda_hw, tuning);
+        ScheduleTree seed = generate_baseline_schedule(dag, cuda_t, cuda_hw);
+        if (FuncScheduleSpec *ws = seed.find_func(warp.name())) {
+            GPUCandidateConfig gcfg;
+            gcfg.bx = 16;
+            gcfg.by = 8;
+            apply_stage_schedules(*ws, *dag.find_node(warp.name()), nullptr, cuda_t, cuda_hw,
+                                  CPUCandidateConfig{}, gcfg, tuning.grammar);
+        }
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, cuda_t, cuda_hm, tuning}.with_baseline(&seed), seed);
+
+        bool saw_axis_shared = false;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "StageOperand:EdgeOperand") {
+                const FuncScheduleSpec *cs = mv.candidate.find_func(coord_x.name());
+                if (!cs) continue;
+                for (const StagingSpec &vn : cs->stagings) {
+                    if (vn.kind == StagingKind::WrapEdge &&
+                        (vn.memory_type == MemoryType::GPUShared ||
+                         vn.memory_type == MemoryType::GPUSharedAsync)) {
+                        saw_axis_shared = true;
+                        break;
+                    }
+                }
+            }
+        }
+        PGAS_CHECK(saw_axis_shared);
+    }
+
+    // 3. `T x T` Transpose Tile (`StageOperand:TransposeTile`) on CPU (`Stack`) and GPU (`GPUShared`).
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "uht_tr_in");
+        in.set_estimates({{0, 256}, {0, 256}});
+        auto make_transpose = [&]() {
+            Func src("uht_tr_src"), out("uht_tr_out");
+            src(x, y) = in(clamp(x, 0, 255), clamp(y, 0, 255)) * 1.25f + 0.5f;
+            out(x, y) = src(y, x);
+            out.set_estimates({{0, 256}, {0, 256}});
+            return std::make_pair(Pipeline(out), src.name());
+        };
+
+        // CPU `Stack` `WrapEdge` + live execution check.
+        {
+            auto [pipe, src_name] = make_transpose();
+            FuncGraphInfo dag = analyze_func_graph(pipe, host_t, host_hw, tuning);
+            ScheduleTree seed = safe_root_schedule(dag, host_t, host_hw);
+            const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+                TacticContext{dag, nullptr, host_t, host_hm, tuning}.with_baseline(&seed), seed);
+
+            const ScheduleTree *tr_cpu_cand = nullptr;
+            for (const ScheduleMove &mv : moves) {
+                if (mv.tactic_name == "StageOperand:TransposeTile") {
+                    const FuncScheduleSpec *ss = mv.candidate.find_func(src_name);
+                    if (!ss) continue;
+                    for (const StagingSpec &vn : ss->stagings) {
+                        if (vn.kind == StagingKind::WrapEdge &&
+                            vn.memory_type == MemoryType::Stack) {
+                            tr_cpu_cand = &mv.candidate;
+                            break;
+                        }
+                    }
+                    if (tr_cpu_cand != nullptr) break;
+                }
+            }
+            PGAS_CHECK(tr_cpu_cand != nullptr);
+
+            Buffer<float> in_buf(256, 256);
+            for (int j = 0; j < 256; ++j) {
+                for (int i = 0; i < 256; ++i) {
+                    in_buf(i, j) = static_cast<float>(i) * 0.25f - static_cast<float>(j) * 0.125f;
+                }
+            }
+            in.set(in_buf);
+
+            tr_cpu_cand->apply_to_pipeline(pipe, host_t);
+            Buffer<float> out_buf(256, 256);
+            pipe.realize(out_buf, host_t);
+            for (int j = 0; j < 256; ++j) {
+                for (int i = 0; i < 256; ++i) {
+                    const float expected = in_buf(j, i) * 1.25f + 0.5f;
+                    PGAS_CHECK(std::abs(out_buf(i, j) - expected) <= 1e-5f);
+                }
+            }
+        }
+
+        // GPU `GPUShared` `WrapEdge` check.
+        {
+            auto [pipe, src_name] = make_transpose();
+            FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, cuda_hw, tuning);
+            ScheduleTree seed = safe_root_schedule(dag, cuda_t, cuda_hw);
+            const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+                TacticContext{dag, nullptr, cuda_t, cuda_hm, tuning}.with_baseline(&seed), seed);
+
+            bool saw_gpu_tr_tile = false;
+            for (const ScheduleMove &mv : moves) {
+                if (mv.tactic_name == "StageOperand:TransposeTile") {
+                    const FuncScheduleSpec *ss = mv.candidate.find_func(src_name);
+                    if (!ss) continue;
+                    for (const StagingSpec &vn : ss->stagings) {
+                        if (vn.kind == StagingKind::WrapEdge &&
+                            vn.memory_type == MemoryType::GPUShared) {
+                            saw_gpu_tr_tile = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            PGAS_CHECK(saw_gpu_tr_tile);
+        }
+    }
+
+    // 4a. Two-level register-chunked column reduction (`TileReduction:RegChunkedCol`) on CPU.
+    {
+        Var x("x");
+        ImageParam img(Float(32), 2, "uht_rc_img");
+        img.set_estimates({{0, 256}, {0, 128}});
+        RDom ry(0, 128, "uht_ry");
+        Func col_sum("uht_col_sum");
+        col_sum(x) = 0.0f;
+        col_sum(x) += img(x, ry);
+        col_sum.set_estimates({{0, 256}});
+        Pipeline pipe(col_sum);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, host_hw, tuning);
+        ScheduleTree seed = safe_root_schedule(dag, host_t, host_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, host_t, host_hm, tuning}.with_baseline(&seed), seed);
+
+        const ScheduleTree *rc_cand = nullptr;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "TileReduction:RegChunkedCol") {
+                rc_cand = &mv.candidate;
+                break;
+            }
+        }
+        PGAS_CHECK(rc_cand != nullptr);
+
+        Buffer<float> img_buf(256, 128);
+        for (int j = 0; j < 128; ++j) {
+            for (int i = 0; i < 256; ++i) {
+                img_buf(i, j) = 0.0625f * static_cast<float>((i + 2 * j) % 17);
+            }
+        }
+        img.set(img_buf);
+
+        rc_cand->apply_to_pipeline(pipe, host_t);
+        Buffer<float> out_buf(256);
+        pipe.realize(out_buf, host_t);
+        for (int i = 0; i < 256; ++i) {
+            float expected = 0.0f;
+            for (int j = 0; j < 128; ++j) {
+                expected += img_buf(i, j);
+            }
+            PGAS_CHECK(std::abs(out_buf(i) - expected) <= 1e-4f);
+        }
+    }
+
+    // 4b. Unified-GPU split `rfactor` (`ParallelizeReduction:SplitRFactorHost`) on Metal.
+    {
+        Var y("y");
+        ImageParam img(Float(32), 2, "uht_srf_img");
+        img.set_estimates({{0, 512}, {0, 4}});
+        RDom rx(0, 512, "uht_rx");
+        Func row_sum("uht_row_sum");
+        row_sum(y) = 0.0f;
+        row_sum(y) += img(rx, y);
+        row_sum.set_estimates({{0, 4}});
+        Pipeline pipe(row_sum);
+
+        FuncGraphInfo dag = analyze_func_graph(pipe, metal_t, metal_hw, tuning);
+        ScheduleTree seed = safe_root_schedule(dag, metal_t, metal_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, metal_t, metal_hm, tuning}.with_baseline(&seed), seed);
+
+        const ScheduleTree *srf_cand = nullptr;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "ParallelizeReduction:SplitRFactorHost") {
+                srf_cand = &mv.candidate;
+                break;
+            }
+        }
+        PGAS_CHECK(srf_cand != nullptr);
+
+        srf_cand->apply_to_pipeline(pipe, metal_t);
+        Module mod = pipe.compile_to_module(
+            pipe.infer_arguments(), "uht_split_rfactor_metal", metal_t.with_feature(Target::NoRuntime));
+        PGAS_CHECK(!mod.functions().empty());
+    }
+
+    // 4c. Injective bounding-box scatter (`ParallelizeReduction:InjectiveScatter`) on CPU.
+    {
+        Var x("x"), y("y");
+        ImageParam x0(Int(32), 1, "uht_is_x0"), y0(Int(32), 1, "uht_is_y0");
+        ImageParam val(Float(32), 1, "uht_is_val");
+        x0.set_estimates({{0, 3}});
+        y0.set_estimates({{0, 3}});
+        val.set_estimates({{0, 3}});
+        auto make_scatter = [&]() {
+            Func canvas("uht_is_canvas");
+            canvas(x, y) = 0.0f;
+            RDom r(0, 16, 0, 16, 0, 3, "uht_is_r");
+            canvas(clamp(x0(r.z), 0, 47) + r.x, clamp(y0(r.z), 0, 47) + r.y) = val(r.z);
+            canvas.set_estimates({{0, 64}, {0, 64}});
+            return std::make_tuple(Pipeline(canvas), canvas.name(), r.z.name());
+        };
+
+        auto [pipe, canvas_name, rz_name] = make_scatter();
+        FuncGraphInfo dag = analyze_func_graph(pipe, host_t, host_hw, tuning);
+        ScheduleTree seed = safe_root_schedule(dag, host_t, host_hw);
+        const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
+            TacticContext{dag, nullptr, host_t, host_hm, tuning}.with_baseline(&seed), seed);
+
+        const ScheduleTree *inj_cand = nullptr;
+        for (const ScheduleMove &mv : moves) {
+            if (mv.tactic_name == "ParallelizeReduction:InjectiveScatter") {
+                const FuncScheduleSpec *cs = mv.candidate.find_func(canvas_name);
+                if (!cs || cs->stages.size() < 2) continue;
+                const StageScheduleSpec &ust = cs->stages[1];
+                if (!ust.allow_race_conditions || ust.reorder_vars.empty() ||
+                    !dim_name_matches(ust.reorder_vars.back(), rz_name)) {
+                    continue;
+                }
+                bool rz_kept_serial = true;
+                for (const LoopBinding &lb : ust.bindings) {
+                    if (dim_name_matches(lb.var, rz_name) &&
+                        lb.annotation != LoopAnnotation::Serial) {
+                        rz_kept_serial = false;
+                        break;
+                    }
+                }
+                if (rz_kept_serial) {
+                    inj_cand = &mv.candidate;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(inj_cand != nullptr);
+
+        // Overlapping boxes across `r.z = 0, 1, 2` verify deterministic outer-serial order.
+        Buffer<int32_t> x0_buf(3), y0_buf(3);
+        Buffer<float> val_buf(3);
+        x0_buf(0) = 4;
+        y0_buf(0) = 6;
+        val_buf(0) = 1.25f;
+        x0_buf(1) = 12;
+        y0_buf(1) = 14;
+        val_buf(1) = 3.75f;
+        x0_buf(2) = 10;
+        y0_buf(2) = 10;
+        val_buf(2) = -2.5f;
+        x0.set(x0_buf);
+        y0.set(y0_buf);
+        val.set(val_buf);
+
+        auto [ref_pipe, _rc, _rrz] = make_scatter();
+        Buffer<float> ref_out(64, 64);
+        ref_pipe.realize(ref_out, host_t);
+
+        inj_cand->apply_to_pipeline(pipe, host_t);
+        Buffer<float> sched_out(64, 64);
+        pipe.realize(sched_out, host_t);
+        for (int j = 0; j < 64; ++j) {
+            for (int i = 0; i < 64; ++i) {
+                PGAS_CHECK(sched_out(i, j) == ref_out(i, j));
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace

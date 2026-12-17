@@ -6,6 +6,7 @@
 #include "analysis/Algebra.h"
 #include "analysis/Dataflow.h"
 #include "analysis/ProxyTrace.h"
+#include "hardware/Model.h"
 #include "search/Diagnostics.h"
 #include "search/FusionGroups.h"
 #include "synthesis/Candidates.h"
@@ -716,6 +717,140 @@ PGAS_TEST(producer_box_queries_and_algebra_firewall) {
     const std::vector<int64_t> exact_box =
         compute_exact_producer_box_extents(dag, *mux_n, *out_n, {16, 8});
     PGAS_CHECK(exact_box.size() == 3 && exact_box[0] == 18 && exact_box[1] == 8);
+    return true;
+}
+
+PGAS_TEST(algebra_reuse_decoupling_injective_scatter_and_host_only_fp64) {
+    Var x("x"), y("y"), c("c");
+
+    // 1. `AccessRelation::reuse_ratio` and `AccessRelation::has_crossed_stride1()`.
+    {
+        const AccessRelation rel_1d = analyze_call_access({"x", "y"}, {}, {x});
+        PGAS_CHECK(std::abs(rel_1d.reuse_ratio({32, 8}, {32}) - 8.0) < 1e-9);
+        PGAS_CHECK(!rel_1d.has_crossed_stride1());
+
+        const AccessRelation rel_tr = analyze_call_access({"x", "y"}, {}, {y, x});
+        PGAS_CHECK(rel_tr.has_crossed_stride1());
+
+        const AccessRelation rel_id = analyze_call_access({"x", "y"}, {}, {x, y});
+        PGAS_CHECK(!rel_id.has_crossed_stride1());
+
+        Func coord("alg_coord"), read2d("alg_read2d");
+        coord(x) = cast<float>(x) * 0.5f;
+        read2d(x, y) = coord(x) + cast<float>(y);
+        read2d.set_estimates({{0, 32}, {0, 8}});
+        FuncGraphInfo dag_rel = analyze_program_graph(Pipeline(read2d));
+        const FuncNode *r2d_n = dag_rel.find_node(read2d.name());
+        PGAS_CHECK(r2d_n != nullptr && r2d_n->incoming_edges.size() == 1);
+        PGAS_CHECK(std::abs(r2d_n->incoming_edges[0].relation.reuse_ratio({32, 8}, {32}) - 8.0) < 1e-9);
+    }
+
+    // 2. `is_pure_dim_decoupled`: channel-independent pointwise vs. cross-channel + coordinate use.
+    {
+        ImageParam in(Float(32), 3, "alg_dec_in");
+        in.set_estimates({{0, 64}, {0, 64}, {0, 3}});
+        Func f("alg_dec_f"), g("alg_dec_g"), sink("alg_dec_sink");
+        f(x, y, c) = in(x, y, c) * 2.0f;
+        g(x, y, c) = in(x, y, 0) + in(x, y, 1) + cast<float>(c);
+        sink(x, y, c) = f(x, y, c) + g(x, y, c);
+        sink.set_estimates({{0, 64}, {0, 64}, {0, 3}});
+
+        FuncGraphInfo dag_dec = analyze_program_graph(Pipeline(sink));
+        const FuncNode *fn = dag_dec.find_node(f.name());
+        const FuncNode *gn = dag_dec.find_node(g.name());
+        PGAS_CHECK(fn != nullptr && gn != nullptr);
+        PGAS_CHECK(is_pure_dim_decoupled(*fn, 2));
+        PGAS_CHECK(!is_pure_dim_decoupled(*gn, 2));
+    }
+
+    // 3. `ScatterTrait::injective_rvar_mask`: bounding-box scatter vs. colliding histogram.
+    {
+        ImageParam x0(Int(32), 1, "alg_bb_x0"), y0(Int(32), 1, "alg_bb_y0");
+        ImageParam val(Float(32), 1, "alg_bb_val");
+        x0.set_estimates({{0, 4}});
+        y0.set_estimates({{0, 4}});
+        val.set_estimates({{0, 4}});
+        Func canvas("alg_bb_canvas");
+        canvas(x, y) = 0.0f;
+        RDom r(0, 8, 0, 8, 0, 4, "alg_bb_r");
+        canvas(x0(r.z) + r.x, y0(r.z) + r.y) = val(r.z);
+        canvas.set_estimates({{0, 64}, {0, 64}});
+
+        FuncGraphInfo dag_bb = analyze_program_graph(Pipeline(canvas));
+        const FuncNode *cn = dag_bb.find_node(canvas.name());
+        PGAS_CHECK(cn != nullptr && cn->stages.size() == 2 &&
+                   cn->stages[1].algebra.scatter.has_value());
+        const uint32_t bb_mask = cn->stages[1].algebra.scatter->injective_rvar_mask;
+        PGAS_CHECK((bb_mask & (uint32_t{1} << 0)) != 0u);
+        PGAS_CHECK((bb_mask & (uint32_t{1} << 1)) != 0u);
+        PGAS_CHECK((bb_mask & (uint32_t{1} << 2)) == 0u);
+
+        ImageParam img(Int(32), 2, "alg_hist_img");
+        img.set_estimates({{0, 32}, {0, 32}});
+        Var b("b");
+        Func hist("alg_hist");
+        hist(b) = 0;
+        RDom rh(0, 32, 0, 32, "alg_hist_r");
+        hist(clamp(img(rh.x, rh.y), 0, 15)) += 1;
+        hist.set_estimates({{0, 16}});
+
+        FuncGraphInfo dag_hist = analyze_program_graph(Pipeline(hist));
+        const FuncNode *hn = dag_hist.find_node(hist.name());
+        PGAS_CHECK(hn != nullptr && hn->stages.size() == 2 &&
+                   hn->stages[1].algebra.scatter.has_value());
+        PGAS_CHECK(hn->stages[1].algebra.scatter->injective_rvar_mask == 0u);
+    }
+
+    // 4. `CutReason::HostOnlyType` & `Legalize` host-CPU retention on Metal (`supports_fp64 == false`).
+    {
+        const Target metal_t("arm-64-macos-metal");
+        PGAS_CHECK(!HardwareCapabilities::from_target(metal_t).supports_fp64);
+        const HardwareProfile metal_hw = load_hw_profile("apple_m5_max_metal.json");
+
+        ImageParam in(Float(32), 2, "alg_mtl_in");
+        in.set_estimates({{0, 64}, {0, 64}});
+        Func tbl("alg_mtl_tbl"), out("alg_mtl_out");
+        tbl(x) = sin(cast<double>(x) * Expr(0.1));
+        out(x, y) = cast<float>(tbl(clamp(x, 0, 15))) * in(x, y);
+        out.set_estimates({{0, 64}, {0, 64}});
+
+        Pipeline pipe(out);
+        FuncGraphInfo dag = analyze_func_graph(pipe, metal_t, metal_hw);
+        const FuncNode *tn = dag.find_node(tbl.name());
+        const FuncNode *on = dag.find_node(out.name());
+        PGAS_CHECK(tn != nullptr && on != nullptr);
+        PGAS_CHECK(tn->is_structural_cut && tn->cut_reason == CutReason::HostOnlyType);
+
+        auto has_gpu_bindings = [](const FuncScheduleSpec &fs) {
+            for (const StageScheduleSpec &st : fs.stages) {
+                for (const LoopBinding &lb : st.bindings) {
+                    if (lb.annotation == LoopAnnotation::GPUBlock ||
+                        lb.annotation == LoopAnnotation::GPUThread ||
+                        lb.annotation == LoopAnnotation::GPULane) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        };
+
+        ScheduleTree tree = generate_baseline_schedule(dag, metal_t, metal_hw);
+        FuncScheduleSpec *ts = tree.find_func(tbl.name());
+        const FuncScheduleSpec *os = tree.find_func(out.name());
+        PGAS_CHECK(ts != nullptr && os != nullptr);
+        PGAS_CHECK(ts->placement == PlacementKind::ComputeRoot && !has_gpu_bindings(*ts));
+        PGAS_CHECK(has_gpu_bindings(*os));
+
+        ts->stages[0].bindings.push_back(LoopBinding{"x", LoopAnnotation::GPUThread, false});
+        legalize_schedule(tree, dag, nullptr, metal_t, metal_hw);
+        PGAS_CHECK(ts->placement == PlacementKind::ComputeRoot && !has_gpu_bindings(*ts));
+        PGAS_CHECK(has_gpu_bindings(*tree.find_func(out.name())));
+
+        tree.apply_to_pipeline(pipe, metal_t);
+        Module mod = pipe.compile_to_module(
+            pipe.infer_arguments(), "metal_fp64_host_mod", metal_t.with_feature(Target::NoRuntime));
+        PGAS_CHECK(!mod.functions().empty());
+    }
     return true;
 }
 

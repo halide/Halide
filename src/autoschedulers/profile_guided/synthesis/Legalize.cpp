@@ -189,6 +189,151 @@ void sanitize_gpu_lane_extents(ScheduleTree &tree,
     }
 }
 
+void stage_static_gpu_thread_dims(const StageScheduleSpec &st, uint64_t dims_out[3]) {
+    dims_out[0] = dims_out[1] = dims_out[2] = 1ULL;
+    size_t ax = 0;
+    for (const LoopBinding &lb : st.bindings) {
+        if ((lb.annotation != LoopAnnotation::GPUThread &&
+             lb.annotation != LoopAnnotation::GPULane) ||
+            ax >= 3) {
+            continue;
+        }
+        uint64_t ext = 1ULL;
+        for (const SplitDirective &sp : st.splits) {
+            if (sp.inner_var == lb.var && sp.factor > 0) {
+                ext = static_cast<uint64_t>(sp.factor);
+                break;
+            }
+        }
+        if (ext == 1ULL) {
+            for (const SplitDirective &sp_in : st.splits) {
+                if (sp_in.outer_var == lb.var && sp_in.factor >= 1) {
+                    for (const SplitDirective &sp_out : st.splits) {
+                        if (sp_out.inner_var == sp_in.old_var && sp_out.factor >= sp_in.factor) {
+                            ext = static_cast<uint64_t>(sp_out.factor / sp_in.factor);
+                            break;
+                        }
+                    }
+                    if (ext > 1ULL) {
+                        break;
+                    }
+                }
+            }
+        }
+        dims_out[ax++] = (std::max)(uint64_t{1}, ext);
+    }
+}
+
+// Enforces Halide's `FuseGPUThreadLoops` component-wise `blockDim` cap across every GPU kernel
+// (`ComputeRoot` stage + nested `ComputeAt` stages, and `SelfWrapRoot` wrapper + wrapped stages)
+// so Phase 3/4 rewrites and `SelfWrapRoot` never exceed `max_gpu_workgroup_threads`.
+void sanitize_gpu_kernel_threadgroup_caps(ScheduleTree &tree,
+                                          const FuncGraphInfo &dag,
+                                          const TraceReport *trace,
+                                          const Target &target,
+                                          const HardwareProfile &hw,
+                                          const HardwareModel &hw_model,
+                                          const GrammarConfig &gtune) {
+    if (!hw_model.caps.is_gpu) {
+        return;
+    }
+    const uint64_t max_wg = static_cast<uint64_t>(
+        (std::max)(64, hw_model.caps.max_gpu_workgroup_threads));
+
+    auto resolve_root_idx = [&](int idx) -> int {
+        int cur = idx;
+        for (int hop = 0; hop < 32 && cur >= 0 && static_cast<size_t>(cur) < tree.funcs.size(); ++hop) {
+            const FuncScheduleSpec &sp = tree.funcs[static_cast<size_t>(cur)];
+            if (sp.placement == PlacementKind::ComputeRoot || dag.nodes[static_cast<size_t>(cur)].is_output) {
+                return cur;
+            }
+            if (sp.placement == PlacementKind::ComputeInline || sp.compute_at_func.empty()) {
+                return -1;
+            }
+            const FuncNode *hn = dag.find_node(sp.compute_at_func);
+            if (!hn || hn->topo_index == cur) {
+                return -1;
+            }
+            cur = hn->topo_index;
+        }
+        return -1;
+    };
+
+    // 1. Drop any root `SelfWrapRoot` whose merged stage `blockDim` exceeds `max_wg`.
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &fs = tree.funcs[i];
+        if (fs.placement != PlacementKind::ComputeRoot || fs.stagings.empty()) {
+            continue;
+        }
+        const bool has_sw = std::any_of(
+            fs.stagings.begin(), fs.stagings.end(), [](const StagingSpec &vn) {
+                return vn.kind == StagingKind::SelfWrapRoot && vn.anchor_func.empty();
+            });
+        if (!has_sw) {
+            continue;
+        }
+        uint64_t mx[3] = {1ULL, 1ULL, 1ULL};
+        for (const StagingSpec &vn : fs.stagings) {
+            if (vn.kind == StagingKind::SelfWrapRoot && vn.anchor_func.empty()) {
+                if (vn.scatter_dim >= 1) {
+                    mx[0] = (std::max)(mx[0], static_cast<uint64_t>((std::max)(1, vn.scatter_x_tile)));
+                    mx[1] = (std::max)(mx[1], static_cast<uint64_t>((std::max)(8, vn.bx)));
+                } else {
+                    mx[0] = (std::max)(mx[0], static_cast<uint64_t>((std::max)(16, vn.bx)));
+                }
+            }
+        }
+        for (const StageScheduleSpec &st : fs.stages) {
+            uint64_t sd[3];
+            stage_static_gpu_thread_dims(st, sd);
+            mx[0] = (std::max)(mx[0], sd[0]);
+            mx[1] = (std::max)(mx[1], sd[1]);
+            mx[2] = (std::max)(mx[2], sd[2]);
+        }
+        if (mx[0] * mx[1] * mx[2] > max_wg) {
+            fs.stagings.erase(
+                std::remove_if(fs.stagings.begin(), fs.stagings.end(),
+                               [](const StagingSpec &vn) {
+                                   return vn.kind == StagingKind::SelfWrapRoot &&
+                                          vn.anchor_func.empty();
+                               }),
+                fs.stagings.end());
+        }
+    }
+
+    // 2. Ensure nested `ComputeAt` stages never push their root host's `blockDim` past `max_wg`.
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &fs = tree.funcs[i];
+        if (fs.placement != PlacementKind::ComputeAt &&
+            fs.placement != PlacementKind::StoreAtComputeAt) {
+            continue;
+        }
+        const int r_idx = resolve_root_idx(static_cast<int>(i));
+        if (r_idx < 0 || static_cast<size_t>(r_idx) >= tree.funcs.size()) {
+            continue;
+        }
+        uint64_t host_mx[3] = {1ULL, 1ULL, 1ULL};
+        if (!tree.funcs[static_cast<size_t>(r_idx)].stages.empty()) {
+            stage_static_gpu_thread_dims(tree.funcs[static_cast<size_t>(r_idx)].stages[0], host_mx);
+        }
+        bool overflows = false;
+        for (const StageScheduleSpec &st : fs.stages) {
+            uint64_t sd[3];
+            stage_static_gpu_thread_dims(st, sd);
+            const uint64_t c0 = (std::max)(host_mx[0], sd[0]);
+            const uint64_t c1 = (std::max)(host_mx[1], sd[1]);
+            const uint64_t c2 = (std::max)(host_mx[2], sd[2]);
+            if (c0 * c1 * c2 > max_wg) {
+                overflows = true;
+                break;
+            }
+        }
+        if (overflows) {
+            fs = build_safe_root_func_spec(dag.nodes[i], trace, target, hw, gtune);
+        }
+    }
+}
+
 // `MemoryType::Tile` MMA lowering (`ExtractWMMAOperations` / `ExtractTileOperations`) rejects
 // stores with runtime tail predicates. If a `Tile` Func's anchor or update RVar lacks constant
 // tile-divisible bounds, demote the `Tile` allocation and rebuild its stages safely.
@@ -242,23 +387,96 @@ void sanitize_tile_memory_allocations(ScheduleTree &tree,
 
 void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
                                            const FuncGraphInfo &dag,
-                                           const TraceReport *trace) {
+                                           const TraceReport *trace,
+                                           const std::vector<bool> *active = nullptr) {
     for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        if (active != nullptr && !(*active)[i]) {
+            continue;
+        }
         FuncScheduleSpec &spec = tree.funcs[i];
+        const bool any_vn_bounds = std::any_of(
+            spec.stagings.begin(), spec.stagings.end(),
+            [](const StagingSpec &vn) { return !vn.bound_extents.empty(); });
+        if (spec.bound_extents.empty() && !any_vn_bounds) {
+            continue;
+        }
         const FuncNode &node = dag.nodes[i];
+        const std::vector<std::string> p_args = get_pure_storage_args(node);
+        auto prune_invalid_bound_dims = [&](std::vector<BoundExtentSpec> &bes) {
+            bes.erase(
+                std::remove_if(bes.begin(), bes.end(),
+                               [&](const BoundExtentSpec &be) {
+                                   return be.extent <= 0 ||
+                                          std::find(p_args.begin(), p_args.end(), be.dim_var) == p_args.end();
+                               }),
+                bes.end());
+        };
+        prune_invalid_bound_dims(spec.bound_extents);
+
+        if (!spec.bound_extents.empty() && spec.placement == PlacementKind::ComputeRoot) {
+            spec.bound_extents.erase(
+                std::remove_if(spec.bound_extents.begin(), spec.bound_extents.end(),
+                               [&](const BoundExtentSpec &be) {
+                                   for (size_t d = 0; d < node.root_bounds.size(); ++d) {
+                                       if (node.root_bounds[d].var == be.dim_var &&
+                                           node.root_bounds[d].is_constant &&
+                                           be.extent < node.root_bounds[d].extent_est) {
+                                           return true;
+                                       }
+                                   }
+                                   return false;
+                               }),
+                spec.bound_extents.end());
+        }
+
         if (!spec.bound_extents.empty() && !spec.compute_at_func.empty() &&
             (spec.placement == PlacementKind::ComputeAt ||
              spec.placement == PlacementKind::StoreAtComputeAt)) {
             drop_bounds_not_covering_site(spec.bound_extents, tree, dag, trace, node,
                                           spec.compute_at_func, spec.compute_at_var);
+            if (!spec.bound_extents.empty() &&
+                spec.placement == PlacementKind::StoreAtComputeAt &&
+                !spec.store_at_func.empty() && !spec.store_at_var.empty()) {
+                std::vector<int64_t> store_req;
+                if (spec.store_at_var == "__root") {
+                    for (const DimBound &db : node.root_bounds) {
+                        store_req.push_back(db.extent_est);
+                    }
+                } else if (const FuncNode *s_site = dag.find_node(spec.store_at_func);
+                           s_site != nullptr && s_site->topo_index >= 0 &&
+                           s_site->topo_index < static_cast<int>(tree.funcs.size())) {
+                    store_req = required_producer_box_at(
+                        dag, trace, node, *s_site, tree.funcs[s_site->topo_index], spec.store_at_var);
+                }
+                spec.bound_extents.erase(
+                    std::remove_if(spec.bound_extents.begin(), spec.bound_extents.end(),
+                                   [&](const BoundExtentSpec &be) {
+                                       if (spec.fold_storage.has_value() &&
+                                           spec.fold_storage->dim_var == be.dim_var) {
+                                           return be.extent < spec.fold_storage->factor;
+                                       }
+                                       for (size_t d = 0; d < node.root_bounds.size() && d < store_req.size(); ++d) {
+                                           if (node.root_bounds[d].var == be.dim_var) {
+                                               return be.extent < store_req[d];
+                                           }
+                                       }
+                                       return false;
+                                   }),
+                    spec.bound_extents.end());
+            }
         }
         for (StagingSpec &vn : spec.stagings) {
-            if (vn.kind == StagingKind::WrapEdge && vn.stage_loads_in_registers &&
+            prune_invalid_bound_dims(vn.bound_extents);
+            if ((vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) &&
                 !vn.bound_extents.empty()) {
                 const std::string site_fn =
-                    vn.consumer_funcs.size() == 1 ? vn.consumer_funcs[0] : vn.effective_anchor_func();
+                    (vn.stage_loads_in_registers && vn.consumer_funcs.size() == 1) ?
+                        vn.consumer_funcs[0] :
+                        vn.effective_anchor_func();
                 const std::string site_var =
-                    !vn.reg_compute_at_var.empty() ? vn.reg_compute_at_var : vn.compute_at_var;
+                    (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty()) ?
+                        vn.reg_compute_at_var :
+                        vn.compute_at_var;
                 if (!site_fn.empty() && !site_var.empty()) {
                     drop_bounds_not_covering_site(vn.bound_extents, tree, dag, trace, node,
                                                   site_fn, site_var);
@@ -268,17 +486,42 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree,
     }
 }
 
-// Returns true if `node` is a single-stage, non-output, non-extern, non-async Func with no child
-// computed/stored inside it and a placement eligible for `compute_with` fusion.
-// Inputs: `node`, `spec`, `has_child_computed_at`. Outputs: bool. Side effects: none.
+bool has_any_specializations(const FuncNode &node, const FuncScheduleSpec &spec) {
+    return !spec.specializations.empty() ||
+           !spec.param_guards.empty() ||
+           !spec.stage_specializations.empty() ||
+           node.has_user_specializations;
+}
+
+bool compatible_output_domains(const FuncNode &na, const FuncNode &nb) {
+    if (na.root_bounds.empty() || na.root_bounds.size() != nb.root_bounds.size()) {
+        return false;
+    }
+    for (size_t d = 0; d < na.root_bounds.size(); ++d) {
+        if (na.root_bounds[d].is_constant != nb.root_bounds[d].is_constant ||
+            na.root_bounds[d].extent_est != nb.root_bounds[d].extent_est) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns true if `node` is a single-stage, non-extern, non-wrapper, non-async, unspecialized
+// Func with no child computed/stored inside it and a placement eligible for `compute_with` fusion.
 bool is_eligible_for_compute_with(const FuncNode &node,
                                   const FuncScheduleSpec &spec,
                                   const std::set<std::string> &has_child_computed_at) {
-    if (node.is_output || is_extern_func(node) || num_func_stages(node) != 1 || spec.async_producer) {
+    if (is_extern_func(node) || node.is_wrapper || num_func_stages(node) != 1 || spec.async_producer) {
         return false;
     }
-    if (spec.stages.size() != 1 || has_child_computed_at.count(node.name) > 0) {
+    if (spec.stages.size() != 1 || has_any_specializations(node, spec) ||
+        has_child_computed_at.count(node.name) > 0) {
         return false;
+    }
+    if (node.is_output) {
+        return spec.placement == PlacementKind::ComputeRoot &&
+               spec.stagings.empty() &&
+               !node.root_bounds.empty();
     }
     return spec.placement == PlacementKind::ComputeRoot ||
            spec.placement == PlacementKind::ComputeAt ||
@@ -306,15 +549,48 @@ bool same_loop_shape(const SimulatedLoop &a, const SimulatedLoop &b) {
     return a.var == b.var && a.annotation == b.annotation && a.is_rvar == b.is_rvar;
 }
 
-// Returns true if `na` and `nb` read from at least one common producer Func.
-// Inputs: `na`, `nb`. Outputs: bool. Side effects: none.
-bool shares_common_producer(const FuncNode &na, const FuncNode &nb) {
+// Returns true if `na` and `nb` read from at least one common producer Func (including through
+// inlined intermediates when pairing sibling outputs).
+bool shares_common_producer(const FuncGraphInfo &dag,
+                            const ScheduleTree &tree,
+                            const FuncNode &na,
+                            const FuncNode &nb) {
     for (const std::string &pa : na.producers) {
         if (std::find(nb.producers.begin(), nb.producers.end(), pa) != nb.producers.end()) {
             return true;
         }
     }
-    return false;
+    if (!na.is_output || !nb.is_output) {
+        return false;
+    }
+    auto collect_effective_producers = [&](const FuncNode &start) {
+        std::set<std::string> eff;
+        std::vector<const FuncNode *> stack = {&start};
+        std::set<int> seen = {start.topo_index};
+        while (!stack.empty()) {
+            const FuncNode *cur = stack.back();
+            stack.pop_back();
+            for (const std::string &pname : cur->producers) {
+                eff.insert(pname);
+                const FuncNode *pn = dag.find_node(pname);
+                if (pn != nullptr && pn->topo_index >= 0 &&
+                    static_cast<size_t>(pn->topo_index) < tree.funcs.size() &&
+                    tree.funcs[pn->topo_index].placement == PlacementKind::ComputeInline &&
+                    seen.insert(pn->topo_index).second) {
+                    stack.push_back(pn);
+                }
+            }
+        }
+        return eff;
+    };
+    const std::set<std::string> eff_a = collect_effective_producers(na);
+    const std::set<std::string> eff_b = collect_effective_producers(nb);
+    for (const std::string &pa : eff_a) {
+        if (eff_b.count(pa) > 0) {
+            return true;
+        }
+    }
+    return eff_a.empty() && eff_b.empty() && !dag.inferred_args.empty();
 }
 
 // Returns true if `sta` and `stb` have equal fuse counts and identical split directives.
@@ -374,6 +650,7 @@ void clear_storage_directives(FuncScheduleSpec &spec) {
 // Func can carry. Locks, guards, specializations, virtual nodes, and `est_*` annotations are kept.
 void clear_materialization_fields(FuncScheduleSpec &spec) {
     spec.stages.clear();
+    spec.stage_specializations.clear();
     spec.clear_anchors();
     spec.target_directives.erase(
         std::remove_if(spec.target_directives.begin(), spec.target_directives.end(),
@@ -385,6 +662,176 @@ void clear_materialization_fields(FuncScheduleSpec &spec) {
     spec.tile_x = 1;
     spec.tile_y = 1;
     spec.unroll_factor = 1;
+}
+
+// Returns true when `node` must execute on the host CPU despite targeting a GPU backend
+// (`CutReason::HostOnlyType` or unsupported 64-bit types on a non-output Func).
+bool is_host_only_gpu_func(const FuncNode &node, const HardwareCapabilities &caps) {
+    if (!caps.is_gpu || is_extern_func(node)) {
+        return false;
+    }
+    if (node.cut_reason == CutReason::HostOnlyType) {
+        return true;
+    }
+    return !node.is_output &&
+           ((node.uses_fp64 && !caps.supports_fp64) ||
+            (node.uses_int64 && !caps.supports_int64));
+}
+
+// Converts GPU block/thread/lane bindings on `st` to legal host-CPU bindings (`Parallel` on the
+// outermost `GPUBlock`, `Serial` on remaining `GPUBlock`s, and `Vectorize` on an inner constant
+// dim0 split `<= 8` or `Serial` otherwise).
+void convert_gpu_stage_bindings_to_host_cpu(const FuncNode &node,
+                                            const TraceReport *trace,
+                                            const HardwareCapabilities &caps,
+                                            StageScheduleSpec &st) {
+    st.target_directives.erase(
+        std::remove_if(st.target_directives.begin(), st.target_directives.end(),
+                       [](const TargetDirective &td) {
+                           return td.kind == TargetDirectiveKind::CUDAMaxRegisters ||
+                                  td.kind == TargetDirectiveKind::StoreInTile;
+                       }),
+        st.target_directives.end());
+
+    const std::vector<std::string> p_args = get_pure_storage_args(node);
+    const std::string dim0_var =
+        !p_args.empty() ? p_args[0] :
+                          (!node.root_bounds.empty() ? node.root_bounds[0].var : std::string{});
+    std::set<std::string> dim0_derived_vars;
+    if (!dim0_var.empty()) {
+        dim0_derived_vars.insert(dim0_var);
+        for (const SplitDirective &sp : st.splits) {
+            if (!sp.is_rvar && dim0_derived_vars.count(sp.old_var) > 0) {
+                dim0_derived_vars.insert(sp.outer_var);
+                dim0_derived_vars.insert(sp.inner_var);
+            }
+        }
+    }
+
+    auto is_small_const_dim0_inner_split = [&](const std::string &var) {
+        if (dim0_var.empty() || st.use_atomic) {
+            return false;
+        }
+        for (const SplitDirective &sp : st.splits) {
+            if (!sp.is_rvar &&
+                sp.inner_var == var &&
+                dim0_derived_vars.count(sp.old_var) > 0 &&
+                sp.symbolic_kind == SymbolicSplitKind::Constant &&
+                sp.factor >= 2 && sp.factor <= 8) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    SimulatedStage sim = simulate_stage_loops(node, trace, st);
+    std::string outermost_block_var;
+    if (caps.supports_cpu_threads) {
+        if (sim.valid && !sim.inner_to_outer.empty()) {
+            for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
+                const SimulatedLoop &sl = sim.inner_to_outer[static_cast<size_t>(k)];
+                if (sl.annotation == LoopAnnotation::Parallel) {
+                    continue;
+                }
+                if (sl.annotation == LoopAnnotation::GPUBlock) {
+                    outermost_block_var = sl.var;
+                }
+                break;
+            }
+        } else {
+            for (auto it = st.bindings.rbegin(); it != st.bindings.rend(); ++it) {
+                if (it->annotation == LoopAnnotation::GPUBlock) {
+                    outermost_block_var = it->var;
+                    break;
+                }
+            }
+        }
+    }
+
+    bool has_vec = std::any_of(st.bindings.begin(), st.bindings.end(), [](const LoopBinding &lb) {
+        return lb.annotation == LoopAnnotation::Vectorize;
+    });
+
+    for (LoopBinding &lb : st.bindings) {
+        if (lb.annotation == LoopAnnotation::GPUBlock) {
+            if (!outermost_block_var.empty() && lb.var == outermost_block_var) {
+                lb.annotation = LoopAnnotation::Parallel;
+                outermost_block_var.clear();
+            } else {
+                lb.annotation = LoopAnnotation::Serial;
+            }
+        } else if (lb.annotation == LoopAnnotation::GPUThread ||
+                   lb.annotation == LoopAnnotation::GPULane) {
+            if (!has_vec && !lb.is_rvar && is_small_const_dim0_inner_split(lb.var)) {
+                lb.annotation = LoopAnnotation::Vectorize;
+                has_vec = true;
+            } else {
+                lb.annotation = LoopAnnotation::Serial;
+            }
+        }
+    }
+
+    st.bindings.erase(
+        std::remove_if(st.bindings.begin(), st.bindings.end(),
+                       [](const LoopBinding &lb) {
+                           return lb.annotation == LoopAnnotation::Serial &&
+                                  lb.partition == Partition::Auto;
+                       }),
+        st.bindings.end());
+}
+
+// Forces a host-only 64-bit `Func` on a GPU target to `ComputeRoot` on the host CPU and strips
+// GPU memory types, GPU-only stagings, `CUDAMaxRegisters`/`StoreInTile`, and GPU loop bindings.
+void sanitize_host_only_gpu_func(const FuncNode &node,
+                                 const TraceReport *trace,
+                                 const HardwareCapabilities &caps,
+                                 FuncScheduleSpec &spec) {
+    spec.placement = PlacementKind::ComputeRoot;
+    spec.clear_anchors();
+    spec.fold_storage.reset();
+    spec.hoist_storage = false;
+    spec.async_producer = false;
+
+    if (spec.memory_type == MemoryType::GPUShared ||
+        spec.memory_type == MemoryType::GPUSharedAsync ||
+        spec.memory_type == MemoryType::Register ||
+        spec.memory_type == MemoryType::Tile) {
+        spec.memory_type = MemoryType::Auto;
+    }
+
+    const bool output_type_unsupported =
+        node.output_types.empty() ||
+        std::any_of(node.output_types.begin(), node.output_types.end(),
+                    [&](const Type &t) { return !caps.supports_device_type(t); });
+    spec.stagings.erase(
+        std::remove_if(spec.stagings.begin(), spec.stagings.end(),
+                       [&](const StagingSpec &vn) {
+                           return output_type_unsupported ||
+                                  vn.kind == StagingKind::SelfWrapRoot ||
+                                  vn.kind == StagingKind::SplitCone ||
+                                  vn.memory_type == MemoryType::GPUShared ||
+                                  vn.memory_type == MemoryType::GPUSharedAsync ||
+                                  vn.memory_type == MemoryType::Register ||
+                                  vn.memory_type == MemoryType::Tile;
+                       }),
+        spec.stagings.end());
+
+    spec.target_directives.erase(
+        std::remove_if(spec.target_directives.begin(), spec.target_directives.end(),
+                       [](const TargetDirective &td) {
+                           return td.kind == TargetDirectiveKind::CUDAMaxRegisters ||
+                                  td.kind == TargetDirectiveKind::StoreInTile;
+                       }),
+        spec.target_directives.end());
+
+    for (StageScheduleSpec &st : spec.stages) {
+        convert_gpu_stage_bindings_to_host_cpu(node, trace, caps, st);
+    }
+    for (StageSpecialization &ss : spec.stage_specializations) {
+        if (ss.stage_override.has_value()) {
+            convert_gpu_stage_bindings_to_host_cpu(node, trace, caps, *ss.stage_override);
+        }
+    }
 }
 
 // Normalizes a Func's placement, storage layout, memory type, alignment, and folding
@@ -407,6 +854,11 @@ void normalize_func_placement_and_storage(int func_index,
         spec.func_name = node.name;
         spec.placement = PlacementKind::ComputeRoot;
         return;
+    }
+
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    if (is_host_only_gpu_func(node, target_caps)) {
+        sanitize_host_only_gpu_func(node, trace, target_caps, spec);
     }
 
     // Enforce `ComputeRoot` on all structural cuts throughout baseline generation and Phase 2/3
@@ -445,7 +897,6 @@ void normalize_func_placement_and_storage(int func_index,
         clear_storage_directives(spec);
     }
 
-    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     const TargetDirectiveRegistry &dir_reg = TargetDirectiveRegistry::instance();
     spec.target_directives.erase(
         std::remove_if(spec.target_directives.begin(), spec.target_directives.end(),
@@ -526,6 +977,11 @@ bool sanitize_gpu_nested_scope(const FuncGraphInfo &dag,
             lcp[k].annotation == LoopAnnotation::GPULane) {
             inside_gpu_thread = true;
         }
+    }
+    if (!inside_gpu_block &&
+        (spec.memory_type == MemoryType::GPUShared ||
+         spec.memory_type == MemoryType::GPUSharedAsync)) {
+        return false;
     }
     if (inside_gpu_thread &&
         spec.memory_type != MemoryType::Register &&
@@ -650,15 +1106,139 @@ bool verify_lca_scope_and_sanitize_gpu_nesting(
     return true;
 }
 
+// Sanitizes symbolic split kinds and cleans up nonexistent or GPU `never_partition_all`
+// `LoopBinding` entries on a single `StageScheduleSpec`.
+void sanitize_stage_splits_and_bindings(const FuncNode &node,
+                                        const TraceReport *trace,
+                                        const HardwareCapabilities &caps,
+                                        PlacementKind placement,
+                                        bool never_partition_all,
+                                        StageScheduleSpec &st) {
+    std::set<std::string> vec_or_unroll_vars;
+    for (const LoopBinding &lb : st.bindings) {
+        if (lb.annotation == LoopAnnotation::Vectorize || lb.annotation == LoopAnnotation::Unroll) {
+            vec_or_unroll_vars.insert(lb.var);
+        }
+    }
+    for (SplitDirective &sp : st.splits) {
+        if (sp.symbolic_kind != SymbolicSplitKind::Constant &&
+            (sp.is_rvar ||
+             placement != PlacementKind::ComputeRoot ||
+             st.stage_index != 0 ||
+             caps.is_gpu ||
+             vec_or_unroll_vars.count(sp.inner_var) > 0)) {
+            sp.symbolic_kind = SymbolicSplitKind::Constant;
+            sp.min_work_units = 0;
+            sp.target_tasks = 0;
+        }
+    }
+
+    const int n_st = num_func_stages(node);
+    if (st.stage_index < 0 || st.stage_index >= n_st) {
+        return;
+    }
+
+    StageScheduleSpec shape_only = st;
+    shape_only.bindings.clear();
+    const SimulatedStage shape_sim = simulate_stage_loops(node, trace, shape_only);
+    if (!shape_sim.valid) {
+        return;
+    }
+
+    std::set<std::string> valid_vars;
+    for (const SimulatedLoop &sl : shape_sim.inner_to_outer) {
+        valid_vars.insert(sl.var);
+    }
+
+    const bool has_gpu_binding = std::any_of(
+        st.bindings.begin(), st.bindings.end(),
+        [&](const LoopBinding &lb) {
+            return valid_vars.count(lb.var) > 0 &&
+                   (lb.annotation == LoopAnnotation::GPUBlock ||
+                    lb.annotation == LoopAnnotation::GPUThread ||
+                    lb.annotation == LoopAnnotation::GPULane);
+        });
+
+    std::vector<LoopBinding> kept_bindings;
+    kept_bindings.reserve(st.bindings.size());
+    for (LoopBinding lb : st.bindings) {
+        if (valid_vars.count(lb.var) == 0) {
+            continue;
+        }
+        if (has_gpu_binding && never_partition_all) {
+            lb.partition = Partition::Auto;
+        }
+        if (lb.annotation == LoopAnnotation::Serial && lb.partition == Partition::Auto) {
+            continue;
+        }
+        kept_bindings.push_back(std::move(lb));
+    }
+    st.bindings = std::move(kept_bindings);
+}
+
+void sanitize_func_stage_bindings_and_splits(const FuncNode &node,
+                                             const TraceReport *trace,
+                                             const HardwareCapabilities &caps,
+                                             FuncScheduleSpec &spec) {
+    for (StageScheduleSpec &st : spec.stages) {
+        sanitize_stage_splits_and_bindings(
+            node, trace, caps, spec.placement, spec.never_partition_all, st);
+    }
+}
+
+// Sanitizes `spec.stage_specializations`, dropping entries with empty guards or out-of-range
+// `stage_index` and normalizing `stage_override` tail strategies, symbolic splits, and bindings.
+void sanitize_stage_specializations(const FuncNode &node,
+                                    const TraceReport *trace,
+                                    const HardwareCapabilities &caps,
+                                    FuncScheduleSpec &spec) {
+    if (spec.stage_specializations.empty()) {
+        return;
+    }
+    if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline) {
+        spec.stage_specializations.clear();
+        return;
+    }
+    const int n_st = num_func_stages(node);
+    std::vector<StageSpecialization> kept;
+    kept.reserve(spec.stage_specializations.size());
+    for (StageSpecialization &ss : spec.stage_specializations) {
+        ss.guards.erase(
+            std::remove_if(ss.guards.begin(), ss.guards.end(),
+                           [](const GuardAtom &ga) {
+                               if (ga.kind == GuardKind::ScalarEq || ga.kind == GuardKind::ScalarLe) {
+                                   return ga.param_name.empty();
+                               }
+                               return ga.dim_index < 0;
+                           }),
+            ss.guards.end());
+        if (ss.guards.empty() || ss.stage_index < 0 || ss.stage_index >= n_st) {
+            continue;
+        }
+        if (ss.stage_override.has_value()) {
+            ss.stage_override->stage_index = ss.stage_index;
+            ss.stage_override->rfactor = RFactorSpec{};
+            for (SplitDirective &osd : ss.stage_override->splits) {
+                osd.tail = sanitize_tail_strategy(osd.tail, osd.is_rvar, ss.stage_index);
+            }
+            sanitize_stage_splits_and_bindings(
+                node, trace, caps, spec.placement, spec.never_partition_all, *ss.stage_override);
+        }
+        kept.push_back(std::move(ss));
+    }
+    spec.stage_specializations = std::move(kept);
+}
+
 // Checks that every stage in `spec.stages` has a valid index, simulates cleanly, obeys
 // 3D GPU block/thread limits, and keeps CPU `Parallel` loops outermost.
 // Inputs: `node`, `trace`, `target`, `spec`, `n_st`. Outputs: bool. Side effects: none.
 bool are_func_stages_valid(const FuncNode &node,
                            const TraceReport *trace,
                            const HardwareModel &hw_model,
+                           const HardwareCapabilities &target_caps,
                            const FuncScheduleSpec &spec,
                            int n_st) {
-    const bool is_gpu = hw_model.caps.is_gpu;
+    const bool is_gpu = hw_model.caps.is_gpu && !is_host_only_gpu_func(node, target_caps);
     for (const StageScheduleSpec &st : spec.stages) {
         if (st.stage_index < 0 || st.stage_index >= n_st) {
             return false;
@@ -699,8 +1279,10 @@ bool are_func_stages_valid(const FuncNode &node,
             if (!is_gpu) {
                 if (sl.annotation == LoopAnnotation::Parallel) {
                     seen_cpu_par = true;
-                } else if (seen_cpu_par) {
-                    // Non-parallel loops outside a Parallel loop cause repeated thread-pool dispatch.
+                } else if (seen_cpu_par && sl.total_extent_est > 1 &&
+                           !(sl.is_rvar && st.allow_race_conditions)) {
+                    // Non-parallel loops outside a Parallel loop cause repeated thread-pool dispatch
+                    // (except unit-extent pure loops and sequential outer RVars over an injective scatter).
                     return false;
                 }
             }
@@ -753,6 +1335,8 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
         }
         return found_sme_var && !illegal_inner_parallel;
     };
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    sanitize_func_stage_bindings_and_splits(node, trace, target_caps, spec);
     for (StageScheduleSpec &st : spec.stages) {
         st.target_directives.erase(
             std::remove_if(st.target_directives.begin(), st.target_directives.end(),
@@ -762,7 +1346,7 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
                            }),
             st.target_directives.end());
     }
-    if (!are_func_stages_valid(node, trace, hw_model, spec, n_st)) {
+    if (!are_func_stages_valid(node, trace, hw_model, target_caps, spec, n_st)) {
         spec = build_safe_root_func_spec(node, trace, target, hw, gtune);
         enclosing_prefix.clear();
     }
@@ -774,46 +1358,93 @@ void validate_or_rebuild_func_stages(const FuncNode &node,
     out_scopes = build_stage_scope_paths(node, spec, trace, enclosing_prefix);
 }
 
-// Verifies that `sa`'s `compute_with` target exists, shares placement, is single-stage,
-// and matches loop names, annotations, and RVar flags from `compute_with_var` outward.
-// Inputs: `dag`, `tree`, `trace`, `func_idx`, `sa`. Outputs: bool. Side effects: none.
+// Verifies that `sa`'s `compute_with` target exists, shares placement, is eligible and
+// cycle-free, and matches loop names, annotations, and RVar flags from `compute_with_var` outward.
 bool is_valid_compute_with_pair(const FuncGraphInfo &dag,
                                 const ScheduleTree &tree,
                                 const TraceReport *trace,
                                 int func_idx,
-                                const FuncScheduleSpec &sa) {
+                                const FuncScheduleSpec &sa,
+                                const std::set<std::string> &has_child_computed_at,
+                                int max_output_peers) {
+    const FuncNode &na = dag.nodes[func_idx];
     const FuncNode *nb = dag.find_node(sa.compute_with_func);
-    if (nb == nullptr || nb->topo_index == func_idx) {
+    if (nb == nullptr || nb->topo_index == func_idx ||
+        nb->topo_index < 0 || static_cast<size_t>(nb->topo_index) >= tree.funcs.size()) {
         return false;
     }
     const FuncScheduleSpec &sb = tree.funcs[nb->topo_index];
-    if (sa.async_producer || sb.async_producer) {
+    if (!is_eligible_for_compute_with(na, sa, has_child_computed_at) ||
+        !is_eligible_for_compute_with(*nb, sb, has_child_computed_at)) {
         return false;
     }
+    if (na.is_output != nb->is_output) {
+        return false;
+    }
+    if (na.is_output && (max_output_peers < 2 || !compatible_output_domains(na, *nb))) {
+        return false;
+    }
+    if (has_transitive_path(dag, func_idx, nb->topo_index) ||
+        has_transitive_path(dag, nb->topo_index, func_idx)) {
+        return false;
+    }
+
+    // Reject `compute_with` cycles (`f0 -> f1 -> ... -> f0`).
+    {
+        std::set<int> visited_chain = {func_idx};
+        const FuncNode *cur = nb;
+        while (cur != nullptr) {
+            if (!visited_chain.insert(cur->topo_index).second) {
+                return false;
+            }
+            if (cur->topo_index < 0 || static_cast<size_t>(cur->topo_index) >= tree.funcs.size()) {
+                return false;
+            }
+            const std::string &next_name = tree.funcs[cur->topo_index].compute_with_func;
+            cur = next_name.empty() ? nullptr : dag.find_node(next_name);
+        }
+    }
+
     if (!share_compute_site(sa, sb) || sa.stages.size() != 1 || sb.stages.size() != 1) {
         return false;
     }
-
     if (sa.stages[0].sme_streaming_var() != sb.stages[0].sme_streaming_var()) {
         return false;
     }
-    SimulatedStage sim_a = simulate_stage_loops(dag.nodes[func_idx], trace, sa.stages[0]);
+    SimulatedStage sim_a = simulate_stage_loops(na, trace, sa.stages[0]);
     SimulatedStage sim_b = simulate_stage_loops(*nb, trace, sb.stages[0]);
-    if (!sim_a.valid || !sim_b.valid ||
-        sim_a.inner_to_outer.size() != sim_b.inner_to_outer.size()) {
+    if (!sim_a.valid || !sim_b.valid) {
         return false;
     }
 
-    int match_pos = -1;
+    int pos_a = -1;
     for (int k = 0; k < static_cast<int>(sim_a.inner_to_outer.size()); ++k) {
         if (sim_a.inner_to_outer[k].var == sa.compute_with_var) {
-            match_pos = k;
+            pos_a = k;
+            break;
         }
-        if (match_pos >= 0 && !same_loop_shape(sim_a.inner_to_outer[k], sim_b.inner_to_outer[k])) {
+    }
+    int pos_b = -1;
+    for (int k = 0; k < static_cast<int>(sim_b.inner_to_outer.size()); ++k) {
+        if (sim_b.inner_to_outer[k].var == sa.compute_with_var) {
+            pos_b = k;
+            break;
+        }
+    }
+    if (pos_a < 0 || pos_b < 0) {
+        return false;
+    }
+    const int n_fused_a = static_cast<int>(sim_a.inner_to_outer.size()) - pos_a;
+    const int n_fused_b = static_cast<int>(sim_b.inner_to_outer.size()) - pos_b;
+    if (n_fused_a != n_fused_b || n_fused_a < 1) {
+        return false;
+    }
+    for (int off = 0; off < n_fused_a; ++off) {
+        if (!same_loop_shape(sim_a.inner_to_outer[pos_a + off], sim_b.inner_to_outer[pos_b + off])) {
             return false;
         }
     }
-    return match_pos >= 0;
+    return true;
 }
 
 // Read-only inputs shared by the per-Func directive checks of `legalize_schedule`.
@@ -1024,18 +1655,99 @@ void prune_illegal_prefetches(const DirectiveCheckContext &ctx, ScheduleTree &tr
     }
 }
 
-// Drops `.specialize()` and parameter guards on Func `func_idx` when it uses `compute_with`, when
-// any Func in `tree` is `.async()`, or on DAGs with more than 3 subgraphs.
+// Drops `.specialize()`, parameter guards, and stage specializations on Func `func_idx` when it
+// participates in `compute_with`, when any Func in `tree` is `.async()`, or on DAGs with > 3 subgraphs.
 void suppress_unsafe_specializations(const DirectiveCheckContext &ctx, ScheduleTree &tree, int func_idx) {
     FuncScheduleSpec &sa = tree.funcs[func_idx];
-    if (sa.specializations.empty() && sa.param_guards.empty()) {
+    if (sa.specializations.empty() && sa.param_guards.empty() && sa.stage_specializations.empty()) {
         return;
     }
     const bool any_async = std::any_of(tree.funcs.begin(), tree.funcs.end(),
                                        [](const FuncScheduleSpec &f) { return f.async_producer; });
-    if (!sa.compute_with_func.empty() || ctx.dag.subgraphs.size() > 3 || any_async) {
+    const bool in_compute_with =
+        !sa.compute_with_func.empty() ||
+        (!sa.func_name.empty() &&
+         std::any_of(tree.funcs.begin(), tree.funcs.end(),
+                     [&](const FuncScheduleSpec &f) { return f.compute_with_func == sa.func_name; }));
+    if (in_compute_with || ctx.dag.subgraphs.size() > 3 || any_async) {
         sa.specializations.clear();
         sa.param_guards.clear();
+        sa.stage_specializations.clear();
+    }
+}
+
+bool reads_boundary_clamp_inline(const FuncGraphInfo &dag,
+                                 const ScheduleTree &tree,
+                                 int func_idx) {
+    if (func_idx < 0 || static_cast<size_t>(func_idx) >= dag.nodes.size()) {
+        return false;
+    }
+    if (dag.nodes[static_cast<size_t>(func_idx)].has_boundary_clamp_select) {
+        return true;
+    }
+    std::vector<int> stack = {func_idx};
+    std::set<int> seen = {func_idx};
+    while (!stack.empty()) {
+        const int cur = stack.back();
+        stack.pop_back();
+        for (const std::string &pname : dag.nodes[static_cast<size_t>(cur)].producers) {
+            const FuncNode *pn = dag.find_node(pname);
+            if (pn == nullptr || pn->topo_index < 0 ||
+                static_cast<size_t>(pn->topo_index) >= tree.funcs.size() ||
+                !seen.insert(pn->topo_index).second) {
+                continue;
+            }
+            if (tree.funcs[static_cast<size_t>(pn->topo_index)].placement ==
+                PlacementKind::ComputeInline) {
+                if (pn->has_boundary_clamp_select) {
+                    return true;
+                }
+                stack.push_back(pn->topo_index);
+            }
+        }
+    }
+    return false;
+}
+
+void promote_clamped_update_simd_partitions(const FuncGraphInfo &dag,
+                                            ScheduleTree &tree,
+                                            const HardwareCapabilities &caps,
+                                            const GrammarConfig &gtune,
+                                            const std::vector<bool> *active = nullptr) {
+    if (caps.is_gpu || !is_directive_allowed(gtune, ScheduleDirective::Partition)) {
+        return;
+    }
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        if (active != nullptr && !(*active)[i]) {
+            continue;
+        }
+        const FuncNode &node = dag.nodes[i];
+        FuncScheduleSpec &spec = tree.funcs[i];
+        if (is_extern_func(node) ||
+            spec.placement == PlacementKind::ComputeInline ||
+            spec.has_lock(ScheduleLock::Stages) ||
+            spec.never_partition_all ||
+            node.stages.size() < 2) {
+            continue;
+        }
+        bool checked_clamp = false;
+        bool has_clamp = false;
+        for (StageScheduleSpec &st : spec.stages) {
+            if (st.stage_index < 1 || static_cast<size_t>(st.stage_index) >= node.stages.size()) {
+                continue;
+            }
+            for (LoopBinding &lb : st.bindings) {
+                if (lb.annotation == LoopAnnotation::Vectorize && lb.partition == Partition::Auto) {
+                    if (!checked_clamp) {
+                        has_clamp = reads_boundary_clamp_inline(dag, tree, static_cast<int>(i));
+                        checked_clamp = true;
+                    }
+                    if (has_clamp) {
+                        lb.partition = Partition::Always;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1352,6 +2064,24 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx,
         return tree.funcs[func_idx].placement == PlacementKind::ComputeRoot &&
                !ctx.dag.nodes[func_idx].is_output;
     }
+    if (vn.kind == StagingKind::FactorReduction) {
+        if (vn.stage_index < 1) {
+            return false;
+        }
+        const StageScheduleSpec *rf_st = find_stage_spec(tree.funcs[func_idx], vn.stage_index);
+        if (rf_st == nullptr || !rf_st->rfactor.enabled) {
+            return false;
+        }
+        if (vn.anchor_func.empty()) {
+            return vn.align_modulus > 0 ||
+                   vn.memory_type != MemoryType::Auto ||
+                   (ctx.caps.is_gpu && vn.bx >= 2);
+        }
+        return !vn.compute_at_var.empty() &&
+               is_valid_anchor_scope(ctx, tree, vn.anchor_func, vn.compute_at_var, false) &&
+               (vn.store_at_var.empty() ||
+                is_valid_anchor_scope(ctx, tree, vn.anchor_func, vn.store_at_var, false));
+    }
     const std::string eff_anchor = vn.effective_anchor_func();
     const bool allow_thread_anchor =
         (vn.kind == StagingKind::WrapEdge && vn.memory_type == MemoryType::Register &&
@@ -1419,6 +2149,15 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
                                     const FuncGraphInfo &dag,
                                     const TraceReport *trace,
                                     const Subgraph &sg) {
+    try_apply_sibling_compute_with(
+        tree, dag, trace, sg, TacticsConfig{}.max_output_compute_with_peers);
+}
+
+void try_apply_sibling_compute_with(ScheduleTree &tree,
+                                    const FuncGraphInfo &dag,
+                                    const TraceReport *trace,
+                                    const Subgraph &sg,
+                                    int max_output_peers) {
     std::set<std::string> has_child_computed_at;
     for (const FuncScheduleSpec &fs : tree.funcs) {
         if (!is_nested_placement(fs)) {
@@ -1433,32 +2172,60 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
     std::set<int> already_paired;
     for (size_t i = 0; i < sg.func_indices.size(); ++i) {
         const int idx_a = sg.func_indices[i];
-        if (already_paired.count(idx_a) > 0) {
+        if (already_paired.count(idx_a) > 0 ||
+            idx_a < 0 || static_cast<size_t>(idx_a) >= dag.nodes.size() ||
+            static_cast<size_t>(idx_a) >= tree.funcs.size()) {
             continue;
         }
         const FuncNode &na = dag.nodes[idx_a];
         const FuncScheduleSpec &sa = tree.funcs[idx_a];
-        if (!is_eligible_for_compute_with(na, sa, has_child_computed_at)) {
+        if (!sa.compute_with_func.empty() ||
+            !is_eligible_for_compute_with(na, sa, has_child_computed_at)) {
+            continue;
+        }
+        if (na.is_output && max_output_peers < 2) {
             continue;
         }
 
-        for (size_t j = i + 1; j < sg.func_indices.size(); ++j) {
+        SimulatedStage sim_a = simulate_stage_loops(na, trace, sa.stages[0]);
+        if (!sim_a.valid || sim_a.inner_to_outer.size() < 2) {
+            continue;
+        }
+
+        std::vector<int> group = {idx_a};
+        const size_t max_group = na.is_output ? static_cast<size_t>(max_output_peers) : size_t{2};
+
+        for (size_t j = i + 1; j < sg.func_indices.size() && group.size() < max_group; ++j) {
             const int idx_b = sg.func_indices[j];
-            if (already_paired.count(idx_b) > 0) {
+            if (already_paired.count(idx_b) > 0 ||
+                idx_b < 0 || static_cast<size_t>(idx_b) >= dag.nodes.size() ||
+                static_cast<size_t>(idx_b) >= tree.funcs.size()) {
                 continue;
             }
             const FuncNode &nb = dag.nodes[idx_b];
             const FuncScheduleSpec &sb = tree.funcs[idx_b];
-            if (!is_eligible_for_compute_with(nb, sb, has_child_computed_at)) {
+            if (na.is_output != nb.is_output ||
+                !sb.compute_with_func.empty() ||
+                !is_eligible_for_compute_with(nb, sb, has_child_computed_at)) {
+                continue;
+            }
+            if (na.is_output && !compatible_output_domains(na, nb)) {
                 continue;
             }
             if (!share_compute_site(sa, sb)) {
                 continue;
             }
-            if (has_transitive_path(dag, idx_a, idx_b) || has_transitive_path(dag, idx_b, idx_a)) {
+            bool dep_conflict = false;
+            for (int gm : group) {
+                if (has_transitive_path(dag, gm, idx_b) || has_transitive_path(dag, idx_b, gm)) {
+                    dep_conflict = true;
+                    break;
+                }
+            }
+            if (dep_conflict) {
                 continue;
             }
-            if (!shares_common_producer(na, nb)) {
+            if (!shares_common_producer(dag, tree, na, nb)) {
                 continue;
             }
             // Identical effective read sites ensure a fused group is never partially skipped; when
@@ -1481,7 +2248,6 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
                 continue;
             }
 
-            SimulatedStage sim_a = simulate_stage_loops(na, trace, sa.stages[0]);
             SimulatedStage sim_b = simulate_stage_loops(nb, trace, sb.stages[0]);
             if (!have_identical_simulated_loops(sim_a, sim_b)) {
                 continue;
@@ -1499,13 +2265,24 @@ void try_apply_sibling_compute_with(ScheduleTree &tree,
                 }
             }
 
-            // Fuse down to the loop immediately outside the innermost vectorized loop.
-            tree.funcs[idx_a].compute_with_func = nb.name;
-            tree.funcs[idx_a].compute_with_var = sim_a.inner_to_outer[1].var;
-            tree.funcs[idx_a].compute_with_align = LoopAlignStrategy::Auto;
-            already_paired.insert(idx_a);
-            already_paired.insert(idx_b);
-            break;
+            group.push_back(idx_b);
+        }
+
+        if (group.size() >= 2) {
+            // Fuse earlier peers into the last peer in topological order at the loop immediately
+            // outside the innermost vectorized loop.
+            const int sink_idx = group.back();
+            const std::string &sink_name = dag.nodes[sink_idx].name;
+            const std::string &cw_var = sim_a.inner_to_outer[1].var;
+            for (size_t m = 0; m + 1 < group.size(); ++m) {
+                FuncScheduleSpec &ms = tree.funcs[group[m]];
+                ms.compute_with_func = sink_name;
+                ms.compute_with_var = cw_var;
+                ms.compute_with_align = LoopAlignStrategy::Auto;
+            }
+            for (int gm : group) {
+                already_paired.insert(gm);
+            }
         }
     }
 }
@@ -1544,6 +2321,10 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node,
     gpu_base.rdom_strategy = RDomStrategy::RegisterAccum;
 
     apply_stage_schedules(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
+    const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
+    if (is_host_only_gpu_func(node, target_caps)) {
+        sanitize_host_only_gpu_func(node, trace, target_caps, spec);
+    }
     return spec;
 }
 
@@ -1593,15 +2374,21 @@ void strip_disallowed_stage_directives(StageScheduleSpec &st,
     }
 
     std::vector<LoopBinding> kept_bindings;
-    for (const LoopBinding &b : st.bindings) {
+    for (LoopBinding b : st.bindings) {
         if (removed.count(b.var) > 0) {
             continue;
         }
         const std::optional<ScheduleDirective> dir = directive_for(b.annotation);
         if (dir.has_value() && !allow(*dir)) {
+            b.annotation = LoopAnnotation::Serial;
+        }
+        if (!allow(ScheduleDirective::Partition)) {
+            b.partition = Partition::Auto;
+        }
+        if (b.annotation == LoopAnnotation::Serial && b.partition == Partition::Auto) {
             continue;
         }
-        kept_bindings.push_back(b);
+        kept_bindings.push_back(std::move(b));
     }
     st.bindings = std::move(kept_bindings);
 
@@ -1666,8 +2453,16 @@ void strip_disallowed_staging_directives(
             continue;
         }
         const std::string eff_anc = vn.effective_anchor_func();
-        if (vn.kind != StagingKind::SelfWrapRoot &&
-            (!allow(ScheduleDirective::ComputeAt) || var_removed(eff_anc, vn.compute_at_var))) {
+        if (vn.kind == StagingKind::FactorReduction) {
+            if (!vn.anchor_func.empty() &&
+                (!allow(ScheduleDirective::ComputeAt) || var_removed(eff_anc, vn.compute_at_var))) {
+                continue;
+            }
+            if (!allow(ScheduleDirective::GPUBlocks) || !allow(ScheduleDirective::GPUThreads)) {
+                vn.bx = 0;
+            }
+        } else if (vn.kind != StagingKind::SelfWrapRoot &&
+                   (!allow(ScheduleDirective::ComputeAt) || var_removed(eff_anc, vn.compute_at_var))) {
             continue;
         }
         if (vn.kind == StagingKind::SelfWrapRoot && !allow(ScheduleDirective::ComputeAt) &&
@@ -1719,9 +2514,12 @@ void strip_disallowed_staging_directives(
         if (!allow(ScheduleDirective::In)) {
             vn.stage_loads_in_registers = false;
         }
-        if (!allow(ScheduleDirective::BoundExtent)) {
-            vn.bound_extents.clear();
-        }
+        vn.bound_extents.erase(
+            std::remove_if(vn.bound_extents.begin(), vn.bound_extents.end(),
+                           [&](const BoundExtentSpec &be) {
+                               return !allow(directive_for(be));
+                           }),
+            vn.bound_extents.end());
         kept_vn.push_back(std::move(vn));
     }
     sa.stagings = std::move(kept_vn);
@@ -1755,9 +2553,12 @@ void strip_disallowed_func_directives(
         sa.align_dim_var.clear();
         sa.align_modulus = 0;
     }
-    if (!allow(ScheduleDirective::BoundExtent)) {
-        sa.bound_extents.clear();
-    }
+    sa.bound_extents.erase(
+        std::remove_if(sa.bound_extents.begin(), sa.bound_extents.end(),
+                       [&](const BoundExtentSpec &be) {
+                           return !allow(directive_for(be));
+                       }),
+        sa.bound_extents.end());
     if (!allow(ScheduleDirective::FoldStorage)) {
         sa.fold_storage.reset();
     }
@@ -1778,6 +2579,14 @@ void strip_disallowed_func_directives(
     if (!allow(ScheduleDirective::Specialize)) {
         sa.specializations.clear();
         sa.param_guards.clear();
+        sa.stage_specializations.clear();
+    } else {
+        for (StageSpecialization &ss : sa.stage_specializations) {
+            if (ss.stage_override.has_value()) {
+                std::set<std::string> spec_removed;
+                strip_disallowed_stage_directives(*ss.stage_override, mask, spec_removed);
+            }
+        }
     }
     if (!allow(ScheduleDirective::NeverPartitionAll)) {
         sa.never_partition_all = false;
@@ -1828,6 +2637,7 @@ void strip_disallowed_func_directives(
         allow(ScheduleDirective::ComputeInline) && nothing_anchored_to(tree, node.name)) {
         sa.placement = PlacementKind::ComputeInline;
         sa.stages.clear();
+        sa.stage_specializations.clear();
         sa.storage_order.clear();
         sa.align_dim_var.clear();
         sa.align_modulus = 0;
@@ -1864,19 +2674,137 @@ void enforce_allowed_directives(ScheduleTree &tree,
     }
 }
 
+std::vector<bool> build_dirty_legalize_closure(const FuncGraphInfo &dag,
+                                               const ScheduleTree &tree,
+                                               const std::set<std::string> &dirty_funcs) {
+    const int n_funcs = static_cast<int>(dag.nodes.size());
+    std::vector<bool> active(static_cast<size_t>(n_funcs), false);
+    std::set<int> dirty_sgs;
+    auto mark_idx = [&](int idx) -> bool {
+        if (idx >= 0 && idx < n_funcs && !active[static_cast<size_t>(idx)]) {
+            active[static_cast<size_t>(idx)] = true;
+            return true;
+        }
+        return false;
+    };
+    auto mark_name = [&](const std::string &nm) -> bool {
+        if (!nm.empty()) {
+            if (const FuncNode *fn = dag.find_node(nm)) {
+                return mark_idx(fn->topo_index);
+            }
+        }
+        return false;
+    };
+
+    for (const std::string &fn : dirty_funcs) {
+        if (const FuncNode *node = dag.find_node(fn)) {
+            mark_idx(node->topo_index);
+            if (node->subgraph_id >= 0) {
+                dirty_sgs.insert(node->subgraph_id);
+            }
+        }
+    }
+    for (int sg_id : dirty_sgs) {
+        if (sg_id >= 0 && static_cast<size_t>(sg_id) < dag.subgraphs.size()) {
+            for (int idx : dag.subgraphs[static_cast<size_t>(sg_id)].func_indices) {
+                mark_idx(idx);
+            }
+        }
+    }
+    // Include 1-hop DAG neighbors of the subgraph(s) so cross-cut producer/consumer edges have
+    // valid `stage_scopes` for LCA and staging verification.
+    const std::vector<bool> seed_active = active;
+    for (int i = 0; i < n_funcs; ++i) {
+        if (!seed_active[static_cast<size_t>(i)]) {
+            continue;
+        }
+        for (const std::string &pn : dag.nodes[static_cast<size_t>(i)].producers) {
+            mark_name(pn);
+        }
+        for (const std::string &cn : dag.nodes[static_cast<size_t>(i)].consumers) {
+            mark_name(cn);
+        }
+    }
+
+    // Close upward and downward over schedule anchors, `compute_with` peers, and `ComputeInline` chains.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (int i = 0; i < n_funcs; ++i) {
+            const FuncScheduleSpec &sp = tree.funcs[static_cast<size_t>(i)];
+            const FuncNode &fn = dag.nodes[static_cast<size_t>(i)];
+            if (active[static_cast<size_t>(i)]) {
+                changed |= mark_name(sp.compute_at_func);
+                changed |= mark_name(sp.store_at_func);
+                changed |= mark_name(sp.compute_with_func);
+                for (const StagingSpec &vn : sp.stagings) {
+                    changed |= mark_name(vn.effective_anchor_func());
+                    changed |= mark_name(vn.compute_with_peer_func);
+                    for (const std::string &cn : vn.consumer_funcs) {
+                        changed |= mark_name(cn);
+                    }
+                }
+                if (sp.placement == PlacementKind::ComputeInline) {
+                    for (const std::string &pn : fn.producers) {
+                        changed |= mark_name(pn);
+                    }
+                    for (const std::string &cn : fn.consumers) {
+                        changed |= mark_name(cn);
+                    }
+                }
+            } else {
+                auto is_marked = [&](const std::string &nm) {
+                    if (nm.empty()) {
+                        return false;
+                    }
+                    const FuncNode *tn = dag.find_node(nm);
+                    return tn != nullptr && tn->topo_index >= 0 && tn->topo_index < n_funcs &&
+                           active[static_cast<size_t>(tn->topo_index)];
+                };
+                bool touches_active = is_marked(sp.compute_at_func) ||
+                                      is_marked(sp.store_at_func) ||
+                                      is_marked(sp.compute_with_func);
+                for (const StagingSpec &vn : sp.stagings) {
+                    touches_active |= is_marked(vn.effective_anchor_func()) ||
+                                      is_marked(vn.compute_with_peer_func);
+                    for (const std::string &cn : vn.consumer_funcs) {
+                        touches_active |= is_marked(cn);
+                    }
+                }
+                if (touches_active) {
+                    changed |= mark_idx(i);
+                }
+            }
+        }
+    }
+    return active;
+}
+
 void legalize_schedule(ScheduleTree &tree,
                        const FuncGraphInfo &dag,
                        const TraceReport *trace,
                        const Target &target,
                        const HardwareProfile &hw,
-                       const TuningConfig &tuning) {
+                       const TuningConfig &tuning,
+                       const std::set<std::string> *dirty_funcs) {
     const GrammarConfig &gtune = tuning.grammar;
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
 
+    const bool use_dirty_scope =
+        dirty_funcs != nullptr && !dirty_funcs->empty() &&
+        dag.subgraphs.size() > 1 && is_all_directives_allowed(gtune);
+    const std::vector<bool> active =
+        use_dirty_scope ? build_dirty_legalize_closure(dag, tree, *dirty_funcs) :
+                          std::vector<bool>(static_cast<size_t>(n_funcs), true);
+    const std::vector<bool> *active_ptr = use_dirty_scope ? &active : nullptr;
+
     const bool allow_inline = is_directive_allowed(gtune, ScheduleDirective::ComputeInline);
     for (int i = 0; i < n_funcs; ++i) {
+        if (!active[static_cast<size_t>(i)]) {
+            continue;
+        }
         if (!allow_inline && tree.funcs[i].placement == PlacementKind::ComputeInline) {
             tree.funcs[i].placement = PlacementKind::ComputeRoot;
         }
@@ -1886,6 +2814,9 @@ void legalize_schedule(ScheduleTree &tree,
 
     std::vector<std::vector<std::vector<ScopeEntry>>> stage_scopes(n_funcs);
     for (int i = n_funcs - 1; i >= 0; --i) {
+        if (!active[static_cast<size_t>(i)]) {
+            continue;
+        }
         const FuncNode &node = dag.nodes[i];
         FuncScheduleSpec &spec = tree.funcs[i];
         if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline) {
@@ -1934,6 +2865,9 @@ void legalize_schedule(ScheduleTree &tree,
     // Repair transitive `fold_storage` factors and validate every Func's `async_producer` flag
     // before specialization checks scan `tree.funcs`.
     for (int i = 0; i < n_funcs; ++i) {
+        if (!active[static_cast<size_t>(i)]) {
+            continue;
+        }
         repair_fold_storage_factor(ctx, tree, i);
         FuncScheduleSpec &sa = tree.funcs[i];
         if (sa.async_producer && !is_async_producer_legal(ctx, tree, i)) {
@@ -1941,8 +2875,12 @@ void legalize_schedule(ScheduleTree &tree,
         }
     }
     for (int i = 0; i < n_funcs; ++i) {
+        if (!active[static_cast<size_t>(i)]) {
+            continue;
+        }
         FuncScheduleSpec &sa = tree.funcs[i];
         prune_illegal_prefetches(ctx, tree, i);
+        sanitize_stage_specializations(dag.nodes[i], trace, target_caps, sa);
         suppress_unsafe_specializations(ctx, tree, i);
 
         if (!sa.stagings.empty()) {
@@ -1954,18 +2892,74 @@ void legalize_schedule(ScheduleTree &tree,
             }
             sa.stagings = std::move(kept_vn);
         }
+    }
 
-        if (!sa.compute_with_func.empty() && !is_valid_compute_with_pair(dag, tree, trace, i, sa)) {
+    std::set<std::string> has_child_computed_at;
+    for (int i = 0; i < n_funcs; ++i) {
+        if (use_dirty_scope && !active[static_cast<size_t>(i)]) {
+            continue;
+        }
+        const FuncScheduleSpec &fs = tree.funcs[static_cast<size_t>(i)];
+        if (!is_nested_placement(fs)) {
+            continue;
+        }
+        has_child_computed_at.insert(fs.compute_at_func);
+        if (!fs.store_at_func.empty()) {
+            has_child_computed_at.insert(fs.store_at_func);
+        }
+    }
+    const int max_out_cw_peers = tuning.tactics.max_output_compute_with_peers;
+    std::map<int, int> output_cw_peer_count;
+    for (int i = 0; i < n_funcs; ++i) {
+        if (!active[static_cast<size_t>(i)]) {
+            continue;
+        }
+        FuncScheduleSpec &sa = tree.funcs[i];
+        if (sa.compute_with_func.empty()) {
+            continue;
+        }
+        bool valid = is_valid_compute_with_pair(
+            dag, tree, trace, i, sa, has_child_computed_at, max_out_cw_peers);
+        if (valid && dag.nodes[i].is_output) {
+            const FuncNode *sink = dag.find_node(sa.compute_with_func);
+            while (sink != nullptr &&
+                   sink->topo_index >= 0 &&
+                   static_cast<size_t>(sink->topo_index) < tree.funcs.size() &&
+                   !tree.funcs[sink->topo_index].compute_with_func.empty()) {
+                sink = dag.find_node(tree.funcs[sink->topo_index].compute_with_func);
+            }
+            const int sink_idx = sink != nullptr ? sink->topo_index : i;
+            int &peers = output_cw_peer_count[sink_idx];
+            if (peers == 0) {
+                peers = 1;  // Count the sink output itself.
+            }
+            if (peers + 1 > max_out_cw_peers) {
+                valid = false;
+            } else {
+                ++peers;
+            }
+        }
+        if (!valid) {
             sa.compute_with_func.clear();
             sa.compute_with_var.clear();
             sa.compute_with_align = LoopAlignStrategy::Auto;
         }
     }
 
-    sanitize_gpu_lane_extents(tree, dag, hw_model);
+    if (hw_model.caps.is_gpu) {
+        sanitize_gpu_lane_extents(tree, dag, hw_model);
+        sanitize_gpu_kernel_threadgroup_caps(tree, dag, trace, target, hw, hw_model, gtune);
+    }
     sanitize_tile_memory_allocations(tree, dag, trace, target, hw, gtune);
+    promote_clamped_update_simd_partitions(dag, tree, target_caps, gtune, active_ptr);
     enforce_allowed_directives(tree, dag, gtune);
-    drop_bounds_not_covering_compute_site(tree, dag, trace);
+    if (!is_all_directives_allowed(gtune)) {
+        for (int i = 0; i < n_funcs; ++i) {
+            sanitize_func_stage_bindings_and_splits(dag.nodes[i], trace, target_caps, tree.funcs[i]);
+            sanitize_stage_specializations(dag.nodes[i], trace, target_caps, tree.funcs[i]);
+        }
+    }
+    drop_bounds_not_covering_compute_site(tree, dag, trace, active_ptr);
 }
 
 }  // namespace ProfileGuided

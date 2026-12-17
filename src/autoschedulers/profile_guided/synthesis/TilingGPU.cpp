@@ -475,14 +475,17 @@ GPUSharedWaveShape choose_gpu_shared_wave_shape(const FuncNode &node,
     sh.eff_bx = static_cast<int>(need_tx);
     sh.eff_by = static_cast<int>(need_ty);
     sh.cy = cy;
-    bool has_spatial_gather = false;
+    bool has_spatial_gather_or_resample = false;
     for (const EdgeFootprint &ef : node.incoming_edges) {
-        if (ef.has_data_dependent_gather && ef.relation.dims.size() >= 2) {
-            has_spatial_gather = true;
+        if ((ef.has_data_dependent_gather && ef.relation.dims.size() >= 2) ||
+            ef.is_upsample || ef.is_downsample) {
+            has_spatial_gather_or_resample = true;
             break;
         }
     }
-    if (!gpu_cfg.use_gpu_lanes && node.stages.size() == 1 && !has_spatial_gather &&
+    if (!gpu_cfg.use_gpu_lanes && node.stages.size() == 1 &&
+        node.pyramid_octave == 0 && !node.has_boundary_clamp_select &&
+        !has_spatial_gather_or_resample &&
         (need_tx + 2) * (need_ty + 2) <= max_threads) {
         sh.direct_1wave = true;
     }

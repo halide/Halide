@@ -20,6 +20,17 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 namespace {
 
+double evaluate_roofline_work_f64_ns(const CostModelParams &costs,
+                                     double alu_ops,
+                                     double dram_bytes,
+                                     double sync_ns = 0.0) {
+    const double compute_ns =
+        (std::max)(0.0, alu_ops) / (std::max)(1e-6, costs.sustained_alu_ops_per_ns);
+    const double mem_ns =
+        (std::max)(0.0, dram_bytes) / (std::max)(1e-6, costs.dram_bw_bytes_per_ns);
+    return (std::max)(compute_ns, mem_ns) + sync_ns;
+}
+
 // Sums ALU operations, plus loads when `count_loads`, over every point of each stage's iteration
 // domain (pure dims times RDom) of `node`. Pure function.
 uint64_t total_func_ops(const FuncNode &node, bool count_loads) {
@@ -130,7 +141,6 @@ double accumulate_inlined_host_ns(ScheduleTree &candidate,
                                   bool is_gpu,
                                   const CostModelParams &costs,
                                   std::map<int, double> *inlined_ns_into_host) {
-    const double ops_per_ns = (std::max)(1.0, costs.sustained_alu_ops_per_ns);
     double total_inline_ns = 0.0;
     for (int f_idx : sg.func_indices) {
         const FuncNode &node = dag.nodes[f_idx];
@@ -149,7 +159,8 @@ double accumulate_inlined_host_ns(ScheduleTree &candidate,
         const double work_ops = static_cast<double>(total_func_ops(node, /*count_loads=*/true));
         const double vec_penalty = compute_stage0_simd_penalty(
             node, *exec_spec, trace, hw, is_gpu, /*include_scatter_and_stride=*/false, costs);
-        const double inline_ns = work_ops * fp.recompute_rho * vec_penalty / ops_per_ns;
+        const double inline_ns =
+            evaluate_roofline_work_f64_ns(costs, work_ops * fp.recompute_rho * vec_penalty, 0.0);
         (*inlined_ns_into_host)[fp.root_host_idx] += inline_ns;
         total_inline_ns += inline_ns;
     }
@@ -285,7 +296,8 @@ double estimate_root_func_dram_bytes(int f_idx,
                     continue;
                 }
                 for (const StageAnalysis &sa : dag.nodes[s_idx].stages) {
-                    if (sa.has_rvar_bound_producer && sa.rvar_mux_branch_factor <= 1 &&
+                    if (sa.has_rvar_bound_producer && sa.reuse_lane_dim >= 0 &&
+                        sa.rvar_mux_branch_factor <= 1 &&
                         !sa.has_scatter_store && !sa.has_sequential_self_dep) {
                         has_rvar_operand = true;
                         break;
@@ -463,12 +475,23 @@ double estimate_root_imbalance_and_launch_ns(const FuncNode &node,
     const double alloc_overhead_ns =
         !node.is_output ?
             (static_cast<double>((std::max)(int64_t{0}, node.estimated_root_bytes)) *
-             hw.memory_system.alloc_ns_per_byte) :
+             costs.alloc_ns_per_byte) :
             0.0;
     return wave_imbalance_ns + launch_overhead_ns + alloc_overhead_ns;
 }
 
 }  // namespace
+
+double evaluate_roofline_work_ns(const CostModelParams &costs,
+                                 int64_t alu_ops,
+                                 int64_t dram_bytes,
+                                 double sync_ns) {
+    return evaluate_roofline_work_f64_ns(
+        costs,
+        static_cast<double>((std::max)(int64_t{0}, alu_ops)),
+        static_cast<double>((std::max)(int64_t{0}, dram_bytes)),
+        sync_ns);
+}
 
 void evaluate_roofline_lower_bound(ScheduleTree &candidate,
                                    const FuncGraphInfo &dag,
@@ -480,8 +503,14 @@ void evaluate_roofline_lower_bound(ScheduleTree &candidate,
                                    double *roofline_ns_out,
                                    const CostModelParams &costs,
                                    const PrunerConfig &ptune) {
-    const double peak_flops_per_ns = (std::max)(1e-3, hw.memory_system.peak_fp32_gflops);
-    const double dram_bytes_per_ns = (std::max)(1e-3, hw.memory_system.sustained_dram_bw_gbps);
+    const double peak_flops_per_ns =
+        (std::max)(1e-3, hw.memory_system.peak_fp32_gflops > 0.0 ?
+                             hw.memory_system.peak_fp32_gflops :
+                             costs.sustained_alu_ops_per_ns);
+    const double dram_bytes_per_ns =
+        (std::max)(1e-3, hw.memory_system.sustained_dram_bw_gbps > 0.0 ?
+                             hw.memory_system.sustained_dram_bw_gbps :
+                             costs.dram_bw_bytes_per_ns);
     const std::unordered_set<int> sg_set(sg.func_indices.begin(), sg.func_indices.end());
     const uint64_t target_parallel_units =
         is_gpu ? static_cast<uint64_t>((std::max)(1, hw.gpu.compute_units)) :

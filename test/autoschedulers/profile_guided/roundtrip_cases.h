@@ -10,8 +10,9 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "hardware/Profile.h"
-#include "search/Pruner.h"
+#include "schedule/Guards.h"
 #include "schedule/Schedule.h"
+#include "search/Pruner.h"
 #include "synthesis/Candidates.h"
 #include "tactics/Tactics.h"
 
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -104,6 +106,43 @@ inline const std::vector<Feature> &features() {
         {"gpu_lanes", [](const ScheduleTree &t, const Target &) { return any_stage(t, [](const StageScheduleSpec &s) { return std::any_of(s.bindings.begin(), s.bindings.end(), [](const LoopBinding &b) { return b.annotation == LoopAnnotation::GPULane; }); }); }},
         {"fold_storage", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return f.fold_storage.has_value(); }); }},
         {"bound_extents", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return !f.bound_extents.empty(); }); }},
+        {"bound_storage", [](const ScheduleTree &t, const Target &) {
+             auto has_bs = [](const std::vector<BoundExtentSpec> &v) {
+                 return std::any_of(v.begin(), v.end(), [](const BoundExtentSpec &b) { return b.storage_only; });
+             };
+             return any_func(t, [&](const FuncScheduleSpec &f) {
+                 return has_bs(f.bound_extents) ||
+                        std::any_of(f.stagings.begin(), f.stagings.end(),
+                                    [&](const StagingSpec &vn) { return has_bs(vn.bound_extents); });
+             });
+         }},
+        {"partition", [](const ScheduleTree &t, const Target &) {
+             auto has_part = [](const StageScheduleSpec &s) {
+                 return std::any_of(s.bindings.begin(), s.bindings.end(),
+                                    [](const LoopBinding &b) { return b.partition != Partition::Auto; });
+             };
+             return any_func(t, [&](const FuncScheduleSpec &f) {
+                 return std::any_of(f.stages.begin(), f.stages.end(), has_part) ||
+                        std::any_of(f.stage_specializations.begin(), f.stage_specializations.end(),
+                                    [&](const StageSpecialization &sp) {
+                                        return sp.stage_override.has_value() && has_part(*sp.stage_override);
+                                    });
+             });
+         }},
+        {"symbolic_split", [](const ScheduleTree &t, const Target &) {
+             auto has_sym = [](const StageScheduleSpec &s) {
+                 return std::any_of(s.splits.begin(), s.splits.end(),
+                                    [](const SplitDirective &sp) { return sp.symbolic_kind != SymbolicSplitKind::Constant; });
+             };
+             return any_func(t, [&](const FuncScheduleSpec &f) {
+                 return std::any_of(f.stages.begin(), f.stages.end(), has_sym) ||
+                        std::any_of(f.stage_specializations.begin(), f.stage_specializations.end(),
+                                    [&](const StageSpecialization &sp) {
+                                        return sp.stage_override.has_value() && has_sym(*sp.stage_override);
+                                    });
+             });
+         }},
+        {"stage_specializations", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return !f.stage_specializations.empty(); }); }},
         {"compute_with", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return !f.compute_with_func.empty(); }); }},
         {"hoist_storage", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return f.hoist_storage; }); }},
         {"async", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return f.async_producer; }); }},
@@ -169,6 +208,16 @@ inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx,
         pool.emplace_back("move", std::move(m.candidate));
     }
 
+    std::optional<ScheduleTree> poly_seed;
+    if (!target.has_gpu_feature()) {
+        ScheduleTree poly = seed;
+        synthesize_polymorphic_envelope(poly, dag, target, hm, tuning);
+        if (poly.structural_hash() != seed.structural_hash()) {
+            pool.emplace_back("polymorphic_envelope", poly);
+            poly_seed = std::move(poly);
+        }
+    }
+
     std::vector<RoundtripCase> cases;
     std::set<uint64_t> seen;
     auto add = [&](const std::string &label, const ScheduleTree &t) {
@@ -184,6 +233,9 @@ inline std::vector<RoundtripCase> collect_cases(const pgas_golden::Fixture &fx,
     };
     add("roofline_winner", pool[2].second);
     add("analytical_seed", pool[1].second);
+    if (poly_seed.has_value()) {
+        add("polymorphic_envelope", *poly_seed);
+    }
     for (const Feature &f : features()) {
         for (const auto &[origin, tree] : pool) {
             if (f.has(tree, target)) {

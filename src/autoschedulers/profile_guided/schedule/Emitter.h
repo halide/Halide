@@ -17,9 +17,9 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 // Emits the C++ body statements for Module::emit_schedule_file() (matching the
-// `pipeline` and `target` parameters in `apply_schedule_<name>`). When `exec_log` is provided
-// (captured during `ScheduleTree::apply_to_pipeline`), hoist-loop and RVar resolution uses the
-// live Pipeline's exact recorded decisions instead of re-simulating them.
+// `pipeline` and `target` parameters in `apply_schedule_<name>`) by formatting the structured
+// `ScheduleExecutionLog` recorded by `ScheduleTree::apply_to_pipeline`. When `exec_log` is null,
+// deep-copies a scratch `Pipeline` from `dag` and lowers `tree` onto it to capture the log.
 std::string emit_schedule_source(const ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const Target &target,

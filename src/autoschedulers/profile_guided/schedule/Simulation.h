@@ -57,6 +57,11 @@ struct ScopeEntry {
     }
 };
 
+// Evaluates the effective split factor of `sp` at static estimate `parent_extent_est`:
+// `WaveBalanced` uses `parent_extent_est / sp.target_tasks` when evenly divisible above
+// `min_work_units`, while `Constant` and `WorkGatedParallel` use `sp.factor`.
+int64_t effective_split_factor_est(const SplitDirective &sp, int64_t parent_extent_est);
+
 SimulatedStage simulate_stage_loops(const FuncNode &node,
                                     const TraceReport *trace,
                                     const StageScheduleSpec &spec);
