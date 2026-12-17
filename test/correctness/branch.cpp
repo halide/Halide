@@ -1173,6 +1173,31 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    // Part AN: common subexpression elimination keeps sharing inside each arm.
+    // A branch is the whole right-hand side of a definition, so if CSE does not
+    // look inside the arms then nothing in the definition is ever let-bound, and
+    // every pass that walks an Expr as a tree revisits the shared subgraph once
+    // per reference.
+    {
+        Expr fx = cast<float>(x), fy = cast<float>(y);
+        Expr shared = sqrt(fx * fx + fy * fy);
+        Expr arm = 0.0f;
+        for (int i = 0; i < 8; i++) {
+            arm += shared * (float)(i + 1);
+        }
+
+        Expr e = common_subexpression_elimination(branch(x > 5, arm, shared).expr);
+
+        const Call *c = Call::as_intrinsic(e, {Call::branch});
+        if (!c) {
+            printf("CSE did not leave a branch at the root, so a let escaped an arm\n");
+            return 1;
+        }
+        if (!c->args[1].as<Let>()) {
+            printf("CSE did not bind the subexpression shared within a branch arm\n");
+            return 1;
+        }
+    }
     printf("Success!\n");
     return 0;
 }
