@@ -99,6 +99,15 @@ public:
         }
 
         void cast_to(Type t) {
+            if (t.is_float()) {
+                // Rounding is monotonic, so representable bounds survive it.
+                // Alignment is not tracked for floats.
+                bounds.min_defined &= t.can_represent(bounds.min);
+                bounds.max_defined &= t.can_represent(bounds.max);
+                alignment = ModulusRemainder();
+                return;
+            }
+
             if ((!t.is_int() && !t.is_uint()) || (t.is_int() && t.bits() >= 32)) {
                 return;
             }
