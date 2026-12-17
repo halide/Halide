@@ -158,7 +158,12 @@ void *MemoryArena::reserve(void *user_context, bool initialize) {
         Block *block = lookup_block(user_context, i);
         halide_debug_assert(user_context, block != nullptr);
         if (block->free_index != invalid_entry) {
-            return create_entry(user_context, block, block->free_index);
+            void *entry_ptr = create_entry(user_context, block, block->free_index);
+            // Optionally clear the allocation if requested
+            if (initialize) {
+                memset(entry_ptr, 0, config.entry_size);
+            }
+            return entry_ptr;
         }
     }
 
