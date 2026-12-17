@@ -1284,10 +1284,18 @@ protected:
         }
 
         // If it's pure and all the args are unvarying, just return the call.
+        // Rewriting a vector call (or a call with vector args) into a scalar
+        // call of scalarized args is only valid for lanewise calls.
+        auto is_scalar_call = [&]() {
+            return op->type.is_scalar() &&
+                   std::all_of(op->args.begin(), op->args.end(),
+                               [](const Expr &a) { return a.type().is_scalar(); });
+        };
         if (!const_bound &&
             (op->call_type == Call::PureExtern ||
              op->call_type == Call::PureIntrinsic ||
-             op->call_type == Call::Image)) {
+             op->call_type == Call::Image) &&
+            (op->is_lanewise() || is_scalar_call())) {
             std::vector<Expr> new_args(op->args.size());
             bool const_args = true;
             for (size_t i = 0; i < op->args.size() && const_args; i++) {
@@ -1308,7 +1316,8 @@ protected:
 
         // Bounds rules for specific call ops
         if (op->is_tag() ||
-            op->is_intrinsic(Call::memoize_expr)) {
+            op->is_intrinsic(Call::memoize_expr) ||
+            op->is_intrinsic(Call::dynamic_shuffle)) {
             interval = arg_bounds.get(0);
         } else if (op->is_intrinsic(Call::require)) {
             interval = arg_bounds.get(1);
