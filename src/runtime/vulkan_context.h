@@ -211,7 +211,7 @@ int vk_create_instance(void *user_context, const StringTable &requested_layers, 
 }
 
 int vk_destroy_instance(void *user_context, VkInstance instance, const VkAllocationCallbacks *alloc_callbacks) {
-    debug(user_context) << " vk_destroy_instance (user_context: " << user_context << ", device: " << (void *)instance << ", alloc_callbacks: " << (void *)alloc_callbacks << ")\n";
+    debug(user_context) << " vk_destroy_instance (user_context: " << user_context << ", device: " << (void *)instance << ", alloc_callbacks: " << (const void *)alloc_callbacks << ")\n";
     vkDestroyInstance(instance, alloc_callbacks);
     vk_unload_vulkan_instance_functions(user_context);
     return halide_error_code_success;
@@ -465,7 +465,7 @@ int vk_create_device(void *user_context, const StringTable &requested_layers, Vk
 }
 
 int vk_destroy_device(void *user_context, VkDevice device, const VkAllocationCallbacks *alloc_callbacks) {
-    debug(user_context) << " vk_destroy_device (user_context: " << user_context << ", device: " << (void *)device << ", alloc_callbacks: " << (void *)alloc_callbacks << ")\n";
+    debug(user_context) << " vk_destroy_device (user_context: " << user_context << ", device: " << (void *)device << ", alloc_callbacks: " << (const void *)alloc_callbacks << ")\n";
     vkDestroyDevice(device, alloc_callbacks);
     vk_unload_vulkan_device_functions(user_context);
     return halide_error_code_success;
@@ -552,8 +552,9 @@ int vk_destroy_context(void *user_context, VulkanMemoryAllocator *allocator,
 
     if (allocator != nullptr) {
         vk_destroy_shader_modules(user_context, allocator);
-        vk_destroy_memory_allocator(user_context, allocator);
+        // Messenger destruction still needs the allocator's callbacks.
         vk_destroy_debug_utils_messenger(user_context, instance, allocator, messenger);
+        vk_destroy_memory_allocator(user_context, allocator);
     }
 
     const VkAllocationCallbacks *alloc_callbacks = halide_vulkan_get_allocation_callbacks(user_context);
