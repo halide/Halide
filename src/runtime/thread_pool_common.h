@@ -130,9 +130,8 @@ struct work {
     ALWAYS_INLINE bool has_unclaimed_tasks() {
         uintptr_t mask;
         int c;
-        Synchronization::atomic_load_relaxed(&unclaimed_tasks, &mask);
-        Synchronization::atomic_load_relaxed(&claimed, &c);
-        Synchronization::atomic_thread_fence_acquire();
+        Synchronization::atomic_load_acquire(&unclaimed_tasks, &mask);
+        Synchronization::atomic_load_acquire(&claimed, &c);
         return mask || c < task.extent;
     }
 
@@ -143,8 +142,7 @@ struct work {
             return true;
         }
         int active;
-        Synchronization::atomic_load_relaxed(&active_workers, &active);
-        Synchronization::atomic_thread_fence_acquire();
+        Synchronization::atomic_load_acquire(&active_workers, &active);
         return active != 0;
     }
 
@@ -577,8 +575,7 @@ WEAK void worker_thread_idle(int me) {
         }
 
         // No one else touches the handoff until we're idle again.
-        Synchronization::atomic_load_relaxed(&w->handoff, &job);
-        Synchronization::atomic_thread_fence_acquire();
+        Synchronization::atomic_load_acquire(&w->handoff, &job);
         work *none = nullptr;
         Synchronization::atomic_store_relaxed(&w->handoff, &none);
         wake_owed_workers(2 * me);
