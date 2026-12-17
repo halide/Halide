@@ -50,7 +50,7 @@ WEAK int halide_default_vulkan_acquire_context(void *user_context,
     // If the context has not been initialized, initialize it now.
     if ((cached_instance == nullptr) && create) {
         int error_code = vk_create_context(user_context,
-                                           reinterpret_cast<VulkanMemoryAllocator **>(&cached_allocator),
+                                           &cached_allocator,
                                            &cached_instance,
                                            &cached_device,
                                            &cached_physical_device,
@@ -154,16 +154,11 @@ WEAK int halide_vulkan_device_free(void *user_context, halide_buffer_t *halide_b
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
 
-    // get the allocated region for the device
-    MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(halide_buffer->device);
-    MemoryRegion *memory_region = ctx.allocator->owner_of(user_context, device_region);
-    if (ctx.allocator && memory_region && memory_region->handle) {
-        if (halide_can_reuse_device_allocations(user_context)) {
-            ctx.allocator->release(user_context, memory_region);
-        } else {
-            ctx.allocator->reclaim(user_context, memory_region);
-        }
-    }
+    VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(halide_buffer->device);
+#ifdef DEBUG_RUNTIME
+    uint64_t freed_size_in_bytes = device_region ? device_region->allocation.size : 0;
+#endif
+    int free_err = vk_free_buffer_region(user_context, ctx.allocator, device_region);
     halide_buffer->device = 0;
     halide_buffer->device_interface->impl->release_module();
     halide_buffer->device_interface = nullptr;
@@ -172,13 +167,13 @@ WEAK int halide_vulkan_device_free(void *user_context, halide_buffer_t *halide_b
     debug(user_context) << "Vulkan: Released memory for device region ("
                         << "user_context: " << user_context << ", "
                         << "buffer: " << halide_buffer << ", "
-                        << "size_in_bytes: " << (uint64_t)device_region->allocation.size << ")\n";
+                        << "size_in_bytes: " << freed_size_in_bytes << ")\n";
 
     uint64_t t_after = halide_current_time_ns(user_context);
     debug(user_context) << "    Time: " << (t_after - t_before) / 1.0e6 << " ms\n";
 #endif
 
-    return halide_error_code_success;
+    return free_err;
 }
 
 WEAK int halide_vulkan_compute_capability(void *user_context, int *major, int *minor) {
@@ -207,7 +202,7 @@ WEAK int halide_vulkan_initialize_kernels(void *user_context, void **state_ptr, 
     VulkanCompilationCacheEntry *cache_entry = nullptr;
     if (!compilation_cache.kernel_state_setup(user_context, state_ptr, ctx.device, cache_entry,
                                               Halide::Runtime::Internal::Vulkan::vk_compile_kernel_module,
-                                              user_context, ctx.allocator, src, size)) {
+                                              user_context, ctx.device, ctx.physical_device, ctx.allocator, src, size)) {
         error(user_context) << "Vulkan: Failed to setup compilation cache!\n";
         return halide_error_code_generic_error;
     }
@@ -272,7 +267,7 @@ WEAK int halide_vulkan_device_release(void *user_context) {
     debug(user_context)
         << "halide_vulkan_device_release (user_context: " << user_context << ")\n";
 
-    VulkanMemoryAllocator *allocator = nullptr;
+    halide_vulkan_memory_allocator *allocator = nullptr;
     VkInstance instance = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
@@ -282,13 +277,14 @@ WEAK int halide_vulkan_device_release(void *user_context) {
 
     int destroy_status = halide_error_code_success;
     int acquire_status = halide_vulkan_acquire_context(user_context,
-                                                       reinterpret_cast<halide_vulkan_memory_allocator **>(&allocator),
+                                                       &allocator,
                                                        &instance, &device, &physical_device, &queue, &queue_family_index, &messenger, false);
 
     if (acquire_status == halide_error_code_success) {
-        // Destroy the context if we created it
-        if ((instance == cached_instance) && (device == cached_device)) {
-            destroy_status = vk_destroy_context(user_context, allocator, instance, device, physical_device, queue, messenger);
+        // Destroy the full context if we created it; otherwise still release
+        // Halide-owned cached shader modules on the external device.
+        if ((cached_instance != VK_NULL_HANDLE) && (instance == cached_instance) && (device == cached_device)) {
+            destroy_status = vk_destroy_context(user_context, cached_allocator, instance, device, physical_device, queue, messenger);
             cached_allocator = nullptr;
             cached_device = VK_NULL_HANDLE;
             cached_physical_device = VK_NULL_HANDLE;
@@ -296,6 +292,18 @@ WEAK int halide_vulkan_device_release(void *user_context) {
             cached_queue_family_index = 0;
             cached_instance = VK_NULL_HANDLE;
             cached_messenger = VK_NULL_HANDLE;
+        } else if (device != VK_NULL_HANDLE) {
+            destroy_status = vk_ensure_vulkan_functions_loaded(user_context, instance, device);
+            if (destroy_status == halide_error_code_success) {
+                if (queue != VK_NULL_HANDLE) {
+                    VkResult wait_res = vkQueueWaitIdle(queue);
+                    if (wait_res != VK_SUCCESS) {
+                        error(user_context) << "Vulkan: vkQueueWaitIdle returned " << vk_get_error_name(wait_res) << "\n";
+                        destroy_status = halide_error_code_generic_error;
+                    }
+                }
+                vk_destroy_shader_modules(user_context, device);
+            }
         }
 
         halide_vulkan_release_context(user_context, instance, device, queue, messenger);
@@ -317,17 +325,13 @@ WEAK int halide_vulkan_device_malloc(void *user_context, halide_buffer_t *buf) {
 
     size_t size = buf->size_in_bytes();
     if (buf->device) {
-        MemoryRegion *device_region = (MemoryRegion *)(buf->device);
+        VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(buf->device);
         if (device_region->allocation.size >= size) {
             debug(user_context) << "Vulkan: Requested allocation for existing device memory ... using existing buffer!\n";
             return halide_error_code_success;
         } else {
             debug(user_context) << "Vulkan: Requested allocation of different size ... reallocating buffer!\n";
-            if (halide_can_reuse_device_allocations(user_context)) {
-                ctx.allocator->release(user_context, device_region);
-            } else {
-                ctx.allocator->reclaim(user_context, device_region);
-            }
+            vk_free_buffer_region(user_context, ctx.allocator, device_region);
             buf->device = 0;
         }
     }
@@ -355,45 +359,35 @@ WEAK int halide_vulkan_device_malloc(void *user_context, halide_buffer_t *buf) {
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
 
-    // request uncached device only memory
-    MemoryRequest request = {0};
-    request.size = size;
-    request.properties.usage = MemoryUsage::TransferSrcDst;
-    request.properties.caching = MemoryCaching::Uncached;
-    request.properties.visibility = MemoryVisibility::DeviceOnly;
-
-    // allocate a new region
-    MemoryRegion *device_region = ctx.allocator->reserve(user_context, request);
-    if ((device_region == nullptr) || (device_region->handle == nullptr)) {
+    VulkanBufferRegion *device_region = vk_allocate_buffer_region(
+        user_context, ctx.allocator,
+        size,
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+        0);
+    if ((device_region == nullptr) || (device_region->allocation.buffer == VK_NULL_HANDLE)) {
         error(user_context) << "Vulkan: Failed to allocate device memory!\n";
         return halide_error_code_device_malloc_failed;
     }
 
-    buf->device = (uint64_t)device_region;
+    buf->device = reinterpret_cast<uint64_t>(device_region);
     buf->device_interface = &vulkan_device_interface;
     buf->device_interface->impl->use_module();
 
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << "    allocated device region=" << (void *)device_region << "\n"
-        << "    containing device buffer=" << (void *)device_region->handle << "\n"
+        << "    containing device buffer=" << (void *)(uintptr_t)vk_buffer_to_uint64(device_region->allocation.buffer) << "\n"
         << "    for halide buffer " << buf << "\n";
 #endif
 
-    // retrieve the buffer from the region
-    VkBuffer *device_buffer = reinterpret_cast<VkBuffer *>(device_region->handle);
-    if (device_buffer == nullptr) {
-        error(user_context) << "Vulkan: Failed to retrieve device buffer for device memory!\n";
-        return halide_error_code_internal_error;
-    }
-
-    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
+    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.device, ctx.queue_family_index);
     if (cmds.error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to create command buffer and pool for context!\n";
         return cmds.error_code;
     }
 
-    int error_code = vk_clear_device_buffer(user_context, ctx.allocator, cmds.command_buffer, ctx.queue, *device_buffer);
+    int error_code = vk_clear_device_buffer(user_context, cmds.command_buffer, ctx.queue, device_region->allocation.buffer);
     if (error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to clear device buffer!\n";
     }
@@ -439,63 +433,42 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
     }
     device_copy copy_helper = make_host_to_device_copy(halide_buffer);
 
-    // We construct a staging buffer to copy into from host memory.  Then,
-    // we use vkCmdCopyBuffer() to copy from the staging buffer into the
-    // the actual device memory.
-    MemoryRequest request = {0};
-    request.size = halide_buffer->size_in_bytes();
-    request.properties.usage = MemoryUsage::TransferSrc;
-    request.properties.caching = MemoryCaching::UncachedCoherent;
-    request.properties.visibility = MemoryVisibility::HostToDevice;
-
-    // allocate a new region
-    MemoryRegion *staging_region = ctx.allocator->reserve(user_context, request);
-    if ((staging_region == nullptr) || (staging_region->handle == nullptr)) {
-        error(user_context) << "Vulkan: Failed to allocate device memory!\n";
+    // Construct a persistently mapped staging buffer to copy into from host
+    // memory, then vkCmdCopyBuffer into the destination device buffer.
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    void *stage_host_ptr = nullptr;
+    void *staging_handle = nullptr;
+    error_code = ctx.allocator->allocate(
+        user_context, ctx.allocator,
+        halide_buffer->size_in_bytes(),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        0,
+        &staging_buffer, &stage_host_ptr, &staging_handle);
+    if ((error_code != halide_error_code_success) || (staging_buffer == VK_NULL_HANDLE) || (stage_host_ptr == nullptr)) {
+        if (staging_buffer != VK_NULL_HANDLE) {
+            ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
+        }
+        error(user_context) << "Vulkan: Failed to allocate host-mapped staging buffer!\n";
         return halide_error_code_device_malloc_failed;
-    }
-
-    // map the region to a host ptr
-    uint8_t *stage_host_ptr = (uint8_t *)ctx.allocator->map(user_context, staging_region);
-    if (stage_host_ptr == nullptr) {
-        error(user_context) << "Vulkan: Failed to map host pointer to device memory!\n";
-        return halide_error_code_internal_error;
     }
 
     // copy to the (host-visible/coherent) staging buffer
     copy_helper.dst = (uint64_t)(stage_host_ptr);
     copy_memory(copy_helper, user_context);
 
-    // retrieve the buffer from the region
-    VkBuffer *staging_buffer = reinterpret_cast<VkBuffer *>(staging_region->handle);
-    if (staging_buffer == nullptr) {
-        error(user_context) << "Vulkan: Failed to retrieve staging buffer for device memory!\n";
-        return halide_error_code_internal_error;
-    }
-
-    // unmap the pointer
-    error_code = ctx.allocator->unmap(user_context, staging_region);
-    if (error_code != halide_error_code_success) {
-        error(user_context) << "Vulkan: Failed to unmap host pointer to device memory!\n";
-        return error_code;
-    }
-
     // get the allocated region for the device
-    MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(halide_buffer->device);
+    VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(halide_buffer->device);
     if (device_region == nullptr) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: Failed to retrieve device region for buffer!\n";
         return halide_error_code_internal_error;
     }
 
-    MemoryRegion *memory_region = ctx.allocator->owner_of(user_context, device_region);
-    if (memory_region == nullptr) {
-        error(user_context) << "Vulkan: Failed to retrieve memory region for device!\n";
-        return halide_error_code_internal_error;
-    }
-
-    // retrieve the buffer from the region
-    VkBuffer *device_buffer = reinterpret_cast<VkBuffer *>(memory_region->handle);
-    if (device_buffer == nullptr) {
+    VulkanBufferRegion *memory_region = device_region->owner ? device_region->owner : device_region;
+    VkBuffer device_buffer = memory_region->allocation.buffer;
+    if (device_buffer == VK_NULL_HANDLE) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: Failed to retrieve buffer for device memory!\n";
         return halide_error_code_internal_error;
     }
@@ -503,12 +476,13 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << "  copying into device region=" << (void *)device_region << "\n"
-        << "  containing device buffer=" << (void *)device_buffer << "\n"
+        << "  containing device buffer=" << (void *)(uintptr_t)vk_buffer_to_uint64(device_buffer) << "\n"
         << "  from halide buffer=" << halide_buffer << "\n";
 #endif
 
-    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
+    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.device, ctx.queue_family_index);
     if (cmds.error_code != halide_error_code_success) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: Failed to create command buffer and pool!\n";
         return cmds.error_code;
     }
@@ -524,6 +498,7 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
 
     VkResult result = vkBeginCommandBuffer(cmds.command_buffer, &command_buffer_begin_info);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkBeginCommandBuffer returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_device_buffer_copy_failed;
     }
@@ -533,10 +508,10 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
     bool to_host = false;
 
     uint64_t src_offset = copy_helper.src_begin;
-    uint64_t dst_offset = copy_helper.dst_begin + (device_region->indexing.offset * halide_buffer->type.bytes());
+    uint64_t dst_offset = copy_helper.dst_begin + (device_region->indexing_offset * halide_buffer->type.bytes());
 
-    copy_helper.src = (uint64_t)(staging_buffer);
-    copy_helper.dst = (uint64_t)(device_buffer);
+    copy_helper.src = vk_buffer_to_uint64(staging_buffer);
+    copy_helper.dst = vk_buffer_to_uint64(device_buffer);
 
     // enqueue the copy operation, using the allocated buffers
     error_code = vk_do_multidimensional_copy(user_context, cmds.command_buffer, copy_helper,
@@ -545,6 +520,7 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
                                              from_host, to_host);
 
     if (error_code != halide_error_code_success) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vk_do_multidimensional_copy failed!\n";
         return error_code;
     }
@@ -552,6 +528,7 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
     // end the command buffer
     result = vkEndCommandBuffer(cmds.command_buffer);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkEndCommandBuffer returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_device_buffer_copy_failed;
     }
@@ -572,6 +549,7 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
 
     result = vkQueueSubmit(ctx.queue, 1, &submit_info, VK_NULL_HANDLE);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkQueueSubmit returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_device_buffer_copy_failed;
     }
@@ -579,16 +557,13 @@ WEAK int halide_vulkan_copy_to_device(void *user_context, halide_buffer_t *halid
     //// 14. Wait until the queue is done with the command buffer
     result = vkQueueWaitIdle(ctx.queue);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkQueueWaitIdle returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_device_buffer_copy_failed;
     }
 
     //// 15. Reclaim the staging buffer
-    if (halide_can_reuse_device_allocations(user_context)) {
-        ctx.allocator->release(user_context, staging_region);
-    } else {
-        ctx.allocator->reclaim(user_context, staging_region);
-    }
+    ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
 
 #ifdef DEBUG_RUNTIME
     uint64_t t_after = halide_current_time_ns(user_context);
@@ -628,44 +603,38 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
 
     device_copy copy_helper = make_device_to_host_copy(halide_buffer);
 
-    // This is the inverse of copy_to_device: we create a staging buffer, copy into
-    // it, map it so the host can see it, then copy into the host buffer
-    MemoryRequest request = {0};
-    request.size = halide_buffer->size_in_bytes();
-    request.properties.usage = MemoryUsage::TransferDst;
-    request.properties.caching = MemoryCaching::CachedCoherent;  // The host reads it.
-    request.properties.visibility = MemoryVisibility::DeviceToHost;
-
-    // allocate a new region for staging the transfer
-    MemoryRegion *staging_region = ctx.allocator->reserve(user_context, request);
-    if ((staging_region == nullptr) || (staging_region->handle == nullptr)) {
-        error(user_context) << "Vulkan: Failed to allocate device memory!\n";
+    // Create a persistently mapped staging buffer, copy into it, then copy into
+    // the host buffer once the command queue finishes.
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    void *stage_host_ptr = nullptr;
+    void *staging_handle = nullptr;
+    int alloc_err = ctx.allocator->allocate(
+        user_context, ctx.allocator,
+        halide_buffer->size_in_bytes(),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        VK_MEMORY_PROPERTY_HOST_CACHED_BIT,  // The host reads it.
+        &staging_buffer, &stage_host_ptr, &staging_handle);
+    if ((alloc_err != halide_error_code_success) || (staging_buffer == VK_NULL_HANDLE) || (stage_host_ptr == nullptr)) {
+        if (staging_buffer != VK_NULL_HANDLE) {
+            ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
+        }
+        error(user_context) << "Vulkan: Failed to allocate host-mapped staging buffer!\n";
         return halide_error_code_device_malloc_failed;
     }
 
-    // retrieve the buffer from the region
-    VkBuffer *staging_buffer = reinterpret_cast<VkBuffer *>(staging_region->handle);
-    if (staging_buffer == nullptr) {
-        error(user_context) << "Vulkan: Failed to retrieve staging buffer for device memory!\n";
-        return halide_error_code_internal_error;
-    }
-
     // get the allocated region for the device
-    MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(halide_buffer->device);
+    VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(halide_buffer->device);
     if (device_region == nullptr) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: Failed to retrieve device region for buffer!\n";
         return halide_error_code_internal_error;
     }
 
-    MemoryRegion *memory_region = ctx.allocator->owner_of(user_context, device_region);
-    if (memory_region == nullptr) {
-        error(user_context) << "Vulkan: Failed to retrieve memory region for buffer!\n";
-        return halide_error_code_internal_error;
-    }
-
-    // retrieve the buffer from the region
-    VkBuffer *device_buffer = reinterpret_cast<VkBuffer *>(memory_region->handle);
-    if (device_buffer == nullptr) {
+    VulkanBufferRegion *memory_region = device_region->owner ? device_region->owner : device_region;
+    VkBuffer device_buffer = memory_region->allocation.buffer;
+    if (device_buffer == VK_NULL_HANDLE) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: Failed to retrieve buffer for device memory!\n";
         return halide_error_code_internal_error;
     }
@@ -673,12 +642,13 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << "  copying from device region=" << (void *)device_region << "\n"
-        << "  containing device buffer=" << (void *)device_buffer << "\n"
+        << "  containing device buffer=" << (void *)(uintptr_t)vk_buffer_to_uint64(device_buffer) << "\n"
         << "  into halide buffer=" << halide_buffer << "\n";
 #endif
 
-    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
+    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.device, ctx.queue_family_index);
     if (cmds.error_code != halide_error_code_success) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: Failed to create command buffer and pool!\n";
         return cmds.error_code;
     }
@@ -694,6 +664,7 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
 
     VkResult result = vkBeginCommandBuffer(cmds.command_buffer, &command_buffer_begin_info);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkBeginCommandBuffer returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_device_buffer_copy_failed;
     }
@@ -702,11 +673,11 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
     bool from_host = false;
     bool to_host = true;
     uint64_t copy_dst = copy_helper.dst;
-    uint64_t src_offset = copy_helper.src_begin + (device_region->indexing.offset * halide_buffer->type.bytes());
+    uint64_t src_offset = copy_helper.src_begin + (device_region->indexing_offset * halide_buffer->type.bytes());
     uint64_t dst_offset = copy_helper.dst_begin;
 
-    copy_helper.src = (uint64_t)(device_buffer);
-    copy_helper.dst = (uint64_t)(staging_buffer);
+    copy_helper.src = vk_buffer_to_uint64(device_buffer);
+    copy_helper.dst = vk_buffer_to_uint64(staging_buffer);
 
     // enqueue the copy operation, using the allocated buffers
     int error_code = vk_do_multidimensional_copy(user_context, cmds.command_buffer, copy_helper,
@@ -715,6 +686,7 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
                                                  from_host, to_host);
 
     if (error_code != halide_error_code_success) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vk_do_multidimensional_copy failed!\n";
         return error_code;
     }
@@ -722,6 +694,7 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
     // end the command buffer
     result = vkEndCommandBuffer(cmds.command_buffer);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "vkEndCommandBuffer returned " << vk_get_error_name(result) << "\n";
         return result;
     }
@@ -742,6 +715,7 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
 
     result = vkQueueSubmit(ctx.queue, 1, &submit_info, VK_NULL_HANDLE);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkQueueSubmit returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_copy_to_device_failed;
     }
@@ -749,34 +723,17 @@ WEAK int halide_vulkan_copy_to_host(void *user_context, halide_buffer_t *halide_
     //// 14. Wait until the queue is done with the command buffer
     result = vkQueueWaitIdle(ctx.queue);
     if (result != VK_SUCCESS) {
+        ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
         error(user_context) << "Vulkan: vkQueueWaitIdle returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_copy_to_device_failed;
     }
 
-    // map the staging region to a host ptr
-    uint8_t *stage_host_ptr = (uint8_t *)ctx.allocator->map(user_context, staging_region);
-    if (stage_host_ptr == nullptr) {
-        error(user_context) << "Vulkan: Failed to map host pointer to device memory!\n";
-        return halide_error_code_copy_to_device_failed;
-    }
-
-    // copy to the (host-visible/coherent) staging buffer
+    // copy from the persistently mapped (host-visible/coherent) staging buffer
     copy_helper.dst = copy_dst;
     copy_helper.src = (uint64_t)(stage_host_ptr);
     copy_memory(copy_helper, user_context);
 
-    // unmap the pointer and reclaim the staging region
-    error_code = ctx.allocator->unmap(user_context, staging_region);
-    if (error_code != halide_error_code_success) {
-        error(user_context) << "Vulkan: Failed to umap staging region!\n";
-        return error_code;
-    }
-
-    if (halide_can_reuse_device_allocations(user_context)) {
-        ctx.allocator->release(user_context, staging_region);
-    } else {
-        ctx.allocator->reclaim(user_context, staging_region);
-    }
+    ctx.allocator->deallocate(user_context, ctx.allocator, staging_buffer, staging_handle);
 
 #ifdef DEBUG_RUNTIME
     uint64_t t_after = halide_current_time_ns(user_context);
@@ -836,9 +793,21 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
 #ifdef DEBUG_RUNTIME
         uint64_t t_before = halide_current_time_ns(user_context);
 #endif
-        MemoryRegion *staging_region = nullptr;
-        MemoryRegion *src_buffer_region = nullptr;
-        MemoryRegion *dst_buffer_region = nullptr;
+        VulkanAllocation staging_allocation = {};
+        bool has_staging = false;
+        VulkanBufferRegion staging_region_view = {};
+        VulkanBufferRegion *src_buffer_region = nullptr;
+        VulkanBufferRegion *dst_buffer_region = nullptr;
+
+        auto free_staging = [&]() -> int {
+            if (!has_staging) {
+                return halide_error_code_success;
+            }
+            has_staging = false;
+            return ctx.allocator->deallocate(
+                user_context, ctx.allocator,
+                staging_allocation.buffer, staging_allocation.alloc_handle);
+        };
 
         //// wait until the queue is done with the command buffer
         VkResult wait_result = vkQueueWaitIdle(ctx.queue);
@@ -856,77 +825,71 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
             // Device only case
             debug(user_context) << " buffer copy from: device to: device\n";
 
-            // get the buffer regions for the device
-            src_buffer_region = reinterpret_cast<MemoryRegion *>(src->device);
-            dst_buffer_region = reinterpret_cast<MemoryRegion *>(dst->device);
+            src_buffer_region = reinterpret_cast<VulkanBufferRegion *>(src->device);
+            dst_buffer_region = reinterpret_cast<VulkanBufferRegion *>(dst->device);
 
         } else if (!from_host && to_host) {
             // Device to Host
             debug(user_context) << " buffer copy from: device to: host\n";
 
-            // Need to make sure all reads and writes to/from source are complete.
-            MemoryRequest request = {0};
-            request.size = src->size_in_bytes();
-
-            // NOTE: We may re-use this buffer so enable both src and dst
-            request.properties.usage = MemoryUsage::TransferSrcDst;
-            request.properties.caching = MemoryCaching::CachedCoherent;  // The host reads it.
-            request.properties.visibility = MemoryVisibility::DeviceToHost;
-
-            // allocate a new region
-            staging_region = ctx.allocator->reserve(user_context, request);
-            if ((staging_region == nullptr) || (staging_region->handle == nullptr)) {
-                error(user_context) << "Vulkan: Failed to allocate device memory!\n";
+            error_code = ctx.allocator->allocate(
+                user_context, ctx.allocator,
+                src->size_in_bytes(),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                VK_MEMORY_PROPERTY_HOST_CACHED_BIT,  // The host reads it.
+                &staging_allocation.buffer, &staging_allocation.host_ptr, &staging_allocation.alloc_handle);
+            if ((error_code != halide_error_code_success) ||
+                (staging_allocation.buffer == VK_NULL_HANDLE) ||
+                (staging_allocation.host_ptr == nullptr)) {
+                if (staging_allocation.buffer != VK_NULL_HANDLE) {
+                    ctx.allocator->deallocate(user_context, ctx.allocator, staging_allocation.buffer, staging_allocation.alloc_handle);
+                }
+                error(user_context) << "Vulkan: Failed to allocate host-mapped staging buffer!\n";
                 return halide_error_code_device_malloc_failed;
             }
+            staging_allocation.size = src->size_in_bytes();
+            has_staging = true;
+            staging_region_view.allocation = staging_allocation;
+            staging_region_view.owner = &staging_region_view;
 
-            // use the staging region and buffer from the copy destination
-            src_buffer_region = reinterpret_cast<MemoryRegion *>(src->device);
-            dst_buffer_region = staging_region;
+            src_buffer_region = reinterpret_cast<VulkanBufferRegion *>(src->device);
+            dst_buffer_region = &staging_region_view;
 
         } else if (from_host && !to_host) {
             // Host to Device
             debug(user_context) << " buffer copy from: host to: device\n";
 
-            // Need to make sure all reads and writes to/from destination are complete.
-            MemoryRequest request = {0};
-            request.size = src->size_in_bytes();
-
-            // NOTE: We may re-use this buffer so enable both src and dst
-            request.properties.usage = MemoryUsage::TransferSrcDst;
-            request.properties.caching = MemoryCaching::UncachedCoherent;
-            request.properties.visibility = MemoryVisibility::HostToDevice;
-
-            // allocate a new region
-            staging_region = ctx.allocator->reserve(user_context, request);
-            if ((staging_region == nullptr) || (staging_region->handle == nullptr)) {
-                error(user_context) << "Vulkan: Failed to allocate device memory!\n";
+            error_code = ctx.allocator->allocate(
+                user_context, ctx.allocator,
+                src->size_in_bytes(),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                0,
+                &staging_allocation.buffer, &staging_allocation.host_ptr, &staging_allocation.alloc_handle);
+            if ((error_code != halide_error_code_success) ||
+                (staging_allocation.buffer == VK_NULL_HANDLE) ||
+                (staging_allocation.host_ptr == nullptr)) {
+                if (staging_allocation.buffer != VK_NULL_HANDLE) {
+                    ctx.allocator->deallocate(user_context, ctx.allocator, staging_allocation.buffer, staging_allocation.alloc_handle);
+                }
+                error(user_context) << "Vulkan: Failed to allocate host-mapped staging buffer!\n";
                 return halide_error_code_device_malloc_failed;
             }
+            staging_allocation.size = src->size_in_bytes();
+            has_staging = true;
 
-            // map the region to a host ptr
-            uint8_t *stage_host_ptr = (uint8_t *)ctx.allocator->map(user_context, staging_region);
-            if (stage_host_ptr == nullptr) {
-                error(user_context) << "Vulkan: Failed to map host pointer to device memory!\n";
-                return halide_error_code_copy_to_device_failed;
-            }
-
-            // copy to the (host-visible/coherent) staging buffer, then restore the dst pointer
+            // copy to the persistently mapped (host-visible/coherent) staging buffer, then restore the dst pointer
             uint64_t copy_dst_ptr = copy_helper.dst;
-            copy_helper.dst = (uint64_t)(stage_host_ptr);
+            copy_helper.dst = (uint64_t)(staging_allocation.host_ptr);
             copy_memory(copy_helper, user_context);
             copy_helper.dst = copy_dst_ptr;
 
-            // unmap the pointer
-            error_code = ctx.allocator->unmap(user_context, staging_region);
-            if (error_code != halide_error_code_success) {
-                error(user_context) << "Vulkan: Failed to unmap staging region!\n";
-                return halide_error_code_copy_to_device_failed;
-            }
+            staging_region_view.allocation = staging_allocation;
+            staging_region_view.owner = &staging_region_view;
 
-            // use the staging region and buffer from the copy source
-            src_buffer_region = staging_region;
-            dst_buffer_region = reinterpret_cast<MemoryRegion *>(dst->device);
+            src_buffer_region = &staging_region_view;
+            dst_buffer_region = reinterpret_cast<VulkanBufferRegion *>(dst->device);
 
         } else if (from_host && to_host) {
             debug(user_context) << " buffer copy from: host to: host\n";
@@ -935,25 +898,26 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
         }
 
         if (src_buffer_region == nullptr) {
+            free_staging();
             error(user_context) << "Vulkan: Failed to retrieve source buffer for device memory!\n";
             return halide_error_code_internal_error;
         }
 
         if (dst_buffer_region == nullptr) {
+            free_staging();
             error(user_context) << "Vulkan: Failed to retrieve destination buffer for device memory!\n";
             return halide_error_code_internal_error;
         }
 
-        // get the owning memory region (that holds the allocation)
-        MemoryRegion *src_memory_region = ctx.allocator->owner_of(user_context, src_buffer_region);
-        MemoryRegion *dst_memory_region = ctx.allocator->owner_of(user_context, dst_buffer_region);
+        VulkanBufferRegion *src_memory_region = src_buffer_region->owner ? src_buffer_region->owner : src_buffer_region;
+        VulkanBufferRegion *dst_memory_region = dst_buffer_region->owner ? dst_buffer_region->owner : dst_buffer_region;
 
-        // retrieve the buffers from the owning allocation region
-        VkBuffer *src_device_buffer = reinterpret_cast<VkBuffer *>(src_memory_region->handle);
-        VkBuffer *dst_device_buffer = reinterpret_cast<VkBuffer *>(dst_memory_region->handle);
+        VkBuffer src_device_buffer = src_memory_region->allocation.buffer;
+        VkBuffer dst_device_buffer = dst_memory_region->allocation.buffer;
 
-        ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
+        ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.device, ctx.queue_family_index);
         if (cmds.error_code != halide_error_code_success) {
+            free_staging();
             error(user_context) << "Vulkan: Failed to create command buffer and pool!\n";
             if (to_host) {
                 return halide_error_code_copy_to_host_failed;
@@ -973,6 +937,7 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
 
         VkResult result = vkBeginCommandBuffer(cmds.command_buffer, &command_buffer_begin_info);
         if (result != VK_SUCCESS) {
+            free_staging();
             error(user_context) << "Vulkan: vkBeginCommandBuffer returned " << vk_get_error_name(result) << "\n";
             if (to_host) {
                 return halide_error_code_copy_to_host_failed;
@@ -983,14 +948,14 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
 
         // define the src and dst config
         uint64_t copy_dst = copy_helper.dst;
-        uint64_t src_offset = copy_helper.src_begin + (src_buffer_region->indexing.offset * src->type.bytes());
-        uint64_t dst_offset = copy_helper.dst_begin + (dst_buffer_region->indexing.offset * dst->type.bytes());
+        uint64_t src_offset = copy_helper.src_begin + (src_buffer_region->indexing_offset * src->type.bytes());
+        uint64_t dst_offset = copy_helper.dst_begin + (dst_buffer_region->indexing_offset * dst->type.bytes());
 
-        copy_helper.src = (uint64_t)(src_device_buffer);
-        copy_helper.dst = (uint64_t)(dst_device_buffer);
+        copy_helper.src = vk_buffer_to_uint64(src_device_buffer);
+        copy_helper.dst = vk_buffer_to_uint64(dst_device_buffer);
 
-        debug(user_context) << " src region=" << (void *)src_memory_region << " buffer=" << (void *)src_device_buffer << " copy_offset=" << src_offset << "\n";
-        debug(user_context) << " dst region=" << (void *)dst_memory_region << " buffer=" << (void *)dst_device_buffer << " copy_offset=" << dst_offset << "\n";
+        debug(user_context) << " src region=" << (void *)src_memory_region << " buffer=" << (void *)(uintptr_t)copy_helper.src << " copy_offset=" << src_offset << "\n";
+        debug(user_context) << " dst region=" << (void *)dst_memory_region << " buffer=" << (void *)(uintptr_t)copy_helper.dst << " copy_offset=" << dst_offset << "\n";
 
         // enqueue the copy operation, using the allocated buffers
         error_code = vk_do_multidimensional_copy(user_context, cmds.command_buffer, copy_helper,
@@ -999,6 +964,7 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
                                                  from_host, to_host);
 
         if (error_code != halide_error_code_success) {
+            free_staging();
             error(user_context) << "Vulkan: vk_do_multidimensional_copy failed!\n";
             return error_code;
         }
@@ -1006,6 +972,7 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
         // end the command buffer
         result = vkEndCommandBuffer(cmds.command_buffer);
         if (result != VK_SUCCESS) {
+            free_staging();
             error(user_context) << "vkEndCommandBuffer returned " << vk_get_error_name(result) << "\n";
             if (to_host) {
                 return halide_error_code_copy_to_host_failed;
@@ -1030,6 +997,7 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
 
         result = vkQueueSubmit(ctx.queue, 1, &submit_info, VK_NULL_HANDLE);
         if (result != VK_SUCCESS) {
+            free_staging();
             error(user_context) << "vkQueueSubmit returned " << vk_get_error_name(result) << "\n";
             return result;
         }
@@ -1037,38 +1005,19 @@ WEAK int halide_vulkan_buffer_copy(void *user_context, struct halide_buffer_t *s
         //// wait until the queue is done with the command buffer
         result = vkQueueWaitIdle(ctx.queue);
         if (result != VK_SUCCESS) {
+            free_staging();
             error(user_context) << "vkQueueWaitIdle returned " << vk_get_error_name(result) << "\n";
             return result;
         }
 
         if (!from_host && to_host) {
-            // map the staging region to a host ptr
-            uint8_t *stage_host_ptr = (uint8_t *)ctx.allocator->map(user_context, staging_region);
-            if (stage_host_ptr == nullptr) {
-                error(user_context) << "Vulkan: Failed to map host pointer to device memory!\n";
-                return halide_error_code_internal_error;
-            }
-
-            // copy to the (host-visible/coherent) staging buffer
+            // copy from the persistently mapped (host-visible/coherent) staging buffer
             copy_helper.dst = copy_dst;
-            copy_helper.src = (uint64_t)(stage_host_ptr);
+            copy_helper.src = (uint64_t)(staging_allocation.host_ptr);
             copy_memory(copy_helper, user_context);
-
-            // unmap the pointer and reclaim the staging region
-            error_code = ctx.allocator->unmap(user_context, staging_region);
-            if (error_code != halide_error_code_success) {
-                error(user_context) << "Vulkan: Failed to unmap pointer for staging region!\n";
-                return error_code;
-            }
         }
 
-        if (staging_region) {
-            if (halide_can_reuse_device_allocations(user_context)) {
-                error_code = ctx.allocator->release(user_context, staging_region);
-            } else {
-                error_code = ctx.allocator->reclaim(user_context, staging_region);
-            }
-        }
+        error_code = free_staging();
 
         if (error_code != halide_error_code_success) {
             error(user_context) << "Vulkan: Failed to release staging region allocation!\n";
@@ -1105,6 +1054,10 @@ WEAK int halide_vulkan_device_release_crop(void *user_context,
         << "Vulkan: halide_vulkan_device_release_crop (user_context: " << user_context
         << ", halide_buffer: " << halide_buffer << ")\n";
 
+    if (halide_buffer->device == 0) {
+        return halide_error_code_success;
+    }
+
     VulkanContext ctx(user_context);
     if (ctx.error != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to acquire context!\n";
@@ -1115,25 +1068,17 @@ WEAK int halide_vulkan_device_release_crop(void *user_context,
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
 
-    // get the allocated region for the device
-    MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(halide_buffer->device);
-    if (device_region == nullptr) {
-        error(user_context) << "Vulkan: Failed to retrieve device region for buffer!\n";
-        return halide_error_code_internal_error;
-    }
-
-    int error_code = ctx.allocator->destroy_crop(user_context, device_region);
-    if (error_code != halide_error_code_success) {
-        error(user_context) << "Vulkan: Failed to destroy crop for device region!\n";
-        return error_code;
-    }
+    VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(halide_buffer->device);
+    int err = vk_free_buffer_region(user_context, ctx.allocator, device_region);
+    halide_buffer->device = 0;
+    halide_buffer->device_interface = nullptr;
 
 #ifdef DEBUG_RUNTIME
     uint64_t t_after = halide_current_time_ns(user_context);
     debug(user_context) << "    Time: " << (t_after - t_before) / 1.0e6 << " ms\n";
 #endif
 
-    return halide_error_code_success;
+    return err;
 }
 
 WEAK int halide_vulkan_run(void *user_context,
@@ -1242,7 +1187,7 @@ WEAK int halide_vulkan_run(void *user_context,
                 uint32_t uniform_buffer_count = shader_module->shader_bindings[n].uniform_buffer_count;
                 uint32_t storage_buffer_count = shader_module->shader_bindings[n].storage_buffer_count;
                 debug(user_context) << " creating descriptor set layout [" << n << "] " << shader_module->shader_bindings[n].entry_point_name << "\n";
-                error_code = vk_create_descriptor_set_layout(user_context, ctx.allocator, uniform_buffer_count, storage_buffer_count, &(shader_module->descriptor_set_layouts[n]));
+                error_code = vk_create_descriptor_set_layout(user_context, ctx.device, uniform_buffer_count, storage_buffer_count, &(shader_module->descriptor_set_layouts[n]));
                 if (error_code != halide_error_code_success) {
                     error(user_context) << "Vulkan: Failed to create descriptor set layout!\n";
                     return error_code;
@@ -1251,7 +1196,7 @@ WEAK int halide_vulkan_run(void *user_context,
         }
 
         // 2b. Create the pipeline layout
-        error_code = vk_create_pipeline_layout(user_context, ctx.allocator, shader_module->shader_count, shader_module->descriptor_set_layouts, &(shader_module->pipeline_layout));
+        error_code = vk_create_pipeline_layout(user_context, ctx.device, ctx.physical_device, shader_module->shader_count, shader_module->descriptor_set_layouts, &(shader_module->pipeline_layout));
         if (error_code != halide_error_code_success) {
             error(user_context) << "Vulkan: Failed to create pipeline layout!\n";
             return error_code;
@@ -1270,7 +1215,7 @@ WEAK int halide_vulkan_run(void *user_context,
     VulkanShaderBinding *entry_point_binding = (shader_module->shader_bindings + entry_point_index);
 
     // 2c. Setup the compute pipeline (eg override any specializations for shared mem or workgroup size)
-    error_code = vk_setup_compute_pipeline(user_context, ctx.allocator, entry_point_binding, &dispatch_data, shader_module->shader_module, shader_module->pipeline_layout, &(entry_point_binding->compute_pipeline));
+    error_code = vk_setup_compute_pipeline(user_context, ctx.device, ctx.physical_device, entry_point_binding, &dispatch_data, shader_module->shader_module, shader_module->pipeline_layout, &(entry_point_binding->compute_pipeline));
     if (error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to setup compute pipeline!\n";
         return error_code;
@@ -1286,14 +1231,14 @@ WEAK int halide_vulkan_run(void *user_context,
 
         uint32_t uniform_buffer_count = entry_point_binding->uniform_buffer_count;
         uint32_t storage_buffer_count = entry_point_binding->storage_buffer_count;
-        error_code = vk_create_descriptor_pool(user_context, ctx.allocator, uniform_buffer_count, storage_buffer_count, &(entry_point_binding->descriptor_pool));
+        error_code = vk_create_descriptor_pool(user_context, ctx.device, uniform_buffer_count, storage_buffer_count, &(entry_point_binding->descriptor_pool));
         if (error_code != halide_error_code_success) {
             error(user_context) << "Vulkan: Unable to create shader module ... failed to create descriptor pool!\n";
             return error_code;
         }
 
         // Create the descriptor set
-        error_code = vk_create_descriptor_set(user_context, ctx.allocator, shader_module->descriptor_set_layouts[entry_point_index], entry_point_binding->descriptor_pool, &(entry_point_binding->descriptor_set));
+        error_code = vk_create_descriptor_set(user_context, ctx.device, shader_module->descriptor_set_layouts[entry_point_index], entry_point_binding->descriptor_pool, &(entry_point_binding->descriptor_set));
         if (error_code != halide_error_code_success) {
             error(user_context) << "Vulkan: Unable to create shader module ... failed to create descriptor set!\n";
             return error_code;
@@ -1301,42 +1246,40 @@ WEAK int halide_vulkan_run(void *user_context,
     }
 
     // 3a. Create a buffer for the scalar parameters
-    if ((entry_point_binding->args_region == nullptr) && entry_point_binding->uniform_buffer_count) {
+    if ((entry_point_binding->args_allocation.buffer == VK_NULL_HANDLE) && entry_point_binding->uniform_buffer_count) {
         size_t scalar_buffer_size = vk_estimate_scalar_uniform_buffer_size(user_context, arg_sizes, args, arg_is_buffer);
         if (scalar_buffer_size > 0) {
-            entry_point_binding->args_region = vk_create_scalar_uniform_buffer(user_context, ctx.allocator, scalar_buffer_size);
-            if (entry_point_binding->args_region == nullptr) {
+            error_code = vk_create_scalar_uniform_buffer(
+                user_context, ctx.allocator,
+                scalar_buffer_size, &(entry_point_binding->args_allocation));
+            if (error_code != halide_error_code_success) {
                 error(user_context) << "Vulkan: Failed to create scalar uniform buffer!\n";
-                return halide_error_code_out_of_memory;
+                return error_code;
             }
         }
     }
 
     // 3b. Update uniform buffer with scalar parameters
-    VkBuffer *args_buffer = nullptr;
-    if ((entry_point_binding->args_region != nullptr) && entry_point_binding->uniform_buffer_count) {
-        error_code = vk_update_scalar_uniform_buffer(user_context, ctx.allocator, entry_point_binding->args_region, arg_sizes, args, arg_is_buffer);
+    VkBuffer args_buffer = VK_NULL_HANDLE;
+    if ((entry_point_binding->args_allocation.buffer != VK_NULL_HANDLE) && entry_point_binding->uniform_buffer_count) {
+        error_code = vk_update_scalar_uniform_buffer(user_context, &(entry_point_binding->args_allocation), arg_sizes, args, arg_is_buffer);
         if (error_code != halide_error_code_success) {
             error(user_context) << "Vulkan: Failed to update scalar uniform buffer!\n";
             return error_code;
         }
 
-        args_buffer = reinterpret_cast<VkBuffer *>(entry_point_binding->args_region->handle);
-        if (args_buffer == nullptr) {
-            error(user_context) << "Vulkan: Failed to retrieve scalar args buffer for device memory!\n";
-            return halide_error_code_internal_error;
-        }
+        args_buffer = entry_point_binding->args_allocation.buffer;
     }
 
     // 3c. Update buffer bindings for descriptor set
-    error_code = vk_update_descriptor_set(user_context, ctx.allocator, args_buffer, entry_point_binding->uniform_buffer_count, entry_point_binding->storage_buffer_count, arg_sizes, args, arg_is_buffer, entry_point_binding->descriptor_set);
+    error_code = vk_update_descriptor_set(user_context, ctx.device, args_buffer, entry_point_binding->uniform_buffer_count, entry_point_binding->storage_buffer_count, arg_sizes, args, arg_is_buffer, entry_point_binding->descriptor_set);
     if (error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to update descriptor set!\n";
         return error_code;
     }
 
     // 4. Create a command buffer and pool
-    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.allocator, ctx.queue_family_index);
+    ScopedVulkanCommandBufferAndPool cmds(user_context, ctx.device, ctx.queue_family_index);
     if (cmds.error_code != halide_error_code_success) {
         error(user_context) << "Vulkan: Failed to create command buffer and pool!\n";
         return cmds.error_code;
@@ -1370,13 +1313,6 @@ WEAK int halide_vulkan_run(void *user_context,
     }
 
 #ifdef DEBUG_RUNTIME
-    debug(user_context) << "halide_vulkan_run: blocks_allocated="
-                        << (uint32_t)ctx.allocator->blocks_allocated() << " "
-                        << "bytes_allocated_for_blocks=" << (uint32_t)ctx.allocator->bytes_allocated_for_blocks() << " "
-                        << "regions_allocated=" << (uint32_t)ctx.allocator->regions_allocated() << " "
-                        << "bytes_allocated_for_regions=" << (uint32_t)ctx.allocator->bytes_allocated_for_regions() << " "
-                        << "\n";
-
     uint64_t t_after = halide_current_time_ns(user_context);
     debug(user_context) << "    Time: " << (t_after - t_before) / 1.0e6 << " ms\n";
 #endif
@@ -1397,7 +1333,29 @@ WEAK int halide_vulkan_wrap_vk_buffer(void *user_context, struct halide_buffer_t
         error(user_context) << "Vulkan: Unable to wrap buffer ... invalid device pointer!\n";
         return halide_error_code_device_wrap_native_failed;
     }
-    buf->device = vk_buffer;
+    VkBuffer buffer_handle = vk_uint64_to_buffer(vk_buffer);
+    if (buffer_handle == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Unable to wrap null VkBuffer handle!\n";
+        return halide_error_code_device_wrap_native_failed;
+    }
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    VulkanBufferRegion *region = reinterpret_cast<VulkanBufferRegion *>(
+        vk_host_malloc(user_context, sizeof(VulkanBufferRegion), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, callbacks));
+    if (region == nullptr) {
+        error(user_context) << "Vulkan: Out of host memory wrapping VkBuffer!\n";
+        return halide_error_code_out_of_memory;
+    }
+    memset(region, 0, sizeof(VulkanBufferRegion));
+    region->allocation.buffer = buffer_handle;
+    region->allocation.size = buf->size_in_bytes();
+    region->allocation.host_ptr = nullptr;
+    region->allocation.alloc_handle = nullptr;
+    region->allocator = nullptr;
+    region->owner = region;
+    region->indexing_offset = 0;
+    region->ref_count = 1;
+
+    buf->device = reinterpret_cast<uint64_t>(region);
     buf->device_interface = &vulkan_device_interface;
     buf->device_interface->impl->use_module();
     return halide_error_code_success;
@@ -1411,18 +1369,22 @@ WEAK int halide_vulkan_detach_vk_buffer(void *user_context, halide_buffer_t *buf
         error(user_context) << "Vulkan: Unable to detach buffer ... invalid device interface!\n";
         return halide_error_code_incompatible_device_interface;
     }
+    VulkanBufferRegion *region = reinterpret_cast<VulkanBufferRegion *>(buf->device);
+    vk_free_buffer_region(user_context, nullptr, region);
     buf->device = 0;
     buf->device_interface->impl->release_module();
     buf->device_interface = nullptr;
     return halide_error_code_success;
 }
 
-WEAK uintptr_t halide_vulkan_get_vk_buffer(void *user_context, halide_buffer_t *buf) {
+WEAK uint64_t halide_vulkan_get_vk_buffer(void *user_context, halide_buffer_t *buf) {
     if (buf->device == 0) {
         return 0;
     }
     halide_debug_assert(user_context, buf->device_interface == &vulkan_device_interface);
-    return (uintptr_t)buf->device;
+    VulkanBufferRegion *region = reinterpret_cast<VulkanBufferRegion *>(buf->device);
+    VulkanBufferRegion *owner = region->owner ? region->owner : region;
+    return vk_buffer_to_uint64(owner->allocation.buffer);
 }
 
 WEAK const struct halide_device_interface_t *halide_vulkan_device_interface() {
@@ -1442,9 +1404,10 @@ WEAK int halide_vulkan_release_unused_device_allocations(void *user_context) {
         return ctx.error;
     }
 
-    // collect all unused allocations
-    if (ctx.allocator) {
-        ctx.allocator->collect(user_context);
+    if ((ctx.allocator != nullptr) &&
+        (ctx.allocator->allocate == default_vulkan_allocator_allocate) &&
+        (ctx.allocator->user_data != nullptr)) {
+        reinterpret_cast<VulkanMemoryAllocator *>(ctx.allocator->user_data)->collect(user_context);
     }
     return halide_error_code_success;
 }

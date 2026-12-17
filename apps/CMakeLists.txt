@@ -76,5 +76,6 @@ add_app(resnet_50)
 add_app(simplifier_rule_verifier)
 add_app(stencil_chain)
 add_app(unsharp)
+add_app(vulkan_vma)
 add_app(wavelet)
 # keep-sorted end

@@ -38,6 +38,8 @@ extern WEAK halide_device_interface_t vulkan_device_interface;
 // The default implementation of halide_vulkan_get_symbol attempts to load
 // the Vulkan loader shared library/DLL, and then get the symbol from it.
 WEAK void *lib_vulkan = nullptr;
+WEAK VkInstance loaded_instance = VK_NULL_HANDLE;
+WEAK VkDevice loaded_device = VK_NULL_HANDLE;
 
 extern "C" WEAK void *halide_vulkan_get_symbol(void *user_context, const char *name) {
     // Only try to load the library if the library isn't already
@@ -124,6 +126,7 @@ void WEAK vk_load_vulkan_instance_functions(void *user_context, VkInstance insta
 #include "vulkan_functions.h"
 #undef HL_USE_VULKAN_INSTANCE_FNS
 #undef VULKAN_FN
+    loaded_instance = instance;
 }
 
 // Reset the instance function pointers
@@ -133,6 +136,7 @@ void WEAK vk_unload_vulkan_instance_functions(void *user_context) {
 #include "vulkan_functions.h"
 #undef HL_USE_VULKAN_INSTANCE_FNS
 #undef VULKAN_FN
+    loaded_instance = VK_NULL_HANDLE;
 }
 
 // Get the function pointers from the Vulkan instance for the resolved driver API methods.
@@ -143,6 +147,7 @@ void WEAK vk_load_vulkan_device_functions(void *user_context, VkDevice device) {
 #include "vulkan_functions.h"
 #undef HL_USE_VULKAN_DEVICE_FNS
 #undef VULKAN_FN
+    loaded_device = device;
 }
 
 // Reset the device function pointers
@@ -152,6 +157,35 @@ void WEAK vk_unload_vulkan_device_functions(void *user_context) {
 #include "vulkan_functions.h"
 #undef HL_USE_VULKAN_DEVICE_FNS
 #undef VULKAN_FN
+    loaded_device = VK_NULL_HANDLE;
+}
+
+// Ensure loader, instance, and device function tables are resolved for the active handles.
+// Custom halide_vulkan_acquire_context implementations bypass vk_create_context, so
+// function pointers must be resolved lazily when acquiring an external context.
+int WEAK vk_ensure_vulkan_functions_loaded(void *user_context, VkInstance instance, VkDevice device) {
+    if (vkGetInstanceProcAddr == nullptr) {
+        vk_load_vulkan_loader_functions(user_context);
+        if (vkGetInstanceProcAddr == nullptr) {
+            error(user_context) << "Vulkan: Failed to resolve loader library methods!\n";
+            return halide_error_code_symbol_not_found;
+        }
+    }
+    if ((instance != VK_NULL_HANDLE) && ((loaded_instance != instance) || (vkGetDeviceProcAddr == nullptr))) {
+        vk_load_vulkan_instance_functions(user_context, instance);
+        if (vkGetDeviceProcAddr == nullptr) {
+            error(user_context) << "Vulkan: Failed to resolve instance API methods!\n";
+            return halide_error_code_symbol_not_found;
+        }
+    }
+    if ((device != VK_NULL_HANDLE) && ((loaded_device != device) || (vkQueueWaitIdle == nullptr))) {
+        vk_load_vulkan_device_functions(user_context, device);
+        if (vkQueueWaitIdle == nullptr) {
+            error(user_context) << "Vulkan: Failed to resolve device API methods!\n";
+            return halide_error_code_symbol_not_found;
+        }
+    }
+    return halide_error_code_success;
 }
 
 // --------------------------------------------------------------------------

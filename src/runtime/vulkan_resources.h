@@ -53,7 +53,7 @@ struct VulkanShaderBinding {
     VulkanSpecializationConstant *specialization_constants = nullptr;
     VulkanSharedMemoryAllocation *shared_memory_allocations = nullptr;
     uint32_t bindings_count = 0;
-    MemoryRegion *args_region = nullptr;
+    VulkanAllocation args_allocation = {};
 };
 
 // Compiled shader module and associated bindings
@@ -67,7 +67,8 @@ struct VulkanCompiledShaderModule {
 
 // Compilation cache for compiled shader modules
 struct VulkanCompilationCacheEntry {
-    VulkanMemoryAllocator *allocator = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
+    halide_vulkan_memory_allocator *allocator = nullptr;
     VulkanCompiledShaderModule **compiled_modules = nullptr;
     uint32_t module_count = 0;
 };
@@ -80,16 +81,16 @@ namespace {  // internalize
 
 // --------------------------------------------------------------------------
 
-int vk_create_command_pool(void *user_context, VulkanMemoryAllocator *allocator, uint32_t queue_index, VkCommandPool *command_pool) {
+int vk_create_command_pool(void *user_context, VkDevice device, uint32_t queue_index, VkCommandPool *command_pool) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_command_pool (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "queue_index: " << queue_index << ")\n";
 #endif
 
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create command pool ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create command pool ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -101,7 +102,7 @@ int vk_create_command_pool(void *user_context, VulkanMemoryAllocator *allocator,
             queue_index                                  // queue family index corresponding to the compute command queue
         };
 
-    VkResult result = vkCreateCommandPool(allocator->current_device(), &command_pool_info, allocator->callbacks(), command_pool);
+    VkResult result = vkCreateCommandPool(device, &command_pool_info, halide_vulkan_get_allocation_callbacks(user_context), command_pool);
     if (result != VK_SUCCESS) {
         error(user_context) << "Vulkan: Failed to create command pool!\n";
         return halide_error_code_generic_error;
@@ -109,33 +110,33 @@ int vk_create_command_pool(void *user_context, VulkanMemoryAllocator *allocator,
     return halide_error_code_success;
 }
 
-int vk_destroy_command_pool(void *user_context, VulkanMemoryAllocator *allocator, VkCommandPool command_pool) {
+int vk_destroy_command_pool(void *user_context, VkDevice device, VkCommandPool command_pool) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_command_pool (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "command_pool: " << (void *)command_pool << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to destroy command pool ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to destroy command pool ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
-    vkResetCommandPool(allocator->current_device(), command_pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
-    vkDestroyCommandPool(allocator->current_device(), command_pool, allocator->callbacks());
+    vkResetCommandPool(device, command_pool, VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT);
+    vkDestroyCommandPool(device, command_pool, halide_vulkan_get_allocation_callbacks(user_context));
     return halide_error_code_success;
 }
 
 // --
 
-int vk_create_command_buffer(void *user_context, VulkanMemoryAllocator *allocator, VkCommandPool command_pool, VkCommandBuffer *command_buffer) {
+int vk_create_command_buffer(void *user_context, VkDevice device, VkCommandPool command_pool, VkCommandBuffer *command_buffer) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_command_buffer (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "command_pool: " << (void *)command_pool << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create command buffer ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create command buffer ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -143,12 +144,12 @@ int vk_create_command_buffer(void *user_context, VulkanMemoryAllocator *allocato
         {
             VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,  // struct type
             nullptr,                                         // pointer to struct extending this
-            command_pool,                                    // command pool for allocation
+            command_pool,                                    // command buffer pool for allocation
             VK_COMMAND_BUFFER_LEVEL_PRIMARY,                 // command buffer level
             1                                                // number to allocate
         };
 
-    VkResult result = vkAllocateCommandBuffers(allocator->current_device(), &command_buffer_info, command_buffer);
+    VkResult result = vkAllocateCommandBuffers(device, &command_buffer_info, command_buffer);
     if (result != VK_SUCCESS) {
         error(user_context) << "Vulkan: Failed to allocate command buffers!\n";
         return halide_error_code_generic_error;
@@ -156,47 +157,47 @@ int vk_create_command_buffer(void *user_context, VulkanMemoryAllocator *allocato
     return halide_error_code_success;
 }
 
-int vk_destroy_command_buffer(void *user_context, VulkanMemoryAllocator *allocator, VkCommandPool command_pool, VkCommandBuffer command_buffer) {
+int vk_destroy_command_buffer(void *user_context, VkDevice device, VkCommandPool command_pool, VkCommandBuffer command_buffer) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_command_buffer (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "command_pool: " << (void *)command_pool << ", "
         << "command_buffer: " << (void *)command_buffer << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to destroy command buffer ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to destroy command buffer ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
-    vkFreeCommandBuffers(allocator->current_device(), command_pool, 1, &command_buffer);
+    vkFreeCommandBuffers(device, command_pool, 1, &command_buffer);
     return halide_error_code_success;
 }
 
 // Struct for handling destruction of a transient command buffer ... gets destroyed when object goes out of scope
 struct ScopedVulkanCommandBufferAndPool {
     void *user_context = nullptr;
-    VulkanMemoryAllocator *allocator = nullptr;
+    VkDevice device = VK_NULL_HANDLE;
     VkCommandPool command_pool = VK_NULL_HANDLE;
     VkCommandBuffer command_buffer = VK_NULL_HANDLE;
     int error_code = halide_error_code_success;
 
-    ScopedVulkanCommandBufferAndPool(void *uc, VulkanMemoryAllocator *vma, uint32_t queue_family_index)
-        : user_context(uc), allocator(vma) {
-        error_code = vk_create_command_pool(user_context, allocator, queue_family_index, &command_pool);
+    ScopedVulkanCommandBufferAndPool(void *uc, VkDevice dev, uint32_t queue_family_index)
+        : user_context(uc), device(dev) {
+        error_code = vk_create_command_pool(user_context, device, queue_family_index, &command_pool);
         if (error_code == halide_error_code_success) {
-            error_code = vk_create_command_buffer(user_context, allocator, command_pool, &command_buffer);
+            error_code = vk_create_command_buffer(user_context, device, command_pool, &command_buffer);
         }
     }
     ~ScopedVulkanCommandBufferAndPool() {
-        if ((allocator != nullptr) && (command_pool != VK_NULL_HANDLE)) {
+        if ((device != VK_NULL_HANDLE) && (command_pool != VK_NULL_HANDLE)) {
             if (command_buffer != VK_NULL_HANDLE) {
-                vk_destroy_command_buffer(user_context, allocator, command_pool, command_buffer);
+                vk_destroy_command_buffer(user_context, device, command_pool, command_buffer);
             }
-            vk_destroy_command_pool(user_context, allocator, command_pool);
+            vk_destroy_command_pool(user_context, device, command_pool);
         }
         user_context = nullptr;
-        allocator = nullptr;
+        device = VK_NULL_HANDLE;
         command_pool = VK_NULL_HANDLE;
         command_buffer = VK_NULL_HANDLE;
     }
@@ -313,19 +314,19 @@ uint32_t vk_count_bindings_for_descriptor_set(void *user_context,
 // --
 
 int vk_create_descriptor_pool(void *user_context,
-                              VulkanMemoryAllocator *allocator,
+                              VkDevice device,
                               uint32_t uniform_buffer_count,
                               uint32_t storage_buffer_count,
                               VkDescriptorPool *descriptor_pool) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_descriptor_pool (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "uniform_buffer_count: " << (uint32_t)uniform_buffer_count << ", "
         << "storage_buffer_count: " << (uint32_t)storage_buffer_count << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create descriptor pool ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create descriptor pool ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -360,7 +361,7 @@ int vk_create_descriptor_pool(void *user_context,
         (const VkDescriptorPoolSize *)pool_sizes.data()  // ptr to descriptr pool sizes
     };
 
-    VkResult result = vkCreateDescriptorPool(allocator->current_device(), &descriptor_pool_info, allocator->callbacks(), descriptor_pool);
+    VkResult result = vkCreateDescriptorPool(device, &descriptor_pool_info, halide_vulkan_get_allocation_callbacks(user_context), descriptor_pool);
     if (result != VK_SUCCESS) {
         error(user_context) << "Vulkan: Failed to create descriptor pool! vkCreateDescriptorPool returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_generic_error;
@@ -369,26 +370,26 @@ int vk_create_descriptor_pool(void *user_context,
 }
 
 int vk_destroy_descriptor_pool(void *user_context,
-                               VulkanMemoryAllocator *allocator,
+                               VkDevice device,
                                VkDescriptorPool descriptor_pool) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_descriptor_pool (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "descriptor_pool: " << (void *)descriptor_pool << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to destroy descriptor pool ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to destroy descriptor pool ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
-    vkDestroyDescriptorPool(allocator->current_device(), descriptor_pool, allocator->callbacks());
+    vkDestroyDescriptorPool(device, descriptor_pool, halide_vulkan_get_allocation_callbacks(user_context));
     return halide_error_code_success;
 }
 
 // --
 
 int vk_create_descriptor_set_layout(void *user_context,
-                                    VulkanMemoryAllocator *allocator,
+                                    VkDevice device,
                                     uint32_t uniform_buffer_count,
                                     uint32_t storage_buffer_count,
                                     VkDescriptorSetLayout *layout) {
@@ -396,13 +397,13 @@ int vk_create_descriptor_set_layout(void *user_context,
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_descriptor_set_layout (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "uniform_buffer_count: " << uniform_buffer_count << ", "
         << "storage_buffer_count: " << storage_buffer_count << ", "
         << "layout: " << (void *)layout << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create descriptor set layout ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create descriptor set layout ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -458,7 +459,7 @@ int vk_create_descriptor_set_layout(void *user_context,
     };
 
     // Create the descriptor set layout
-    VkResult result = vkCreateDescriptorSetLayout(allocator->current_device(), &layout_info, allocator->callbacks(), layout);
+    VkResult result = vkCreateDescriptorSetLayout(device, &layout_info, halide_vulkan_get_allocation_callbacks(user_context), layout);
     if (result != VK_SUCCESS) {
         error(user_context) << "vkCreateDescriptorSetLayout returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_generic_error;
@@ -468,39 +469,39 @@ int vk_create_descriptor_set_layout(void *user_context,
 }
 
 int vk_destroy_descriptor_set_layout(void *user_context,
-                                     VulkanMemoryAllocator *allocator,
+                                     VkDevice device,
                                      VkDescriptorSetLayout descriptor_set_layout) {
 
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_descriptor_set_layout (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "layout: " << (void *)descriptor_set_layout << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to destroy descriptor set layout ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to destroy descriptor set layout ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
-    vkDestroyDescriptorSetLayout(allocator->current_device(), descriptor_set_layout, allocator->callbacks());
+    vkDestroyDescriptorSetLayout(device, descriptor_set_layout, halide_vulkan_get_allocation_callbacks(user_context));
     return halide_error_code_success;
 }
 
 // --
 
 int vk_create_descriptor_set(void *user_context,
-                             VulkanMemoryAllocator *allocator,
+                             VkDevice device,
                              VkDescriptorSetLayout descriptor_set_layout,
                              VkDescriptorPool descriptor_pool,
                              VkDescriptorSet *descriptor_set) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_descriptor_set (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "descriptor_set_layout: " << (void *)descriptor_set_layout << ", "
         << "descriptor_pool: " << (void *)descriptor_pool << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create descriptor set ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create descriptor set ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -513,7 +514,7 @@ int vk_create_descriptor_set(void *user_context,
             &descriptor_set_layout                           // pointer to array of descriptor set layouts
         };
 
-    VkResult result = vkAllocateDescriptorSets(allocator->current_device(), &descriptor_set_info, descriptor_set);
+    VkResult result = vkAllocateDescriptorSets(device, &descriptor_set_info, descriptor_set);
     if (result != VK_SUCCESS) {
         error(user_context) << "Vulkan: vkAllocateDescriptorSets returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_generic_error;
@@ -523,8 +524,8 @@ int vk_create_descriptor_set(void *user_context,
 }
 
 int vk_update_descriptor_set(void *user_context,
-                             VulkanMemoryAllocator *allocator,
-                             VkBuffer *scalar_args_buffer,
+                             VkDevice device,
+                             VkBuffer scalar_args_buffer,
                              size_t uniform_buffer_count,
                              size_t storage_buffer_count,
                              size_t arg_sizes[],
@@ -534,14 +535,14 @@ int vk_update_descriptor_set(void *user_context,
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_update_descriptor_set (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
-        << "scalar_args_buffer: " << (void *)scalar_args_buffer << ", "
+        << "device: " << (void *)device << ", "
+        << "scalar_args_buffer: " << (void *)(uintptr_t)vk_buffer_to_uint64(scalar_args_buffer) << ", "
         << "uniform_buffer_count: " << (uint32_t)uniform_buffer_count << ", "
         << "storage_buffer_count: " << (uint32_t)storage_buffer_count << ", "
         << "descriptor_set: " << (void *)descriptor_set << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create descriptor set ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to update descriptor set ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -557,18 +558,18 @@ int vk_update_descriptor_set(void *user_context,
 
     // First binding will be the scalar args buffer (if needed) passed as a UNIFORM BUFFER
     VkDescriptorBufferInfo *scalar_args_entry = nullptr;
-    if (scalar_args_buffer != nullptr) {
+    if (scalar_args_buffer != VK_NULL_HANDLE) {
         VkDescriptorBufferInfo scalar_args_descriptor_buffer_info = {
-            *scalar_args_buffer,  // the buffer
-            0,                    // offset
-            VK_WHOLE_SIZE         // range
+            scalar_args_buffer,  // the buffer
+            0,                   // offset
+            VK_WHOLE_SIZE        // range
         };
         descriptor_buffer_info.append(user_context, &scalar_args_descriptor_buffer_info);
         scalar_args_entry = (VkDescriptorBufferInfo *)descriptor_buffer_info.back();
 
 #ifdef DEBUG_RUNTIME
         debug(user_context) << "  [" << (uint32_t)write_descriptor_set.size() << "] UNIFORM_BUFFER : "
-                            << "buffer=" << (void *)scalar_args_buffer << " "
+                            << "buffer=" << (void *)(uintptr_t)vk_buffer_to_uint64(scalar_args_buffer) << " "
                             << "offset=" << (uint32_t)(0) << " "
                             << "size=VK_WHOLE_SIZE\n";
 #endif
@@ -593,22 +594,25 @@ int vk_update_descriptor_set(void *user_context,
 
             // get the allocated region for the buffer
             halide_buffer_t *halide_buffer = (halide_buffer_t *)args[i];
-            MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(halide_buffer->device);
-            MemoryRegion *owner = allocator->owner_of(user_context, device_region);
+            VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(halide_buffer->device);
+            if (device_region == nullptr) {
+                error(user_context) << "Vulkan: Failed to retrieve device region for buffer!\n";
+                return halide_error_code_internal_error;
+            }
+            VulkanBufferRegion *owner = device_region->owner ? device_region->owner : device_region;
 
-            // retrieve the buffer from the region
-            VkBuffer *device_buffer = reinterpret_cast<VkBuffer *>(owner->handle);
-            if (device_buffer == nullptr) {
+            VkBuffer device_buffer = owner->allocation.buffer;
+            if (device_buffer == VK_NULL_HANDLE) {
                 error(user_context) << "Vulkan: Failed to retrieve buffer for device memory!\n";
                 return halide_error_code_internal_error;
             }
 
             VkDeviceSize range_offset = 0;
-            VkDeviceSize range_size = device_region->allocation.size;
+            VkDeviceSize range_size = owner->allocation.size ? owner->allocation.size : VK_WHOLE_SIZE;
             VkDescriptorBufferInfo device_buffer_info = {
-                *device_buffer,  // the buffer
-                range_offset,    // range offset
-                range_size       // range size
+                device_buffer,  // the buffer
+                range_offset,   // range offset
+                range_size      // range size
             };
             descriptor_buffer_info.append(user_context, &device_buffer_info);
             VkDescriptorBufferInfo *device_buffer_entry = (VkDescriptorBufferInfo *)descriptor_buffer_info.back();
@@ -616,7 +620,7 @@ int vk_update_descriptor_set(void *user_context,
 #ifdef DEBUG_RUNTIME
             debug(user_context) << "  [" << (uint32_t)write_descriptor_set.size() << "] STORAGE_BUFFER : "
                                 << "region=" << (void *)device_region << " "
-                                << "buffer=" << (void *)device_buffer << " "
+                                << "buffer=" << (void *)(uintptr_t)vk_buffer_to_uint64(device_buffer) << " "
                                 << "offset=" << (uint32_t)(range_offset) << " "
                                 << "size=" << (uint32_t)(range_size) << "\n";
 #endif
@@ -638,7 +642,7 @@ int vk_update_descriptor_set(void *user_context,
     }
 
     // issue the update call to populate the descriptor set
-    vkUpdateDescriptorSets(allocator->current_device(), (uint32_t)write_descriptor_set.size(), (const VkWriteDescriptorSet *)write_descriptor_set.data(), 0, nullptr);
+    vkUpdateDescriptorSets(device, (uint32_t)write_descriptor_set.size(), (const VkWriteDescriptorSet *)write_descriptor_set.data(), 0, nullptr);
     return halide_error_code_success;
 }
 
@@ -681,9 +685,10 @@ size_t vk_estimate_scalar_uniform_buffer_size(void *user_context,
     return scalar_uniform_buffer_size;
 }
 
-MemoryRegion *vk_create_scalar_uniform_buffer(void *user_context,
-                                              VulkanMemoryAllocator *allocator,
-                                              size_t scalar_buffer_size) {
+int vk_create_scalar_uniform_buffer(void *user_context,
+                                    halide_vulkan_memory_allocator *allocator,
+                                    size_t scalar_buffer_size,
+                                    VulkanAllocation *out_allocation) {
 
 #ifdef DEBUG_RUNTIME
     debug(user_context)
@@ -692,31 +697,32 @@ MemoryRegion *vk_create_scalar_uniform_buffer(void *user_context,
         << "scalar_buffer_size: " << (uint32_t)scalar_buffer_size << ")\n";
 #endif
 
-    if (allocator == nullptr) {
+    if ((allocator == nullptr) || (allocator->allocate == nullptr) || (out_allocation == nullptr)) {
         error(user_context) << "Vulkan: Failed to create scalar uniform buffer ... invalid allocator pointer!\n";
-        return nullptr;
+        return halide_error_code_generic_error;
     }
 
-    MemoryRequest request = {0};
-    request.size = scalar_buffer_size;
-    request.properties.usage = MemoryUsage::UniformStorage;
-    request.properties.caching = MemoryCaching::UncachedCoherent;
-    request.properties.visibility = MemoryVisibility::HostToDevice;
-
-    // allocate a new region
-    MemoryRegion *region = allocator->reserve(user_context, request);
-    if ((region == nullptr) || (region->handle == nullptr)) {
-        error(user_context) << "Vulkan: Failed to create scalar uniform buffer ... unable to allocate device memory!\n";
-        return nullptr;
+    int err = allocator->allocate(
+        user_context, allocator,
+        scalar_buffer_size,
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        0,
+        &out_allocation->buffer,
+        &out_allocation->host_ptr,
+        &out_allocation->alloc_handle);
+    if ((err != halide_error_code_success) ||
+        (out_allocation->buffer == VK_NULL_HANDLE) ||
+        (out_allocation->host_ptr == nullptr)) {
+        error(user_context) << "Vulkan: Failed to create scalar uniform buffer ... unable to allocate host-mapped memory!\n";
+        return (err != halide_error_code_success) ? err : halide_error_code_out_of_memory;
     }
-
-    // return the allocated region for the uniform buffer
-    return region;
+    out_allocation->size = scalar_buffer_size;
+    return halide_error_code_success;
 }
 
 int vk_update_scalar_uniform_buffer(void *user_context,
-                                    VulkanMemoryAllocator *allocator,
-                                    MemoryRegion *region,
+                                    VulkanAllocation *allocation,
                                     size_t arg_sizes[],
                                     void *args[],
                                     int8_t arg_is_buffer[]) {
@@ -724,34 +730,24 @@ int vk_update_scalar_uniform_buffer(void *user_context,
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_update_scalar_uniform_buffer (user_context: " << user_context << ", "
-        << "region: " << (void *)region << ")\n";
+        << "buffer: " << (void *)(uintptr_t)vk_buffer_to_uint64(allocation ? allocation->buffer : VK_NULL_HANDLE) << ")\n";
 #endif
 
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to update scalar uniform buffer ... invalid allocator pointer!\n";
-        return halide_error_code_generic_error;
-    }
-
-    if ((region == nullptr) || (region->handle == nullptr)) {
-        error(user_context) << "Vulkan: Failed to update scalar uniform buffer ... invalid memory region!\n";
+    if ((allocation == nullptr) || (allocation->buffer == VK_NULL_HANDLE) || (allocation->host_ptr == nullptr)) {
+        error(user_context) << "Vulkan: Failed to update scalar uniform buffer ... invalid memory allocation!\n";
         return halide_error_code_internal_error;
     }
 
-    // map the region to a host ptr
-    uint8_t *host_ptr = (uint8_t *)allocator->map(user_context, region);
-    if (host_ptr == nullptr) {
-        error(user_context) << "Vulkan: Failed to update scalar uniform buffer ... unable to map host pointer to device memory!\n";
-        return halide_error_code_internal_error;
-    }
+    uint8_t *host_ptr = static_cast<uint8_t *>(allocation->host_ptr);
 
-    // Copy all scalar params to the (host-visible/coherent) scalar uniform buffer
+    // Copy all scalar params to the persistently mapped (host-visible/coherent) scalar uniform buffer
     size_t arg_offset = 0;
     size_t buffer_count = 0;
     for (size_t i = 0; arg_sizes[i] > 0; i++) {
         if (!arg_is_buffer[i]) {
             size_t arg_size = arg_sizes[i];
             arg_offset = aligned_offset(arg_offset, arg_size);
-            halide_debug_assert(user_context, (arg_offset + arg_size) <= region->allocation.size);
+            halide_debug_assert(user_context, (arg_offset + arg_size) <= allocation->size);
             memcpy(host_ptr + arg_offset, args[i], arg_size);
             arg_offset += arg_size;
         } else {
@@ -770,52 +766,48 @@ int vk_update_scalar_uniform_buffer(void *user_context,
             if (arg_is_buffer[i]) {
 
                 // get the allocated region for the buffer
-                MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(((halide_buffer_t *)args[i])->device);
+                VulkanBufferRegion *device_region = reinterpret_cast<VulkanBufferRegion *>(((halide_buffer_t *)args[i])->device);
                 halide_debug_assert(user_context, device_region != nullptr);
-                RegionIndexing region_indexing = device_region->indexing;
-                halide_debug_assert(user_context, (arg_offset + sizeof(int32_t)) <= region->allocation.size);
-                memcpy(host_ptr + arg_offset, &(region_indexing.offset), sizeof(int32_t));
+                int32_t indexing_offset = device_region->indexing_offset;
+                halide_debug_assert(user_context, (arg_offset + sizeof(int32_t)) <= allocation->size);
+                memcpy(host_ptr + arg_offset, &indexing_offset, sizeof(int32_t));
                 arg_offset += sizeof(int32_t);
             }
         }
     }
 
-    // unmap the pointer to the buffer for the region
-    allocator->unmap(user_context, region);
     return halide_error_code_success;
 }
 
-int vk_destroy_scalar_uniform_buffer(void *user_context, VulkanMemoryAllocator *allocator,
-                                     MemoryRegion *scalar_args_region) {
+int vk_destroy_scalar_uniform_buffer(void *user_context,
+                                     halide_vulkan_memory_allocator *allocator,
+                                     VulkanAllocation *scalar_args_allocation) {
 
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_scalar_uniform_buffer (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
-        << "scalar_args_region: " << (void *)scalar_args_region << ")\n";
+        << "allocator: " << (void *)allocator << ")\n";
 #endif
-    if (allocator == nullptr) {
+    if ((scalar_args_allocation == nullptr) || (scalar_args_allocation->buffer == VK_NULL_HANDLE)) {
+        return halide_error_code_success;
+    }
+    if ((allocator == nullptr) || (allocator->deallocate == nullptr)) {
         error(user_context) << "Vulkan: Failed to destroy scalar uniform buffer ... invalid allocator pointer!\n";
         return halide_error_code_generic_error;
     }
 
-    if (!scalar_args_region) {
-        return halide_error_code_success;
-    }
-
-    int error_code = halide_error_code_success;
-    if (halide_can_reuse_device_allocations(user_context)) {
-        error_code = allocator->release(user_context, scalar_args_region);
-    } else {
-        error_code = allocator->reclaim(user_context, scalar_args_region);
-    }
-    return error_code;
+    int err = allocator->deallocate(
+        user_context, allocator,
+        scalar_args_allocation->buffer, scalar_args_allocation->alloc_handle);
+    *scalar_args_allocation = {};
+    return err;
 }
 
 // --
 
 int vk_create_pipeline_layout(void *user_context,
-                              VulkanMemoryAllocator *allocator,
+                              VkDevice device,
+                              VkPhysicalDevice physical_device,
                               uint32_t descriptor_set_count,
                               VkDescriptorSetLayout *descriptor_set_layouts,
                               VkPipelineLayout *pipeline_layout) {
@@ -823,23 +815,27 @@ int vk_create_pipeline_layout(void *user_context,
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_pipeline_layout (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "descriptor_set_count: " << descriptor_set_count << ", "
         << "descriptor_set_layouts: " << (void *)descriptor_set_layouts << ", "
         << "pipeline_layout: " << (void *)pipeline_layout << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create pipeline layout ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create pipeline layout ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
-    if (allocator->current_physical_device_limits().maxBoundDescriptorSets > 0) {
-        uint64_t max_bound_descriptor_sets = allocator->current_physical_device_limits().maxBoundDescriptorSets;
-        if (descriptor_set_count > max_bound_descriptor_sets) {
-            error(user_context) << "Vulkan: Number of descriptor sets for pipeline layout exceeds the number that can be bound by device!\n"
-                                << " requested: " << descriptor_set_count << ","
-                                << " available: " << max_bound_descriptor_sets << "\n";
-            return halide_error_code_incompatible_device_interface;
+    if (physical_device != VK_NULL_HANDLE) {
+        VkPhysicalDeviceProperties props = {};
+        vkGetPhysicalDeviceProperties(physical_device, &props);
+        if (props.limits.maxBoundDescriptorSets > 0) {
+            uint64_t max_bound_descriptor_sets = props.limits.maxBoundDescriptorSets;
+            if (descriptor_set_count > max_bound_descriptor_sets) {
+                error(user_context) << "Vulkan: Number of descriptor sets for pipeline layout exceeds the number that can be bound by device!\n"
+                                    << " requested: " << descriptor_set_count << ","
+                                    << " available: " << max_bound_descriptor_sets << "\n";
+                return halide_error_code_incompatible_device_interface;
+            }
         }
     }
 
@@ -853,7 +849,7 @@ int vk_create_pipeline_layout(void *user_context,
         nullptr                                         // pointer to push constant range structs
     };
 
-    VkResult result = vkCreatePipelineLayout(allocator->current_device(), &pipeline_layout_info, allocator->callbacks(), pipeline_layout);
+    VkResult result = vkCreatePipelineLayout(device, &pipeline_layout_info, halide_vulkan_get_allocation_callbacks(user_context), pipeline_layout);
     if (result != VK_SUCCESS) {
         error(user_context) << "Vulkan: vkCreatePipelineLayout returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_generic_error;
@@ -862,29 +858,29 @@ int vk_create_pipeline_layout(void *user_context,
 }
 
 int vk_destroy_pipeline_layout(void *user_context,
-                               VulkanMemoryAllocator *allocator,
+                               VkDevice device,
                                VkPipelineLayout pipeline_layout) {
 
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_pipeline_layout (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "pipeline_layout: " << (void *)pipeline_layout << ")\n";
 #endif
 
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to destroy pipeline layout ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to destroy pipeline layout ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
-    vkDestroyPipelineLayout(allocator->current_device(), pipeline_layout, allocator->callbacks());
+    vkDestroyPipelineLayout(device, pipeline_layout, halide_vulkan_get_allocation_callbacks(user_context));
     return halide_error_code_success;
 }
 
 // --
 
 int vk_create_compute_pipeline(void *user_context,
-                               VulkanMemoryAllocator *allocator,
+                               VkDevice device,
                                const char *pipeline_name,
                                VkShaderModule shader_module,
                                VkPipelineLayout pipeline_layout,
@@ -894,12 +890,12 @@ int vk_create_compute_pipeline(void *user_context,
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_create_compute_pipeline (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "shader_module: " << (void *)shader_module << ", "
         << "pipeline_layout: " << (void *)pipeline_layout << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to create compute pipeline ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to create compute pipeline ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -923,7 +919,7 @@ int vk_create_compute_pipeline(void *user_context,
             0                 // base pipeline index for derived pipeline
         };
 
-    VkResult result = vkCreateComputePipelines(allocator->current_device(), VK_NULL_HANDLE, 1, &compute_pipeline_info, allocator->callbacks(), compute_pipeline);
+    VkResult result = vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &compute_pipeline_info, halide_vulkan_get_allocation_callbacks(user_context), compute_pipeline);
     if (result != VK_SUCCESS) {
         error(user_context) << "Vulkan: Failed to create compute pipeline! vkCreateComputePipelines returned " << vk_get_error_name(result) << "\n";
         return halide_error_code_generic_error;
@@ -933,7 +929,8 @@ int vk_create_compute_pipeline(void *user_context,
 }
 
 int vk_setup_compute_pipeline(void *user_context,
-                              VulkanMemoryAllocator *allocator,
+                              VkDevice device,
+                              VkPhysicalDevice physical_device,
                               VulkanShaderBinding *shader_bindings,
                               VulkanDispatchData *dispatch_data,
                               VkShaderModule shader_module,
@@ -944,15 +941,15 @@ int vk_setup_compute_pipeline(void *user_context,
     debug(user_context)
         << " vk_setup_compute_pipeline (user_context: " << user_context << ", "
         << "entry_point_name: '" << shader_bindings->entry_point_name << "', "
-        << "allocator: " << (void *)allocator << ", "
+        << "device: " << (void *)device << ", "
         << "shader_bindings: " << (void *)shader_bindings << ", "
         << "dispatch_data: " << (void *)dispatch_data << ", "
         << "shader_module: " << (void *)shader_module << ", "
         << "pipeline_layout: " << (void *)pipeline_layout << ")\n";
 #endif
 
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to setup compute pipeline ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to setup compute pipeline ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
@@ -1020,19 +1017,23 @@ int vk_setup_compute_pipeline(void *user_context,
         }
 
         // verify the device can actually support the necessary amount of shared memory requested
-        if (allocator->current_physical_device_limits().maxComputeSharedMemorySize > 0) {
-            uint64_t device_shared_mem_size = allocator->current_physical_device_limits().maxComputeSharedMemorySize;
-            if (static_shared_mem_bytes > device_shared_mem_size) {
-                error(user_context) << "Vulkan: Amount of static shared memory used exceeds device limit!\n"
-                                    << " requested: " << static_shared_mem_bytes << " bytes,"
-                                    << " available: " << device_shared_mem_size << " bytes\n";
-                return halide_error_code_incompatible_device_interface;
-            }
-            if (dispatch_data->shared_mem_bytes > device_shared_mem_size) {
-                error(user_context) << "Vulkan: Amount of dynamic shared memory used exceeds device limit!\n"
-                                    << " requested: " << dispatch_data->shared_mem_bytes << " bytes,"
-                                    << " available: " << device_shared_mem_size << " bytes\n";
-                return halide_error_code_incompatible_device_interface;
+        if (physical_device != VK_NULL_HANDLE) {
+            VkPhysicalDeviceProperties props = {};
+            vkGetPhysicalDeviceProperties(physical_device, &props);
+            if (props.limits.maxComputeSharedMemorySize > 0) {
+                uint64_t device_shared_mem_size = props.limits.maxComputeSharedMemorySize;
+                if (static_shared_mem_bytes > device_shared_mem_size) {
+                    error(user_context) << "Vulkan: Amount of static shared memory used exceeds device limit!\n"
+                                        << " requested: " << static_shared_mem_bytes << " bytes,"
+                                        << " available: " << device_shared_mem_size << " bytes\n";
+                    return halide_error_code_incompatible_device_interface;
+                }
+                if (dispatch_data->shared_mem_bytes > device_shared_mem_size) {
+                    error(user_context) << "Vulkan: Amount of dynamic shared memory used exceeds device limit!\n"
+                                        << " requested: " << dispatch_data->shared_mem_bytes << " bytes,"
+                                        << " available: " << device_shared_mem_size << " bytes\n";
+                    return halide_error_code_incompatible_device_interface;
+                }
             }
         }
     }
@@ -1095,7 +1096,7 @@ int vk_setup_compute_pipeline(void *user_context,
 
         // Recreate the pipeline with the requested shared memory allocation
         if (shader_bindings->compute_pipeline) {
-            int error_code = vk_destroy_compute_pipeline(user_context, allocator, shader_bindings->compute_pipeline);
+            int error_code = vk_destroy_compute_pipeline(user_context, device, shader_bindings->compute_pipeline);
             if (error_code != halide_error_code_success) {
                 error(user_context) << "Vulkan: Failed to destroy compute pipeline!\n";
                 return halide_error_code_generic_error;
@@ -1103,7 +1104,7 @@ int vk_setup_compute_pipeline(void *user_context,
             shader_bindings->compute_pipeline = VK_NULL_HANDLE;
         }
 
-        int error_code = vk_create_compute_pipeline(user_context, allocator, entry_point_name, shader_module, pipeline_layout, &specialization_info, &(shader_bindings->compute_pipeline));
+        int error_code = vk_create_compute_pipeline(user_context, device, entry_point_name, shader_module, pipeline_layout, &specialization_info, &(shader_bindings->compute_pipeline));
         if (error_code != halide_error_code_success) {
             error(user_context) << "Vulkan: Failed to create compute pipeline!\n";
             return error_code;
@@ -1113,7 +1114,7 @@ int vk_setup_compute_pipeline(void *user_context,
 
         // Construct and re-use the fixed pipeline
         if (shader_bindings->compute_pipeline == VK_NULL_HANDLE) {
-            int error_code = vk_create_compute_pipeline(user_context, allocator, entry_point_name, shader_module, pipeline_layout, nullptr, &(shader_bindings->compute_pipeline));
+            int error_code = vk_create_compute_pipeline(user_context, device, entry_point_name, shader_module, pipeline_layout, nullptr, &(shader_bindings->compute_pipeline));
             if (error_code != halide_error_code_success) {
                 error(user_context) << "Vulkan: Failed to create compute pipeline!\n";
                 return error_code;
@@ -1125,41 +1126,34 @@ int vk_setup_compute_pipeline(void *user_context,
 }
 
 int vk_destroy_compute_pipeline(void *user_context,
-                                VulkanMemoryAllocator *allocator,
+                                VkDevice device,
                                 VkPipeline compute_pipeline) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_compute_pipeline (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
-        << "device: " << (void *)allocator->current_device() << ", "
+        << "device: " << (void *)device << ", "
         << "compute_pipeline: " << (void *)compute_pipeline << ")\n";
 #endif
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to destroy compute pipeline ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to destroy compute pipeline ... invalid device handle!\n";
         return halide_error_code_generic_error;
     }
 
-    vkDestroyPipeline(allocator->current_device(), compute_pipeline, allocator->callbacks());
+    vkDestroyPipeline(device, compute_pipeline, halide_vulkan_get_allocation_callbacks(user_context));
     return halide_error_code_success;
 }
 
 // --------------------------------------------------------------------------
 
-VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryAllocator *allocator, const uint32_t *module_ptr, uint32_t module_size) {
+VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, const uint32_t *module_ptr, uint32_t module_size) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_decode_shader_bindings (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
         << "module_ptr: " << (void *)module_ptr << ", "
         << "module_size: " << module_size << ")\n";
 
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
-
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to decode shader bindings ... invalid allocator pointer!\n";
-        return nullptr;
-    }
 
     if ((module_ptr == nullptr) || (module_size < (2 * sizeof(uint32_t)))) {
         error(user_context) << "Vulkan: Failed to decode shader bindings ... invalid module buffer!\n";
@@ -1215,9 +1209,10 @@ VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryA
     }
 
     // allocate an array of shader bindings (one for each entry point in the module)
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
     VkSystemAllocationScope alloc_scope = VkSystemAllocationScope::VK_SYSTEM_ALLOCATION_SCOPE_OBJECT;
     size_t shader_bindings_size = shader_count * sizeof(VulkanShaderBinding);
-    VulkanShaderBinding *shader_bindings = (VulkanShaderBinding *)vk_host_malloc(user_context, shader_bindings_size, 0, alloc_scope, allocator->callbacks());
+    VulkanShaderBinding *shader_bindings = (VulkanShaderBinding *)vk_host_malloc(user_context, shader_bindings_size, 0, alloc_scope, callbacks);
     if (shader_bindings == nullptr) {
         error(user_context) << "Vulkan: Failed to allocate shader_bindings! Out of memory!\n";
         return nullptr;
@@ -1250,7 +1245,7 @@ VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryA
 
             // Allocate an array to store the decoded specialization constant data
             size_t specialization_constants_size = specialization_constants_count * sizeof(VulkanSpecializationConstant);
-            specialization_constants = (VulkanSpecializationConstant *)vk_host_malloc(user_context, specialization_constants_size, 0, alloc_scope, allocator->callbacks());
+            specialization_constants = (VulkanSpecializationConstant *)vk_host_malloc(user_context, specialization_constants_size, 0, alloc_scope, callbacks);
             if (specialization_constants == nullptr) {
                 error(user_context) << "Vulkan: Failed to allocate specialization_constants! Out of memory!\n";
                 return nullptr;
@@ -1286,7 +1281,7 @@ VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryA
 
             // Allocate an array to store the decoded shared memory allocation data
             size_t shared_memory_allocations_size = shared_memory_allocations_count * sizeof(VulkanSharedMemoryAllocation);
-            shared_memory_allocations = (VulkanSharedMemoryAllocation *)vk_host_malloc(user_context, shared_memory_allocations_size, 0, alloc_scope, allocator->callbacks());
+            shared_memory_allocations = (VulkanSharedMemoryAllocation *)vk_host_malloc(user_context, shared_memory_allocations_size, 0, alloc_scope, callbacks);
             if (shared_memory_allocations == nullptr) {
                 error(user_context) << "Vulkan: Failed to allocate shared_memory_allocations! Out of memory!\n";
                 return nullptr;
@@ -1351,7 +1346,7 @@ VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryA
         }
         debug(user_context) << "]\n";
 #endif
-        shader_bindings[n].entry_point_name = (char *)vk_host_malloc(user_context, entry_point_name_length * sizeof(uint32_t), 0, alloc_scope, allocator->callbacks());
+        shader_bindings[n].entry_point_name = (char *)vk_host_malloc(user_context, entry_point_name_length * sizeof(uint32_t), 0, alloc_scope, callbacks);
         if (shader_bindings[n].entry_point_name == nullptr) {
             error(user_context) << "Vulkan: Failed to allocate entry_point_name! Out of memory!\n";
             return nullptr;
@@ -1374,15 +1369,22 @@ VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryA
     return shader_bindings;
 }
 
-int vk_validate_shader_for_device(void *user_context, VulkanMemoryAllocator *allocator,
+int vk_validate_shader_for_device(void *user_context, VkPhysicalDevice physical_device,
                                   const VulkanShaderBinding *shader_bindings, uint32_t shader_count) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_validate_shader_for_device (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
+        << "physical_device: " << (void *)physical_device << ", "
         << "shader_bindings: " << (void *)shader_bindings << ", "
         << "shader_count: " << shader_count << ")\n";
 #endif
+
+    if (physical_device == VK_NULL_HANDLE) {
+        return halide_error_code_success;
+    }
+
+    VkPhysicalDeviceProperties props = {};
+    vkGetPhysicalDeviceProperties(physical_device, &props);
 
     // validate that the shared memory used is less than the available amount on device
     if (shader_bindings->shared_memory_allocations_count) {
@@ -1400,8 +1402,8 @@ int vk_validate_shader_for_device(void *user_context, VulkanMemoryAllocator *all
         }
 
         // verify the device can actually support the necessary amount of shared memory requested
-        if (allocator->current_physical_device_limits().maxComputeSharedMemorySize > 0) {
-            uint64_t device_shared_mem_size = allocator->current_physical_device_limits().maxComputeSharedMemorySize;
+        if (props.limits.maxComputeSharedMemorySize > 0) {
+            uint64_t device_shared_mem_size = props.limits.maxComputeSharedMemorySize;
             if (static_shared_mem_bytes > device_shared_mem_size) {
                 error(user_context) << "Vulkan: Amount of static shared memory used exceeds device limit!\n"
                                     << " requested: " << static_shared_mem_bytes << " bytes,"
@@ -1412,8 +1414,8 @@ int vk_validate_shader_for_device(void *user_context, VulkanMemoryAllocator *all
     }
 
     // validate the number of descriptor sets used is within the amount supported by the device
-    if (allocator->current_physical_device_limits().maxPerStageDescriptorStorageBuffers > 0) {
-        uint64_t max_descriptors = allocator->current_physical_device_limits().maxPerStageDescriptorStorageBuffers;
+    if (props.limits.maxPerStageDescriptorStorageBuffers > 0) {
+        uint64_t max_descriptors = props.limits.maxPerStageDescriptorStorageBuffers;
         if (shader_count > max_descriptors) {
             error(user_context) << "Vulkan: Number of required descriptor sets exceeds the amount available for device!\n"
                                 << " requested: " << shader_count << ","
@@ -1424,21 +1426,24 @@ int vk_validate_shader_for_device(void *user_context, VulkanMemoryAllocator *all
     return halide_error_code_success;
 }
 
-VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, VulkanMemoryAllocator *allocator,
+VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context,
+                                                      VkDevice device,
+                                                      VkPhysicalDevice physical_device,
+                                                      halide_vulkan_memory_allocator *allocator,
                                                       const char *ptr, int size) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_compile_kernel_module (user_context: " << user_context << ", "
         << "allocator: " << (void *)allocator << ", "
-        << "device: " << (void *)allocator->current_device() << ", "
+        << "device: " << (void *)device << ", "
         << "module: " << (void *)ptr << ", "
         << "size: " << size << ")\n";
 
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
 
-    if (allocator == nullptr) {
-        debug(user_context) << "Vulkan: Failed to compile kernel module ... invalid allocator pointer!\n";
+    if ((device == VK_NULL_HANDLE) || (allocator == nullptr)) {
+        debug(user_context) << "Vulkan: Failed to compile kernel module ... invalid device or allocator pointer!\n";
         return nullptr;
     }
 
@@ -1447,8 +1452,9 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
         return nullptr;
     }
 
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
     VkSystemAllocationScope alloc_scope = VkSystemAllocationScope::VK_SYSTEM_ALLOCATION_SCOPE_OBJECT;
-    VulkanCompilationCacheEntry *cache_entry = (VulkanCompilationCacheEntry *)vk_host_malloc(user_context, sizeof(VulkanCompilationCacheEntry), 0, alloc_scope, allocator->callbacks());
+    VulkanCompilationCacheEntry *cache_entry = (VulkanCompilationCacheEntry *)vk_host_malloc(user_context, sizeof(VulkanCompilationCacheEntry), 0, alloc_scope, callbacks);
     if (cache_entry == nullptr) {
         debug(user_context) << "Vulkan: Failed to allocate compilation cache entry! Out of memory!\n";
         return nullptr;
@@ -1460,6 +1466,7 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
     const uint32_t *module_header = (const uint32_t *)(ptr);
     if ((size_t)size < sizeof(uint32_t)) {
         debug(user_context) << "Vulkan: Code module size is invalid!\n";
+        vk_host_free(user_context, cache_entry, callbacks);
         return nullptr;
     }
 
@@ -1468,11 +1475,13 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
     debug(user_context) << "  kernel_count=" << kernel_count << "\n";
 
     // Allocate enough space to store the compiled modules
-    cache_entry->compiled_modules = (VulkanCompiledShaderModule **)vk_host_malloc(user_context, sizeof(VulkanCompiledShaderModule *) * kernel_count, 0, alloc_scope, allocator->callbacks());
+    cache_entry->compiled_modules = (VulkanCompiledShaderModule **)vk_host_malloc(user_context, sizeof(VulkanCompiledShaderModule *) * kernel_count, 0, alloc_scope, callbacks);
     if (cache_entry->compiled_modules == nullptr) {
         debug(user_context) << "Vulkan: Failed to allocate host memory!\n";
+        vk_host_free(user_context, cache_entry, callbacks);
         return nullptr;
     }
+    cache_entry->device = device;
     cache_entry->module_count = kernel_count;
     cache_entry->allocator = allocator;
 
@@ -1480,6 +1489,8 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
     uint32_t *binary_sizes = (uint32_t *)vk_system_malloc(user_context, sizeof(uint32_t) * kernel_count);
     if (binary_sizes == nullptr) {
         debug(user_context) << "Vulkan: Failed to allocate system memory!\n";
+        vk_host_free(user_context, cache_entry->compiled_modules, callbacks);
+        vk_host_free(user_context, cache_entry, callbacks);
         return nullptr;
     }
 
@@ -1511,7 +1522,7 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
         debug(user_context) << "  spirv_ptr[" << i << "] = " << spirv_ptr << "\n";
 
         // Compile the "SPIR-V Module" for the kernel
-        cache_entry->compiled_modules[i] = vk_compile_shader_module(user_context, allocator, (const char *)spirv_ptr, (int)spirv_size);
+        cache_entry->compiled_modules[i] = vk_compile_shader_module(user_context, device, physical_device, (const char *)spirv_ptr, (int)spirv_size);
         if (cache_entry->compiled_modules[i] == nullptr) {
             debug(user_context) << "Vulkan: Failed to compile shader module!\n";
             error_code = halide_error_code_generic_error;
@@ -1526,8 +1537,8 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
 
     // Cleanup if compile failed
     if (error_code != halide_error_code_success) {
-        vk_host_free(user_context, cache_entry->compiled_modules, allocator->callbacks());
-        vk_host_free(user_context, cache_entry, allocator->callbacks());
+        vk_host_free(user_context, cache_entry->compiled_modules, callbacks);
+        vk_host_free(user_context, cache_entry, callbacks);
         cache_entry = nullptr;
     }
 
@@ -1539,21 +1550,22 @@ VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, Vulkan
     return cache_entry;
 }
 
-VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context, VulkanMemoryAllocator *allocator,
+VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context,
+                                                     VkDevice device,
+                                                     VkPhysicalDevice physical_device,
                                                      const char *ptr, int size) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_compile_shader_module (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
-        << "device: " << (void *)allocator->current_device() << ", "
+        << "device: " << (void *)device << ", "
         << "module: " << (void *)ptr << ", "
         << "size: " << size << ")\n";
 
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
 
-    if (allocator == nullptr) {
-        error(user_context) << "Vulkan: Failed to compile shader modules ... invalid allocator pointer!\n";
+    if (device == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to compile shader modules ... invalid device handle!\n";
         return nullptr;
     }
 
@@ -1593,8 +1605,9 @@ VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context, VulkanM
         (const uint32_t *)binary_ptr  // source
     };
 
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
     VkSystemAllocationScope alloc_scope = VkSystemAllocationScope::VK_SYSTEM_ALLOCATION_SCOPE_OBJECT;
-    VulkanCompiledShaderModule *compiled_module = (VulkanCompiledShaderModule *)vk_host_malloc(user_context, sizeof(VulkanCompiledShaderModule), 0, alloc_scope, allocator->callbacks());
+    VulkanCompiledShaderModule *compiled_module = (VulkanCompiledShaderModule *)vk_host_malloc(user_context, sizeof(VulkanCompiledShaderModule), 0, alloc_scope, callbacks);
     if (compiled_module == nullptr) {
         error(user_context) << "Vulkan: Failed to allocate compilation cache entry! Out of memory!\n";
         return nullptr;
@@ -1602,17 +1615,18 @@ VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context, VulkanM
     memset(compiled_module, 0, sizeof(VulkanCompiledShaderModule));
 
     // decode the entry point data and extract the shader bindings
-    VulkanShaderBinding *decoded_bindings = vk_decode_shader_bindings(user_context, allocator, module_ptr, module_size);
+    VulkanShaderBinding *decoded_bindings = vk_decode_shader_bindings(user_context, module_ptr, module_size);
     if (decoded_bindings == nullptr) {
         error(user_context) << "Vulkan: Failed to decode shader bindings!\n";
+        vk_host_free(user_context, compiled_module, callbacks);
         return nullptr;
     }
 
     // validate that the compiled shader can be executed by the device with the requested resources
-    int valid_status = vk_validate_shader_for_device(user_context, allocator, decoded_bindings, shader_count);
+    int valid_status = vk_validate_shader_for_device(user_context, physical_device, decoded_bindings, shader_count);
     if (valid_status != halide_error_code_success) {
-        vk_host_free(user_context, compiled_module->shader_bindings, allocator->callbacks());
-        vk_host_free(user_context, compiled_module, allocator->callbacks());
+        vk_host_free(user_context, decoded_bindings, callbacks);
+        vk_host_free(user_context, compiled_module, callbacks);
         return nullptr;
     }
 
@@ -1620,17 +1634,17 @@ VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context, VulkanM
     compiled_module->shader_bindings = decoded_bindings;
     compiled_module->shader_count = shader_count;
 
-    VkResult result = vkCreateShaderModule(allocator->current_device(), &shader_info, allocator->callbacks(), &compiled_module->shader_module);
+    VkResult result = vkCreateShaderModule(device, &shader_info, callbacks, &compiled_module->shader_module);
     if ((result != VK_SUCCESS)) {
         error(user_context) << "Vulkan: vkCreateShaderModule Failed! Error returned: " << vk_get_error_name(result) << "\n";
-        vk_host_free(user_context, compiled_module->shader_bindings, allocator->callbacks());
-        vk_host_free(user_context, compiled_module, allocator->callbacks());
+        vk_host_free(user_context, compiled_module->shader_bindings, callbacks);
+        vk_host_free(user_context, compiled_module, callbacks);
         return nullptr;
     }
 
     // allocate an array for storing the descriptor set layouts
     if (compiled_module->shader_count) {
-        compiled_module->descriptor_set_layouts = (VkDescriptorSetLayout *)vk_host_malloc(user_context, compiled_module->shader_count * sizeof(VkDescriptorSetLayout), 0, alloc_scope, allocator->callbacks());
+        compiled_module->descriptor_set_layouts = (VkDescriptorSetLayout *)vk_host_malloc(user_context, compiled_module->shader_count * sizeof(VkDescriptorSetLayout), 0, alloc_scope, callbacks);
         if (compiled_module->descriptor_set_layouts == nullptr) {
             error(user_context) << "Vulkan: Failed to allocate descriptor set layouts for cache entry! Out of memory!\n";
             return nullptr;
@@ -1646,35 +1660,32 @@ VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context, VulkanM
     return compiled_module;
 }
 
-void vk_destroy_compiled_shader_module(VulkanCompiledShaderModule *shader_module, VulkanMemoryAllocator *allocator) {
-    void *user_context = nullptr;
+void vk_destroy_compiled_shader_module(void *user_context, VulkanCompiledShaderModule *shader_module, VkDevice device, halide_vulkan_memory_allocator *allocator) {
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_destroy_compiled_shader_module (shader_module: "
-        << shader_module << ", allocator: " << allocator << ")\n";
+        << shader_module << ", device: " << (void *)device << ", allocator: " << allocator << ")\n";
 #endif
 
-    if (shader_module == nullptr) {
+    if ((shader_module == nullptr) || (device == VK_NULL_HANDLE)) {
         return;
     }
 
-    if (allocator == nullptr) {
-        return;
-    }
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
 
     if (shader_module->descriptor_set_layouts) {
         for (uint32_t n = 0; n < shader_module->shader_count; n++) {
             debug(user_context) << "  destroying descriptor set layout [" << n << "] " << shader_module->descriptor_set_layouts[n] << "\n";
-            vk_destroy_descriptor_set_layout(user_context, allocator, shader_module->descriptor_set_layouts[n]);
+            vk_destroy_descriptor_set_layout(user_context, device, shader_module->descriptor_set_layouts[n]);
             shader_module->descriptor_set_layouts[n] = VK_NULL_HANDLE;
         }
         debug(user_context) << "  destroying descriptor set layout " << (void *)shader_module->descriptor_set_layouts << "\n";
-        vk_host_free(user_context, shader_module->descriptor_set_layouts, allocator->callbacks());
+        vk_host_free(user_context, shader_module->descriptor_set_layouts, callbacks);
         shader_module->descriptor_set_layouts = nullptr;
     }
     if (shader_module->pipeline_layout) {
         debug(user_context) << "  destroying pipeline layout " << (void *)shader_module->pipeline_layout << "\n";
-        vk_destroy_pipeline_layout(user_context, allocator, shader_module->pipeline_layout);
+        vk_destroy_pipeline_layout(user_context, device, shader_module->pipeline_layout);
         shader_module->pipeline_layout = VK_NULL_HANDLE;
     }
 
@@ -1689,53 +1700,51 @@ void vk_destroy_compiled_shader_module(VulkanCompiledShaderModule *shader_module
             debug(user_context) << "  destroying shader binding [" << n << "] ";
             if (shader_module->shader_bindings[n].entry_point_name) {
                 debug(user_context) << shader_module->shader_bindings[n].entry_point_name << "\n";
-                vk_host_free(user_context, shader_module->shader_bindings[n].entry_point_name, allocator->callbacks());
+                vk_host_free(user_context, shader_module->shader_bindings[n].entry_point_name, callbacks);
                 shader_module->shader_bindings[n].entry_point_name = nullptr;
             } else {
                 debug(user_context) << "<unknown entry point>\n";
             }
-            if (shader_module->shader_bindings[n].args_region) {
-                debug(user_context) << "  destroying shader binding args regions [" << n << "]\n";
-                vk_destroy_scalar_uniform_buffer(user_context, allocator, shader_module->shader_bindings[n].args_region);
-                shader_module->shader_bindings[n].args_region = nullptr;
+            if (shader_module->shader_bindings[n].args_allocation.buffer != VK_NULL_HANDLE) {
+                debug(user_context) << "  destroying shader binding args allocation [" << n << "]\n";
+                vk_destroy_scalar_uniform_buffer(user_context, allocator, &shader_module->shader_bindings[n].args_allocation);
             }
             if (shader_module->shader_bindings[n].descriptor_pool) {
                 debug(user_context) << "  destroying shader binding descriptor pool [" << n << "]\n";
-                vk_destroy_descriptor_pool(user_context, allocator, shader_module->shader_bindings[n].descriptor_pool);
+                vk_destroy_descriptor_pool(user_context, device, shader_module->shader_bindings[n].descriptor_pool);
                 shader_module->shader_bindings[n].descriptor_pool = VK_NULL_HANDLE;
             }
             if (shader_module->shader_bindings[n].specialization_constants) {
                 debug(user_context) << "  destroying shader binding specialization constants [" << n << "]\n";
-                vk_host_free(user_context, shader_module->shader_bindings[n].specialization_constants, allocator->callbacks());
+                vk_host_free(user_context, shader_module->shader_bindings[n].specialization_constants, callbacks);
                 shader_module->shader_bindings[n].specialization_constants = nullptr;
             }
             if (shader_module->shader_bindings[n].shared_memory_allocations) {
                 debug(user_context) << "  destroying shader binding shared memory allocations [" << n << "]\n";
-                vk_host_free(user_context, shader_module->shader_bindings[n].shared_memory_allocations, allocator->callbacks());
+                vk_host_free(user_context, shader_module->shader_bindings[n].shared_memory_allocations, callbacks);
                 shader_module->shader_bindings[n].shared_memory_allocations = nullptr;
             }
             if (shader_module->shader_bindings[n].compute_pipeline) {
                 debug(user_context) << "  destroying shader binding compute pipeline [" << n << "]\n";
-                vk_destroy_compute_pipeline(user_context, allocator, shader_module->shader_bindings[n].compute_pipeline);
+                vk_destroy_compute_pipeline(user_context, device, shader_module->shader_bindings[n].compute_pipeline);
                 shader_module->shader_bindings[n].compute_pipeline = VK_NULL_HANDLE;
             }
         }
-        vk_host_free(user_context, shader_module->shader_bindings, allocator->callbacks());
+        vk_host_free(user_context, shader_module->shader_bindings, callbacks);
         shader_module->shader_bindings = nullptr;
     }
     if (shader_module->shader_module) {
         debug(user_context) << "   destroying shader module " << (void *)shader_module->shader_module << "\n";
-        vkDestroyShaderModule(allocator->current_device(), shader_module->shader_module, allocator->callbacks());
+        vkDestroyShaderModule(device, shader_module->shader_module, callbacks);
         shader_module->shader_module = VK_NULL_HANDLE;
     }
     shader_module->shader_count = 0;
-    vk_host_free(user_context, shader_module, allocator->callbacks());
+    vk_host_free(user_context, shader_module, callbacks);
     shader_module = nullptr;
     debug(user_context) << " Destroyed compiled shader module: " << (void *)shader_module << "\n";
 }
 
-void vk_destroy_compilation_cache_entry(VulkanCompilationCacheEntry *cache_entry) {
-    void *user_context = nullptr;
+void vk_destroy_compilation_cache_entry(void *user_context, VulkanCompilationCacheEntry *cache_entry) {
     debug(user_context)
         << " vk_destroy_compilation_cache_entry (cache_entry: " << cache_entry << ")\n";
 
@@ -1743,30 +1752,34 @@ void vk_destroy_compilation_cache_entry(VulkanCompilationCacheEntry *cache_entry
         return;
     }
 
-    VulkanMemoryAllocator *allocator = cache_entry->allocator;
-    if (allocator == nullptr) {
-        return;
-    }
+    VkDevice device = cache_entry->device;
+    halide_vulkan_memory_allocator *allocator = cache_entry->allocator;
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
 
     debug(user_context)
         << " Destroying " << cache_entry->module_count << " shader modules for cache entry (cache_entry: " << cache_entry << ")\n";
 
-    for (uint32_t m = 0; m < cache_entry->module_count; m++) {
-        debug(user_context)
-            << " destroying compiled_module[" << m << "]: " << cache_entry->compiled_modules[m] << "\n";
+    if (cache_entry->compiled_modules != nullptr) {
+        for (uint32_t m = 0; m < cache_entry->module_count; m++) {
+            debug(user_context)
+                << " destroying compiled_module[" << m << "]: " << cache_entry->compiled_modules[m] << "\n";
 
-        VulkanCompiledShaderModule *compiled_module = cache_entry->compiled_modules[m];
-        vk_destroy_compiled_shader_module(compiled_module, allocator);
+            VulkanCompiledShaderModule *compiled_module = cache_entry->compiled_modules[m];
+            vk_destroy_compiled_shader_module(user_context, compiled_module, device, allocator);
+        }
+        vk_host_free(user_context, cache_entry->compiled_modules, callbacks);
+        cache_entry->compiled_modules = nullptr;
     }
 
     cache_entry->module_count = 0;
+    cache_entry->device = VK_NULL_HANDLE;
     cache_entry->allocator = nullptr;
-    vk_host_free(user_context, cache_entry, allocator->callbacks());
+    vk_host_free(user_context, cache_entry, callbacks);
     cache_entry = nullptr;
     debug(user_context) << "Vulkan: Destroyed compilation cache entry (cache_entry: " << cache_entry << ")\n";
 }
 
-int vk_destroy_shader_modules(void *user_context, VulkanMemoryAllocator *allocator) {
+int vk_destroy_shader_modules(void *user_context, VkDevice device) {
 
     debug(user_context)
         << " vk_destroy_shader_modules (user_context: " << user_context << ")\n";
@@ -1774,8 +1787,11 @@ int vk_destroy_shader_modules(void *user_context, VulkanMemoryAllocator *allocat
 #ifdef DEBUG_RUNTIME
     uint64_t t_before = halide_current_time_ns(user_context);
 #endif
-    if (allocator != nullptr) {
-        compilation_cache.delete_context(user_context, allocator->current_device(), vk_destroy_compilation_cache_entry);
+    if (device != VK_NULL_HANDLE) {
+        auto destroy_fn = [user_context](VulkanCompilationCacheEntry *cache_entry) {
+            vk_destroy_compilation_cache_entry(user_context, cache_entry);
+        };
+        compilation_cache.delete_context(user_context, device, destroy_fn);
     }
 
 #ifdef DEBUG_RUNTIME
@@ -1802,14 +1818,14 @@ int vk_do_multidimensional_copy(void *user_context, VkCommandBuffer command_buff
                 c.chunk_size  // size
             };
 
-            VkBuffer *src_buffer = reinterpret_cast<VkBuffer *>(c.src);
-            VkBuffer *dst_buffer = reinterpret_cast<VkBuffer *>(c.dst);
-            if (!src_buffer || !dst_buffer) {
+            VkBuffer src_buffer = vk_uint64_to_buffer(c.src);
+            VkBuffer dst_buffer = vk_uint64_to_buffer(c.dst);
+            if ((src_buffer == VK_NULL_HANDLE) || (dst_buffer == VK_NULL_HANDLE)) {
                 error(user_context) << "Vulkan: Failed to retrieve buffer for device memory!\n";
                 return halide_error_code_internal_error;
             }
 
-            vkCmdCopyBuffer(command_buffer, *src_buffer, *dst_buffer, 1, &buffer_copy);
+            vkCmdCopyBuffer(command_buffer, src_buffer, dst_buffer, 1, &buffer_copy);
 
         } else if ((c.dst + dst_offset) != (c.src + src_offset)) {
             // Could reach here if a user called directly into the
@@ -1856,26 +1872,37 @@ int vk_device_crop_from_offset(void *user_context,
         return halide_error_code_device_crop_failed;
     }
 
-    // get the allocated region for the device
-    MemoryRegion *device_region = reinterpret_cast<MemoryRegion *>(src->device);
-    if (device_region == nullptr) {
+    VulkanBufferRegion *src_region = reinterpret_cast<VulkanBufferRegion *>(src->device);
+    if (src_region == nullptr) {
         error(user_context) << "Vulkan: Failed to crop region! Invalid device region!\n";
         return halide_error_code_device_crop_failed;
     }
 
-    // create the cropped region from the allocated region by computing a relative offset
-    // from the start of the region as an index based on the declared type size which
-    // will be passed as a shader parameter to adjust the indices during loads/stores
-    RegionIndexing region_indexing = {};
-    region_indexing.offset = byte_offset / src->type.bytes();
-    MemoryRegion *cropped_region = ctx.allocator->create_crop(user_context, device_region, region_indexing);
-    if ((cropped_region == nullptr) || (cropped_region->handle == nullptr)) {
-        error(user_context) << "Vulkan: Failed to crop region! Unable to create memory region!\n";
+    VulkanBufferRegion *owner = src_region->owner ? src_region->owner : src_region;
+    if (owner->allocation.buffer == VK_NULL_HANDLE) {
+        error(user_context) << "Vulkan: Failed to crop region! Missing owning VkBuffer!\n";
         return halide_error_code_device_crop_failed;
     }
 
-    // update the destination to the cropped region
-    dst->device = (uint64_t)cropped_region;
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    VulkanBufferRegion *cropped_region = reinterpret_cast<VulkanBufferRegion *>(
+        vk_host_malloc(user_context, sizeof(VulkanBufferRegion), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, callbacks));
+    if (cropped_region == nullptr) {
+        error(user_context) << "Vulkan: Failed to crop region! Out of host memory!\n";
+        return halide_error_code_device_crop_failed;
+    }
+
+    // Create the cropped region by computing a relative element offset from the
+    // start of the owning buffer; this offset is passed in the scalar uniform
+    // buffer to adjust indices during SPIR-V loads/stores and buffer copies.
+    cropped_region->allocation = owner->allocation;
+    cropped_region->allocator = nullptr;
+    cropped_region->owner = owner;
+    cropped_region->indexing_offset = src_region->indexing_offset + static_cast<int32_t>(byte_offset / src->type.bytes());
+    cropped_region->ref_count = 1;
+    owner->ref_count++;
+
+    dst->device = reinterpret_cast<uint64_t>(cropped_region);
     dst->device_interface = src->device_interface;
 
 #ifdef DEBUG_RUNTIME

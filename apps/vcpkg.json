@@ -29,6 +29,8 @@
     },
     "protobuf",
     "nanobind",
-    "tensorflow-lite"
+    "tensorflow-lite",
+    "vulkan-headers",
+    "vulkan-memory-allocator"
   ]
 }
