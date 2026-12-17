@@ -183,6 +183,17 @@ int vk_create_instance(void *user_context, const StringTable &requested_layers, 
         required_instance_extensions.append(user_context, "VK_KHR_portability_enumeration");
     }
 
+    uint32_t api_version = VK_API_VERSION_1_0;
+    if (vkEnumerateInstanceVersion != nullptr) {
+        uint32_t loader_version = VK_API_VERSION_1_0;
+        if (vkEnumerateInstanceVersion(&loader_version) == VK_SUCCESS) {
+            uint32_t loader_major = VK_API_VERSION_MAJOR(loader_version);
+            uint32_t loader_minor = VK_API_VERSION_MINOR(loader_version);
+            uint32_t loader_major_minor = VK_MAKE_API_VERSION(0, loader_major, loader_minor, 0);
+            api_version = (loader_major_minor < VK_API_VERSION_1_4) ? loader_major_minor : VK_API_VERSION_1_4;
+        }
+    }
+
     VkApplicationInfo app_info = {
         VK_STRUCTURE_TYPE_APPLICATION_INFO,                                                        // struct type
         nullptr,                                                                                   // Next
@@ -190,7 +201,7 @@ int vk_create_instance(void *user_context, const StringTable &requested_layers, 
         VK_MAKE_API_VERSION(0, 1, 0, 0),                                                           // app version
         "Halide",                                                                                  // engine name
         VK_MAKE_API_VERSION(0, HALIDE_VERSION_MAJOR, HALIDE_VERSION_MINOR, HALIDE_VERSION_PATCH),  // engine version
-        VK_API_VERSION_1_3};                                                                       // FIXME: only use the minimum capability necessary
+        api_version};                                                                              // clamped to loader version up to v1.4
 
     VkInstanceCreateInfo create_info = {
         VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -339,8 +350,8 @@ int vk_create_device(void *user_context, const StringTable &requested_layers, Vk
     vkGetPhysicalDeviceProperties(*physical_device, &device_properties);
     uint32_t major_version = VK_API_VERSION_MAJOR(device_properties.apiVersion);
     uint32_t minor_version = VK_API_VERSION_MINOR(device_properties.apiVersion);
-    bool has_capability_v11 = (major_version >= 1) && (minor_version >= 1);  // supports >= v1.1
-    bool has_capability_v12 = (major_version >= 1) && (minor_version >= 2);  // supports >= v1.2
+    bool has_capability_v11 = (major_version > 1) || ((major_version == 1) && (minor_version >= 1));  // supports >= v1.1
+    bool has_capability_v12 = (major_version > 1) || ((major_version == 1) && (minor_version >= 2));  // supports >= v1.2
     debug(user_context) << "  found device compute capability v" << major_version << "." << minor_version << " ...\n";
 
     debug(user_context) << "  checking for required device extensions ...\n";

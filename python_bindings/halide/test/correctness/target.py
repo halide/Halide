@@ -218,6 +218,17 @@ def test_target():
         "Target feature arm64e_x1 cannot be combined with simulator.",
     )
 
+    # Vulkan v1.4 feature round-tripping
+    t_vk14 = hl.Target(
+        hl.TargetOS.Linux,
+        hl.TargetArch.X86,
+        64,
+        [hl.TargetFeature.Vulkan, hl.TargetFeature.VulkanV14],
+    )
+    assert t_vk14.has_feature(hl.TargetFeature.VulkanV14)
+    assert t_vk14.to_string() == "x86-64-linux-vk_v14-vulkan"
+    assert hl.Target.validate_target_string("x86-64-linux-vulkan-vk_v14")
+
     # TargetOSVersion and min_os_version
     v_empty = hl.TargetOSVersion()
     assert v_empty.empty() and not bool(v_empty) and str(v_empty) == ""

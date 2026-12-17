@@ -6,7 +6,7 @@ part of the API surface.
 ## SPIR-V
 
 This folder contains a copy of the officially released v1.6 ANSI-C header file
-for [SPIR-V], obtained from the `sdk-1.3.231` branch of
+for [SPIR-V], obtained from the `vulkan-sdk-1.4.328` branch of
 https://github.com/KhronosGroup/SPIRV-Headers.
 
 The directory structure within this folder matches that of the official
@@ -19,8 +19,8 @@ branch to clone.
 
 ## Vulkan
 
-This folder contains a copy of the officially released v1.3.296 SDK headers for
-[Vulkan], obtained from the `vulkan-sdk-v1.3.296` branch of
+This folder contains a copy of the officially released v1.4.328 SDK headers for
+[Vulkan], obtained from the `vulkan-sdk-1.4.328` branch of
 https://github.com/KhronosGroup/Vulkan-Headers.
 
 The directory structure within this folder matches that of the official

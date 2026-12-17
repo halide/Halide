@@ -258,6 +258,7 @@ void define_enums(py::module_ &m) {
         .value("VulkanV10", Target::VulkanV10)
         .value("VulkanV12", Target::VulkanV12)
         .value("VulkanV13", Target::VulkanV13)
+        .value("VulkanV14", Target::VulkanV14)
         .value("Semihosting", Target::Feature::Semihosting)
         .value("AVX10_1", Target::Feature::AVX10_1)
         .value("X86APX", Target::Feature::X86APX)

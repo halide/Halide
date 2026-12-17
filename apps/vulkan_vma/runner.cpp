@@ -73,7 +73,12 @@ public:
             vk_context = std::make_unique<vk::raii::Context>();
 
             const uint32_t loader_version = vk_context->enumerateInstanceVersion();
-            const uint32_t api_version = std::min(loader_version, static_cast<uint32_t>(VK_API_VERSION_1_3));
+#ifdef VK_API_VERSION_1_4
+            constexpr uint32_t max_api_version = VK_API_VERSION_1_4;
+#else
+            constexpr uint32_t max_api_version = VK_API_VERSION_1_3;
+#endif
+            const uint32_t api_version = std::min(loader_version, max_api_version);
 
             std::vector<const char *> instance_extensions;
             vk::InstanceCreateFlags instance_flags{};
