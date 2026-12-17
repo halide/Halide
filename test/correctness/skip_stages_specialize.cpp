@@ -4,8 +4,9 @@ using namespace Halide;
 using namespace Halide::Internal;
 
 // The .used and .loaded conditions of a Func realized inside one branch of an
-// if (e.g. a specialization) should not mention the branch condition: they are
-// only read inside that branch.
+// if (e.g. a specialization) should be defined at the top of that branch
+// without mentioning the enclosing branch condition, while outer-realized
+// producers still incorporate the branch condition into their own flags.
 class CheckSkipStagesConditions : public IRMutator {
     using IRMutator::visit;
 
@@ -37,8 +38,8 @@ int main(int argc, char **argv) {
     out(x) = select(c, 0, select(n > 3, h(x), 1));
 
     // g and h are realized in the two branches of the !c branch. f is
-    // realized outside all of them, and whether it is used depends on whether
-    // g is.
+    // realized outside all of them, so f's flags still depend on c and on
+    // whether g is used, while g's and h's local flags should not mention c.
     out.specialize(c);
     out.specialize(n > 10);
     f.compute_root();

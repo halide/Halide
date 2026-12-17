@@ -540,19 +540,24 @@ protected:
         old.swap(func_info);
         Stmt stmt = mutate(s);
         if (is_branch && !in_vector_loop && !in_sliding_loop()) {
-            // The .used and .loaded vars of Funcs realized inside a branch are
-            // only read inside it, so define them at its top. Lifting them
-            // out instead would mean adding the branch condition to them
-            // (e.g. the negation of the other specializations' conditions),
-            // and merging them with the info from the Func's realizations
-            // elsewhere (e.g. in the other specializations, where it may be
-            // dead).
+            // For Funcs realized inside this branch (not in ids_in_realize),
+            // their Realize and Produce nodes live strictly inside the branch,
+            // so define their .used and .loaded vars at the branch's top.
+            // Lifting them out instead would AND in the enclosing branch
+            // condition (e.g. negations of earlier specializations) and merge
+            // them with realizations in other branches, preventing dead
+            // realizations in a branch from being skipped. Funcs realized
+            // outside the branch stay in func_info so merge_func_info below
+            // still ANDs in the branch condition for them.
             std::map<size_t, FuncInfo> inner;
             std::map<std::string, Expr> inner_values;
             for (auto it = func_info.begin(); it != func_info.end();) {
                 if (ids_in_realize.count(it->first)) {
+                    // Realized outside this branch: keep in func_info to lift
+                    // out with the branch condition ANDed in.
                     ++it;
                 } else {
+                    // Realized inside this branch: emit locally at branch top.
                     inner_values.emplace(used_var_name(it->first), it->second.used);
                     inner_values.emplace(loaded_var_name(it->first), it->second.loaded);
                     inner.insert(*it);
@@ -561,10 +566,13 @@ protected:
             }
             if (!inner.empty()) {
                 stmt = emit_defs(stmt, inner);
-                // The remaining info may refer to the vars just defined (e.g.
-                // a Func realized outside the branch called by the producer
-                // of one realized inside it), so substitute in their values.
-                // They may refer to each other, but not cyclically.
+                // Outer-realized Funcs remaining in func_info may refer to the
+                // branch-local vars just emitted (e.g. a compute_root Func
+                // called by the producer of a Func realized inside the branch),
+                // so substitute in their values before lifting them out. Entries
+                // in inner_values may refer to one another acyclically (a
+                // producer's flag referencing a consumer's), so iterate to a
+                // fixed point.
                 for (auto &p : func_info) {
                     for (Expr *e : {&p.second.used, &p.second.loaded}) {
                         Expr orig = *e;
@@ -733,11 +741,12 @@ protected:
     Scope<> in_realize;
     Scope<> in_realize_and_produce_or_consume;
 
-    // The ids of the Funcs with a Realize node around the current Stmt.
+    // The ids of Funcs with a Realize node enclosing the current Stmt.
+    // A multiset because Funcs in a compute_with group share an id.
     std::multiset<size_t> ids_in_realize;
 
-    // Are we in a loop over a Func's realization outside its produce and
-    // consume nodes (a sliding window loop)?
+    // Are we inside a Func's realization outside its produce and consume nodes
+    // (e.g. a sliding window loop)?
     bool in_sliding_loop() const {
         return in_realize_and_produce_or_consume.size() < in_realize.size();
     }
