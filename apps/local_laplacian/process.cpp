@@ -14,9 +14,9 @@ using namespace Halide::Runtime;
 using namespace Halide::Tools;
 
 int main(int argc, char **argv) {
-    if (argc < 7) {
-        printf("Usage: ./process input.png levels alpha beta timing_iterations output.png\n"
-               "e.g.: ./process input.png 8 1 1 10 output.png\n");
+    if (argc < 6) {
+        printf("Usage: ./process input.png levels alpha beta output.png\n"
+               "e.g.: ./process input.png 8 1 1 output.png\n");
         return 1;
     }
 
@@ -26,14 +26,13 @@ int main(int argc, char **argv) {
     int levels = atoi(argv[2]);
     float alpha = atof(argv[3]), beta = atof(argv[4]);
     Buffer<uint16_t, 3> output(input.width(), input.height(), 3);
-    int timing = atoi(argv[5]);
 
     local_laplacian(input, levels, alpha / (levels - 1), beta, output);
 
     // Timing code
 
     // Manually-tuned version
-    double best_manual = benchmark(timing, 1, [&]() {
+    double best_manual = benchmark([&]() {
         local_laplacian(input, levels, alpha / (levels - 1), beta, output);
         output.device_sync();
     });
@@ -41,14 +40,14 @@ int main(int argc, char **argv) {
 
 #ifndef NO_AUTO_SCHEDULE
     // Auto-scheduled version
-    double best_auto = benchmark(timing, 1, [&]() {
+    double best_auto = benchmark([&]() {
         local_laplacian_auto_schedule(input, levels, alpha / (levels - 1), beta, output);
         output.device_sync();
     });
     printf("Auto-scheduled time: %gms\n", best_auto * 1e3);
 #endif
 
-    convert_and_save_image(output, argv[6]);
+    convert_and_save_image(output, argv[5]);
 
     printf("Success!\n");
     return 0;
