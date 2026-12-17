@@ -35,8 +35,14 @@ ALWAYS_INLINE uint64_t timeline_seq(halide_async_id_t id) {
 
 typedef void (*AsyncContinuationFn)(void *user_context, void *ctx, int error_code);
 
+// 32-bit runtime modules are compiled for a generic i386 triple, where 64-bit
+// members are only 4-byte aligned, but are then linked with the target's data
+// layout, which may align them to 8 bytes (e.g. Windows x86, ARM). Every 64-bit
+// member (and every struct containing one) in these structs is explicitly
+// 8-byte aligned so that clang's offsets and sizes agree with both layouts.
+
 struct AsyncContinuation {
-    uint64_t target_seq;
+    alignas(8) uint64_t target_seq;
     AsyncContinuationFn fn;
     void *user_context;
     void *ctx;
@@ -57,16 +63,16 @@ struct AsyncTimelineBackendOps {
 constexpr uint32_t timeline_error_ring_size = 64;
 
 struct TimelineErrorEntry {
-    uint64_t seq;
+    alignas(8) uint64_t seq;
     int32_t code;
 };
 
-struct alignas(8) TimelineSlot {
+struct TimelineSlot {
     halide_mutex lock;
-    uint64_t next_seq;
-    uint64_t completed_seq;
-    uint64_t bridged_seq;
-    halide_async_id_t last_submitted_id;
+    alignas(8) uint64_t next_seq;
+    alignas(8) uint64_t completed_seq;
+    alignas(8) uint64_t bridged_seq;
+    alignas(8) halide_async_id_t last_submitted_id;
     int32_t has_errors;
     uint32_t error_count;
     TimelineErrorEntry errors[timeline_error_ring_size];
@@ -218,7 +224,7 @@ struct BackendWaitBridgeJob {
     work job;
     void *user_context;
     uint16_t slot_index;
-    uint64_t target_seq;
+    alignas(8) uint64_t target_seq;
 };
 
 WEAK int backend_wait_bridge_task(void *user_context, int /*idx*/, uint8_t *closure) {
@@ -514,7 +520,7 @@ struct VirtualJoinNode {
     int32_t pending_deps;
     int32_t first_error;
     uint16_t out_slot;
-    uint64_t out_seq;
+    alignas(8) uint64_t out_seq;
     void (*cleanup_fn)(void *user_context, void *cleanup_ctx);
     void *cleanup_ctx;
     AsyncContinuation edges[1];

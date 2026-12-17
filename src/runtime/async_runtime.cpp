@@ -111,7 +111,9 @@ struct alignas(16) AsyncCpuNode {
     CpuAsyncOp op;
     bool serial;
     uint16_t out_slot;
-    uint64_t out_seq;
+    // 64-bit members are explicitly 8-byte aligned; see the comment above
+    // AsyncContinuation in async_timeline.h.
+    alignas(8) uint64_t out_seq;
     void *user_context;
     const halide_async_interface_t *async_interface;
 
@@ -123,8 +125,8 @@ struct alignas(16) AsyncCpuNode {
     void *memset_ptr;
     size_t memset_bytes;
 
-    device_copy copy_desc;
-    uint64_t copy_outer_slice_count;
+    alignas(8) device_copy copy_desc;
+    alignas(8) uint64_t copy_outer_slice_count;
     int copy_outer_dim;
     halide_buffer_t *msan_dst_buf;
 
