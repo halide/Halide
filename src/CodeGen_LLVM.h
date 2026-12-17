@@ -82,6 +82,11 @@ public:
     /** Initialize internal llvm state for the enabled targets. */
     static void initialize_llvm();
 
+    /** Instrument an LLVM module (e.g. the shared JIT runtime) with
+     *  ThreadSanitizer while excluding Halide's low-level synchronization
+     *  functions. */
+    static void instrument_module_for_tsan(llvm::Module &module);
+
     static std::unique_ptr<llvm::Module> compile_trampolines(
         const Target &target,
         llvm::LLVMContext &context,
