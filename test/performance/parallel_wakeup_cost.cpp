@@ -46,7 +46,9 @@ int main(int argc, char **argv) {
     const int threads[2] = {2, 64};
     for (int i = 0; i < 2; i++) {
         Halide::Internal::JITSharedRuntime::set_num_threads(threads[i]);
-        c(out);
+        if (c(out) != 0) {
+            return 1;
+        }
         double best = 1e10;
         for (int trial = 0; trial < 3; trial++) {
             double cpu = 0;
@@ -54,7 +56,9 @@ int main(int argc, char **argv) {
                 // Give the workers time to fall asleep.
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 double t0 = cpu_seconds();
-                c(out);
+                if (c(out) != 0) {
+                    return 1;
+                }
                 // Give any workers that were woken time to go back to sleep,
                 // so that their CPU time is counted.
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
