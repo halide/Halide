@@ -22,7 +22,7 @@ $(BIN)/%/process: process.cpp $(BIN)/%/stencil_chain.a $(BIN)/%/stencil_chain_au
 
 $(BIN)/%/out.png: $(BIN)/%/process
 	@mkdir -p $(@D)
-	$< $(IMAGES)/rgb.png 10 $@
+	$< $(IMAGES)/rgb.png $@
 
 clean:
 	rm -rf $(BIN)

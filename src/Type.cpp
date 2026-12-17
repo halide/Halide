@@ -251,28 +251,24 @@ bool Type::can_represent(int64_t x) const {
         return x >= min_int(bits()) && x <= max_int(bits());
     } else if (is_uint()) {
         return x >= 0 && (uint64_t)x <= max_uint(bits());
-    } else if (is_bfloat()) {
-        switch (bits()) {
-        case 16:
-            // Round-trip from int64_t to bfloat16_t and back to see
-            // if the value was preserved. This round-tripping must be
-            // done via float in both directions, which gives us the
-            // following ridiculous chain of casts:
-            return (int64_t)(float)(bfloat16_t)(float)x == x;
-        default:
-            return false;
-        }
     } else if (is_float()) {
-        switch (bits()) {
-        case 16:
-            return (int64_t)(float)(float16_t)(float)x == x;
-        case 32:
-            return (int64_t)(float)x == x;
-        case 64:
-            return (int64_t)(double)x == x;
-        default:
+        // Round-trip from int64_t to the float type and back to see if the
+        // value was preserved. Conversions to and from the 16-bit types must
+        // go via float.
+        double y;
+        if (is_bfloat() && bits() == 16) {
+            y = (float)(bfloat16_t)(float)x;
+        } else if (bits() == 16) {
+            y = (float)(float16_t)(float)x;
+        } else if (bits() == 32) {
+            y = (float)x;
+        } else if (bits() == 64) {
+            y = (double)x;
+        } else {
             return false;
         }
+        // Converting an out-of-range y back to int64_t is UB
+        return y >= -0x1p63 && y < 0x1p63 && (int64_t)y == x;
     } else {
         return false;
     }
@@ -362,7 +358,7 @@ public:
             }
         }
         table.push_back(ptr);
-        internal_assert(table.size() < (size_t)0xffffffffu) << "intern table overflow";
+        internal_assert(table.size() <= (size_t)0xffffu) << "intern table overflow";
         return (uint32_t)table.size();
     }
 

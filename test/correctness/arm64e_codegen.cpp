@@ -32,6 +32,16 @@ bool require_contains(const std::string &haystack, const std::string &needle,
     return true;
 }
 
+bool require_not_contains(const std::string &haystack, const std::string &needle,
+                          const std::string &target_str, const char *kind) {
+    if (haystack.find(needle) != std::string::npos) {
+        fprintf(stderr, "[%s] Expected %s not to contain '%s'\n",
+                target_str.c_str(), kind, needle.c_str());
+        return false;
+    }
+    return true;
+}
+
 bool check_macho_header_span(const char *obj_bytes, size_t obj_size,
                              const std::string &label,
                              uint32_t expected_cpusubtype) {
@@ -195,10 +205,17 @@ int check_arm64e_target(const std::string &target_str,
     }
 
     if (expect_x1) {
+        const bool use_apple_m6 = Internal::get_llvm_version() >= 240;
+        const char *expected_cpu = use_apple_m6 ? "\"target-cpu\"=\"apple-m6\"" : "\"target-cpu\"=\"apple-m5\"";
+        const bool feature_attrs_ok =
+            use_apple_m6 ?
+                (require_not_contains(ll_text, "+pauth-lr", target_str, "LLVM IR") &&
+                 require_not_contains(ll_text, "+cpa", target_str, "LLVM IR")) :
+                (require_contains(ll_text, "+pauth-lr", target_str, "LLVM IR") &&
+                 require_contains(ll_text, "+cpa", target_str, "LLVM IR"));
         if (!require_contains(ll_text, "\"branch-protection-pauth-lr\"", target_str, "LLVM IR") ||
-            !require_contains(ll_text, "\"target-cpu\"=\"apple-m5\"", target_str, "LLVM IR") ||
-            !require_contains(ll_text, "+pauth-lr", target_str, "LLVM IR") ||
-            !require_contains(ll_text, "+cpa", target_str, "LLVM IR") ||
+            !require_contains(ll_text, expected_cpu, target_str, "LLVM IR") ||
+            !feature_attrs_ok ||
             !require_contains(asm_text, "addpt", target_str, "assembly")) {
             return 1;
         }

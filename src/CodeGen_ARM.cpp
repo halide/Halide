@@ -3020,23 +3020,22 @@ string CodeGen_ARM::mcpu_target() const {
             return "cortex-a9";
         }
     } else {
-        if (target.os == Target::IOS) {
+        if (target.os == Target::IOS || target.os == Target::MacOS) {
             if (target.has_feature(Target::ARM64eX1)) {
+#if LLVM_VERSION >= 240
+                return "apple-m6";
+#else
                 // apple-m6 (the first Apple CPU model in LLVM with native
                 // FEAT_PAuth_LR and FEAT_CPA) requires LLVM 24+, whereas Halide
                 // supports LLVM 22+; use apple-m5 (available in LLVM 22+) and
                 // add +pauth-lr and +cpa explicitly in mattrs().
                 return "apple-m5";
-            } else if (target.has_feature(Target::ARM64e)) {
-                return "apple-a12";
+#endif
+            } else if (target.os == Target::IOS) {
+                return target.has_feature(Target::ARM64e) ? "apple-a12" : "apple-a7";
             } else {
-                return "apple-a7";
+                return "apple-m1";
             }
-        } else if (target.os == Target::MacOS) {
-            if (target.has_feature(Target::ARM64eX1)) {
-                return "apple-m5";
-            }
-            return "apple-m1";
         } else if (target.has_feature(Target::SVE2)) {
             return "cortex-x1";
         } else {
@@ -3116,10 +3115,12 @@ string CodeGen_ARM::mattrs() const {
         }
         if (target.os == Target::IOS || target.os == Target::MacOS) {
             attrs.emplace_back("+reserve-x18");
+#if LLVM_VERSION < 240
             if (target.has_feature(Target::ARM64eX1)) {
                 attrs.emplace_back("+pauth-lr");
                 attrs.emplace_back("+cpa");
             }
+#endif
         }
     }
     return join_strings(attrs, ",");
