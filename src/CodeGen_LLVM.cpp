@@ -4438,14 +4438,12 @@ void CodeGen_LLVM::place_lookup_tables(const Module &input) {
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return extents[a] < extents[b]; });
     vector<llvm::Type *> types;
     vector<Constant *> inits;
-    vector<unsigned> field(extents.size());
     size_t pos = 0;
     for (size_t i : order) {
         if (extents[i].first > pos) {
             types.push_back(ArrayType::get(i8_t, extents[i].first - pos));
             inits.push_back(ConstantAggregateZero::get(types.back()));
         }
-        field[i] = types.size();
         const size_t size = tables[i]->size_in_bytes();
         ArrayRef<unsigned char> data_array((const unsigned char *)tables[i]->data(), size);
         types.push_back(ArrayType::get(i8_t, size));
@@ -4458,9 +4456,16 @@ void CodeGen_LLVM::place_lookup_tables(const Module &input) {
                                       ConstantStruct::get(type, inits), "halide_lookup_tables");
     region->setAlignment(llvm::Align(page));
     region->setSection("__TEXT,__halide_const");
+    llvm::IntegerType *offset_ty = module->getDataLayout().getIndexType(*context, region->getAddressSpace());
     for (size_t i = 0; i < extents.size(); i++) {
-        Constant *indices[] = {ConstantInt::get(i32_t, 0), ConstantInt::get(i32_t, field[i])};
-        placed_lookup_tables[tables[i]->name()] = ConstantExpr::getInBoundsGetElementPtr(type, region, indices);
+        Constant *offset = ConstantInt::get(offset_ty, extents[i].first);
+#if LLVM_VERSION >= 240
+        placed_lookup_tables[tables[i]->name()] =
+            ConstantExpr::getPtrAdd(region, offset, GEPNoWrapFlags::inBounds());
+#else
+        placed_lookup_tables[tables[i]->name()] =
+            ConstantExpr::getInBoundsGetElementPtr(i8_t, region, offset);
+#endif
     }
 }
 

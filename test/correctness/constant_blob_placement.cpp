@@ -3,8 +3,8 @@
 
 #include <cstdio>
 #include <fstream>
-#include <regex>
 #include <sstream>
+#include <string_view>
 
 using namespace Halide;
 
@@ -48,30 +48,78 @@ std::string compile_to_ll(Func f, const std::vector<Argument> &args, const Targe
 // tables, each of which keeps the margin from any page boundary it doesn't
 // cross, or no such region if num_tables is zero.
 bool check_region(const std::string &ll, int num_tables, int expected_size, const char *what) {
-    std::smatch m;
-    if (!std::regex_search(ll, m, std::regex("\n@halide_lookup_tables = private constant <\\{[^}]*\\}> <\\{(.*)\\}>, section \"__TEXT,__halide_const\", align 16384\n"))) {
+    const std::string_view prefix = "\n@halide_lookup_tables = private constant <{";
+    const std::string_view sep = "}> <{";
+    const std::string_view suffix = "}>, section \"__TEXT,__halide_const\", align 16384";
+
+    const size_t line_start = ll.find(prefix);
+    if (line_start == std::string::npos) {
         if (num_tables == 0 && ll.find("__halide_const") == std::string::npos) {
             return true;
         }
         printf("%s: lookup table region %s\n", what, num_tables ? "not found" : "unexpected");
         return false;
     }
+    const size_t line_end = ll.find('\n', line_start + 1);
+    const std::string_view line(ll.data() + line_start + 1,
+                                (line_end == std::string::npos ? ll.size() : line_end) - (line_start + 1));
+    const size_t sep_pos = line.find(sep);
+    if (sep_pos == std::string_view::npos ||
+        line.size() < sep_pos + sep.size() + suffix.size() ||
+        line.substr(line.size() - suffix.size()) != suffix) {
+        printf("%s: lookup table region has unexpected format\n", what);
+        return false;
+    }
     if (num_tables == 0) {
         printf("%s: unexpected lookup table region\n", what);
         return false;
     }
-    std::string fields = m[1].str();
-    std::regex field("\\[(\\d+) x i8\\] (zeroinitializer|c\")");
+
+    const std::string_view fields = line.substr(sep_pos + sep.size(),
+                                                line.size() - (sep_pos + sep.size()) - suffix.size());
+    size_t cur = 0;
     int pos = 0, tables = 0;
-    for (auto it = std::sregex_iterator(fields.begin(), fields.end(), field); it != std::sregex_iterator(); it++) {
-        const int size = std::stoi((*it)[1].str());
-        if ((*it)[2].str() != "zeroinitializer") {
+    while (cur < fields.size()) {
+        while (cur < fields.size() && (fields[cur] == ' ' || fields[cur] == ',')) {
+            cur++;
+        }
+        if (cur >= fields.size()) {
+            break;
+        }
+        if (fields[cur] != '[') {
+            printf("%s: unexpected token in lookup table fields\n", what);
+            return false;
+        }
+        cur++;
+        size_t num_end = cur;
+        while (num_end < fields.size() && fields[num_end] >= '0' && fields[num_end] <= '9') {
+            num_end++;
+        }
+        if (num_end == cur || fields.substr(num_end, 7) != " x i8] ") {
+            printf("%s: malformed array field in lookup table region\n", what);
+            return false;
+        }
+        const int size = std::stoi(std::string(fields.substr(cur, num_end - cur)));
+        cur = num_end + 7;
+        if (fields.substr(cur, 15) == "zeroinitializer") {
+            cur += 15;
+        } else if (fields.substr(cur, 2) == "c\"") {
+            cur += 2;
+            const size_t close_quote = fields.find('"', cur);
+            if (close_quote == std::string_view::npos) {
+                printf("%s: unterminated data string in lookup table region\n", what);
+                return false;
+            }
+            cur = close_quote + 1;
             tables++;
             const int begin = pos % page, last = (pos + size - 1) % page;
             if (begin < margin || last >= page - margin) {
                 printf("%s: table at [%d, %d) of the region is too close to a page edge\n", what, pos, pos + size);
                 return false;
             }
+        } else {
+            printf("%s: unexpected field initializer in lookup table region\n", what);
+            return false;
         }
         pos += size;
     }
