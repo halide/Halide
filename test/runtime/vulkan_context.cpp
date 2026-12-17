@@ -7,6 +7,22 @@
 using namespace Halide::Runtime::Internal;
 using namespace Halide::Runtime::Internal::Vulkan;
 
+extern "C" {
+
+// Runtime entry points referenced by halide_vulkan_get_symbol() in
+// vulkan_interface.h, which this test never calls.
+void *halide_load_library(const char *) {
+    HALIDE_CHECK(nullptr, false);
+    return nullptr;
+}
+
+void *halide_get_library_symbol(void *, const char *) {
+    HALIDE_CHECK(nullptr, false);
+    return nullptr;
+}
+
+}  // extern "C"
+
 namespace {
 
 struct TestState {
