@@ -1015,6 +1015,9 @@ WEAK int halide_default_do_par_for(void *user_context, halide_task_t f,
     if (size <= 0) {
         return halide_error_code_success;
     }
+    if (size == 1) {
+        return halide_do_task(user_context, f, min, closure);
+    }
 
     work job;
     job.task = {};
@@ -1049,6 +1052,13 @@ WEAK int halide_default_do_parallel_tasks(void *user_context, int num_tasks,
 
     if (num_jobs == 0) {
         return halide_error_code_success;
+    }
+    if (num_jobs == 1 && task_parent == nullptr &&
+        jobs[0].task.num_semaphores == 0 && jobs[0].task.min_threads == 0 &&
+        (jobs[0].task.serial || jobs[0].task.extent == 1)) {
+        return halide_do_loop_task(user_context, jobs[0].task.fn,
+                                   jobs[0].task.min, jobs[0].task.extent,
+                                   jobs[0].task.closure, nullptr);
     }
 
     halide_mutex_lock(&work_queue.mutex);
