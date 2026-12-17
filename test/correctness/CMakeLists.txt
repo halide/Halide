@@ -57,6 +57,7 @@ tests(
     bad_rvar_order.cpp
     bad_schedule.cpp
     bad_store_at.cpp
+    benchmark_environment.cpp
     bit_counting.cpp
     bits_known.cpp
     bitwise_ops.cpp
@@ -348,6 +349,7 @@ tests(
     intrinsics.cpp
     invalid_gpu_loop_nests.cpp
     inverse.cpp
+    ios_runtime_symbols.cpp
     ir_equality.cpp
     ir_printer.cpp
     irmatch.cpp
