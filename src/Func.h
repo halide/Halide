@@ -2790,7 +2790,7 @@ public:
      * target, a term's int-to-float promotion is dropped only where the
      * integer's range is exact in the float (e.g. within 2^24 for float32);
      * otherwise the promotion may round, so it is kept, and its range is
-     * bounded only if both endpoints convert exactly. A float
+     * bounded by rounding its endpoints outward to representable float values. A float
      * term retyped to an integer type must also compute an integer exactly:
      * it must be built from integral constants and integer promotions by +,
      * -, *, min, max, and select, with every sum, difference, and product

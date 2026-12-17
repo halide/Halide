@@ -1,4 +1,4 @@
-#include "ConstantBounds.h"
+#include "ConstantInterval.h"
 #include "IR.h"
 #include <cfloat>
 #include <map>
@@ -269,7 +269,10 @@ bool Type::can_represent(int64_t x) const {
         // value was preserved. Conversions to and from the 16-bit types must
         // go via float.
         double y;
-        if (is_bfloat() && bits() == 16) {
+        if (is_bfloat()) {
+            if (bits() != 16) {
+                return false;
+            }
             y = (float)(bfloat16_t)(float)x;
         } else if (bits() == 16) {
             y = (float)(float16_t)(float)x;
@@ -297,7 +300,10 @@ bool Type::can_represent(uint64_t x) const {
         // value was preserved. Conversions to and from the 16-bit types must
         // go via float.
         double y;
-        if (is_bfloat() && bits() == 16) {
+        if (is_bfloat()) {
+            if (bits() != 16) {
+                return false;
+            }
             y = (float)(bfloat16_t)(float)x;
         } else if (bits() == 16) {
             y = (float)(float16_t)(float)x;
@@ -317,11 +323,19 @@ bool Type::can_represent(uint64_t x) const {
 
 bool Type::can_represent(double x) const {
     if (is_int()) {
-        int64_t i = Internal::safe_numeric_cast<int64_t>(x);
-        return (x >= min_int(bits())) && (x <= max_int(bits())) && (x == (double)i);
+        // Converting NaN, infinity, or out-of-range doubles (including 2^63)
+        // to int64_t is UB.
+        if (!(x >= -0x1p63 && x < 0x1p63)) {
+            return false;
+        }
+        int64_t i = (int64_t)x;
+        return (double)i == x && i >= min_int(bits()) && i <= max_int(bits());
     } else if (is_uint()) {
-        uint64_t u = Internal::safe_numeric_cast<uint64_t>(x);
-        return (x >= 0) && (x <= max_uint(bits())) && (x == (double)u);
+        if (!(x >= 0.0 && x < 0x1p64)) {
+            return false;
+        }
+        uint64_t u = (uint64_t)x;
+        return (double)u == x && u <= max_uint(bits());
     } else if (is_bfloat()) {
         switch (bits()) {
         case 16:

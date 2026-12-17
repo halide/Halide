@@ -2,7 +2,6 @@
 #include "IR.h"
 #include "IROperator.h"
 #include "IRPrinter.h"
-#include <cmath>
 #include <functional>
 
 namespace Halide {
@@ -48,9 +47,7 @@ ConstantInterval bounds_helper(const Expr &e,
         } else if (const IntImm *op = e.as<IntImm>()) {
             return ConstantInterval::single_point(op->value);
         } else if (const FloatImm *op = e.as<FloatImm>()) {
-            // (double)INT64_MAX rounds to 2^63, so the upper bound is exclusive.
-            if (std::isfinite(op->value) && op->value >= -0x1p63 && op->value < 0x1p63 &&
-                std::floor(op->value) == op->value) {
+            if (Int(64).can_represent(op->value)) {
                 return ConstantInterval::single_point((int64_t)op->value);
             }
         } else if (const Variable *op = e.as<Variable>()) {
@@ -227,32 +224,6 @@ ConstantInterval bounds_helper(const Expr &e,
     return ret;
 }
 }  // namespace
-
-ConstantInterval float_exact_integer_bounds(Type t) {
-    int significant_bits = 0;
-    if (t.is_bfloat()) {
-        internal_assert(t.bits() == 16) << "Unhandled bfloat width: " << t << "\n";
-        significant_bits = 8;  // 7 explicit mantissa bits + 1 implicit
-    } else if (t.is_float()) {
-        switch (t.bits()) {
-        case 16:
-            significant_bits = 11;
-            break;
-        case 32:
-            significant_bits = 24;
-            break;
-        case 64:
-            significant_bits = 53;
-            break;
-        default:
-            internal_error << "Unhandled float width: " << t << "\n";
-        }
-    } else {
-        internal_error << "float_exact_integer_bounds called on non-float type: " << t << "\n";
-    }
-    const int64_t bound = (int64_t)1 << significant_bits;
-    return ConstantInterval(-bound, bound);
-}
 
 ConstantInterval constant_integer_bounds(const Expr &e,
                                          const Scope<ConstantInterval> &scope,

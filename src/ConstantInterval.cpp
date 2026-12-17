@@ -5,9 +5,89 @@
 #include "IROperator.h"
 #include "IRPrinter.h"
 #include "Interval.h"
+#include "Util.h"
+#include <optional>
 
 namespace Halide {
 namespace Internal {
+
+namespace {
+
+struct FloatIntFormat {
+    int precision;            // significand bits including implicit leading 1
+    uint64_t max_finite_mag;  // largest finite integer magnitude, clamped to UINT64_MAX
+};
+
+std::optional<FloatIntFormat> float_int_format(Type t) {
+    if (t.is_bfloat()) {
+        if (t.bits() == 16) {
+            return FloatIntFormat{8, UINT64_MAX};
+        }
+        return std::nullopt;
+    }
+    if (t.is_float()) {
+        switch (t.bits()) {
+        case 16:
+            return FloatIntFormat{11, 65504};
+        case 32:
+            return FloatIntFormat{24, UINT64_MAX};
+        case 64:
+            return FloatIntFormat{53, UINT64_MAX};
+        default:
+            return std::nullopt;
+        }
+    }
+    return std::nullopt;
+}
+
+// Round integer `v` outward (down if !round_up, up if round_up) to the
+// nearest finite integer representable in the given IEEE floating-point
+// format. Returns std::nullopt if the outward-rounded value overflows the
+// float format or int64_t.
+std::optional<int64_t> round_to_float_int(const FloatIntFormat &fmt, int64_t v, bool round_up) {
+    const bool neg = v < 0;
+    const uint64_t mag = neg ? ((uint64_t)0 - (uint64_t)v) : (uint64_t)v;
+    const bool away = (round_up != neg);
+
+    uint64_t new_mag = mag;
+    if (mag > fmt.max_finite_mag) {
+        if (away) {
+            return std::nullopt;
+        }
+        new_mag = fmt.max_finite_mag;
+    } else if (mag > ((uint64_t)1 << fmt.precision)) {
+        const int k = 63 - clz64(mag);
+        const int shift = k - (fmt.precision - 1);
+        const uint64_t step = (uint64_t)1 << shift;
+        const uint64_t mask = step - 1;
+        if ((mag & mask) != 0) {
+            new_mag = away ? ((mag & ~mask) + step) : (mag & ~mask);
+            if (new_mag > fmt.max_finite_mag) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    if (neg) {
+        if (new_mag == ((uint64_t)1 << 63)) {
+            return INT64_MIN;
+        }
+        return -(int64_t)new_mag;
+    }
+    if (new_mag > (uint64_t)INT64_MAX) {
+        return std::nullopt;
+    }
+    return (int64_t)new_mag;
+}
+
+}  // namespace
+
+ConstantInterval float_exact_integer_bounds(Type t) {
+    auto fmt = float_int_format(t);
+    internal_assert(fmt.has_value()) << "float_exact_integer_bounds called on unsupported type: " << t << "\n";
+    const int64_t bound = (int64_t)1 << fmt->precision;
+    return ConstantInterval(-bound, bound);
+}
 
 ConstantInterval::ConstantInterval(int64_t min, int64_t max)
     : min(min), max(max), min_defined(true), max_defined(true) {
@@ -243,15 +323,36 @@ bool operator<(int64_t a, const ConstantInterval &b) {
 }
 
 void ConstantInterval::cast_to(const Type &t) {
-    // For floating-point types, rounding an integer in [min, max] is monotone
-    // and fixes representable endpoints, and every finite IEEE float outside
-    // [-2^p, 2^p] is still an exact integer. Thus [min, max] remains a sound
-    // integer bound whenever both endpoints are representable in t, even if
-    // intermediate integers round.
-    const bool fits = t.is_float() ?
-                          (is_bounded() && t.can_represent(min) && t.can_represent(max)) :
-                          t.can_represent(*this);
-    if (!fits) {
+    if (t.is_float()) {
+        // Rounding an integer to an IEEE floating-point type is monotone and
+        // fixes representable values, and every finite float with |v| >= 2^p
+        // is an exact integer. Round each defined endpoint outward to the
+        // nearest representable integer in `t`, dropping it only on overflow
+        // of `t` or `int64_t`.
+        auto fmt = float_int_format(t);
+        if (!fmt) {
+            *this = ConstantInterval::everything();
+            return;
+        }
+        if (min_defined) {
+            if (auto rounded = round_to_float_int(*fmt, min, /*round_up=*/false)) {
+                min = *rounded;
+            } else {
+                min_defined = false;
+                min = 0;
+            }
+        }
+        if (max_defined) {
+            if (auto rounded = round_to_float_int(*fmt, max, /*round_up=*/true)) {
+                max = *rounded;
+            } else {
+                max_defined = false;
+                max = 0;
+            }
+        }
+        return;
+    }
+    if (!t.can_represent(*this)) {
         // We have potential overflow or underflow, return the entire bounds of
         // the type.
         ConstantInterval type_bounds;
