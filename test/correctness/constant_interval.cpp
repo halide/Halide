@@ -110,6 +110,27 @@ void test_type_can_represent_extreme_ints() {
         std::cerr << "Unexpected float Type::can_represent(ConstantInterval) result\n";
         exit(1);
     }
+
+    // Type::can_represent(double) for integer types must reject 2^63/2^64,
+    // NaN, infinities, and fractional doubles without UB.
+    const double inf = std::numeric_limits<double>::infinity();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if (Int(64).can_represent(0x1p63) ||
+        !Int(64).can_represent(-0x1p63) ||
+        !Int(64).can_represent(0x1.fffffffffffffp62) ||
+        Int(64).can_represent(1.5) ||
+        Int(64).can_represent(inf) ||
+        Int(64).can_represent(-inf) ||
+        Int(64).can_represent(nan) ||
+        UInt(64).can_represent(0x1p64) ||
+        !UInt(64).can_represent(0x1.fffffffffffffp63) ||
+        UInt(64).can_represent(-1.0) ||
+        UInt(64).can_represent(1.5) ||
+        UInt(64).can_represent(inf) ||
+        UInt(64).can_represent(nan)) {
+        std::cerr << "Unexpected Type::can_represent(double) result\n";
+        exit(1);
+    }
 }
 
 void test_constant_integer_bounds_of_floats() {
@@ -145,17 +166,50 @@ void test_constant_integer_bounds_of_floats() {
     // Multiplying an unbounded float (which could be NaN/Inf) by 0.0f must not collapse to [0, 0].
     check_constant_integer_bounds(0.0f * f32, ConstantInterval::everything());
 
-    // An int32 -> float32 promotion whose endpoints don't convert exactly is unbounded.
-    check_constant_integer_bounds(cast<float>(i32), ConstantInterval::everything());
-    // An int64 -> float64 promotion overflows past INT64_MAX (2^63 - 1 rounds to 2^63).
+    // An int32 -> float32 promotion rounds endpoints outward to [-2^31, 2^31].
+    check_constant_integer_bounds(cast<float>(i32),
+                                  ConstantInterval(-((int64_t)1 << 31), (int64_t)1 << 31));
+    // An int64 -> float64 promotion keeps INT64_MIN (exact) and drops the upper
+    // bound (2^63 - 1 rounds up to 2^63, which overflows int64_t).
     Expr i64 = Variable::make(Int(64), "i64");
-    check_constant_integer_bounds(cast<double>(i64), ConstantInterval::everything());
-    // When both endpoints are exact in float32, monotone rounding of integers
-    // still produces an exact integer in [0, 2^25], though further arithmetic
-    // past 2^24 may round and becomes unbounded.
+    check_constant_integer_bounds(cast<double>(i64), ConstantInterval::bounded_below(INT64_MIN));
+    Expr u64 = Variable::make(UInt(64), "u64");
+    check_constant_integer_bounds(cast<float>(u64), ConstantInterval::bounded_below(0));
+    // Non-exact endpoints round outward to the nearest representable float
+    // integers; arithmetic past 2^24 may still round and becomes unbounded.
+    check_constant_integer_bounds(cast<float>(clamp(i32, 0, (1 << 24) + 1)),
+                                  ConstantInterval(0, (1 << 24) + 2));
     check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 25)), ConstantInterval(0, 1 << 25));
     check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 25)) + 1.0f, ConstantInterval::everything());
     check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 24)), ConstantInterval(0, 1 << 24));
+
+    // Direct ConstantInterval::cast_to outward-rounding edge cases across float formats.
+    auto check_cast = [](const ConstantInterval &in, Type t, const ConstantInterval &expected) {
+        ConstantInterval actual = cast(t, in);
+        if (!(actual == expected)) {
+            std::cerr << "cast(" << t << ", " << in << ") gave " << actual
+                      << " instead of " << expected << "\n";
+            exit(1);
+        }
+    };
+    check_cast(ConstantInterval(-((1 << 24) + 1), (1 << 24) + 1), Float(32),
+               ConstantInterval(-((1 << 24) + 2), (1 << 24) + 2));
+    check_cast(ConstantInterval::single_point((1 << 25) - 1), Float(32),
+               ConstantInterval((1 << 25) - 2, 1 << 25));
+    check_cast(ConstantInterval(-257, 257), BFloat(16), ConstantInterval(-258, 258));
+    check_cast(ConstantInterval(INT64_MIN, INT64_MAX), BFloat(16),
+               ConstantInterval::bounded_below(INT64_MIN));
+    check_cast(ConstantInterval::single_point(2049), Float(16), ConstantInterval(2048, 2050));
+    check_cast(ConstantInterval(65503, 65504), Float(16), ConstantInterval(65472, 65504));
+    check_cast(ConstantInterval(65505, 70000), Float(16), ConstantInterval::bounded_below(65504));
+    check_cast(ConstantInterval(-70000, -65505), Float(16), ConstantInterval::bounded_above(-65504));
+    check_cast(ConstantInterval(INT64_MIN, INT64_MAX), Float(16), ConstantInterval::everything());
+    check_cast(ConstantInterval::single_point(INT64_MIN + 1), Float(64),
+               ConstantInterval(INT64_MIN, INT64_MIN + 1024));
+    check_cast(ConstantInterval::single_point(INT64_MAX), Float(64),
+               ConstantInterval::bounded_below(INT64_MAX - 1023));
+    check_cast(ConstantInterval::bounded_below(0), Float(16), ConstantInterval::bounded_below(0));
+    check_cast(ConstantInterval::everything(), Float(32), ConstantInterval::everything());
 }
 
 int main(int argc, char **argv) {

@@ -511,7 +511,9 @@ int change_type_float_seed_range_test() {
     };
     const double inf = std::numeric_limits<double>::infinity();
     for (double seed : {0x1p63, -0x1p64, inf, -inf, std::numeric_limits<double>::quiet_NaN(), 2.5}) {
-        for (auto [acc, t] : {std::pair{Float(32), Int(32)}, std::pair{Float(64), Float(32)}}) {
+        for (auto [acc, t] : {std::pair{Float(32), Int(32)},
+                              std::pair{Float(64), Float(32)},
+                              std::pair{Float(64), Int(64)}}) {
             Func f = make(acc, seed);
             std::string message;
             try {
@@ -692,19 +694,21 @@ int change_type_float_promotion_bounds_test() {
             << "a full-range Int(64) promoted to Float(64) may round to 2^63\n";
     }
 
-    // Retyping to an integer keeps a promotion that may round, so with
-    // endpoints exact in Float(32) its rounding is the original's.
-    Func f{"f_wide_max"};
-    f(i) = 0.0f;
-    f(i) = max(f(i), cast<float>(wide));
-    Func g = f.change_type(Int(32));
-    internal_assert(g.types()[0] == Int(32)) << "max of a rounding promotion not retyped\n";
-    Buffer<int32_t> a(1);
-    A.set(a);
-    for (int32_t v : {(1 << 24) + 1, (1 << 25) - 1, 1 << 25}) {
-        a(0) = v;
-        Buffer<float> result = f.realize({1});
-        internal_assert(result(0) == (float)v) << "max of " << v << " gave " << result(0) << "\n";
+    // Retyping to an integer keeps a promotion that may round, with outward-
+    // rounded bounds (including non-exact endpoints like 2^24 + 1 -> 2^24 + 2).
+    for (int32_t hi : {(1 << 24) + 1, 1 << 25}) {
+        Func f{"f_wide_max"};
+        f(i) = 0.0f;
+        f(i) = max(f(i), cast<float>(clamp(A(r), 0, hi)));
+        Func g = f.change_type(Int(32));
+        internal_assert(g.types()[0] == Int(32)) << "max of a rounding promotion not retyped\n";
+        Buffer<int32_t> a(1);
+        A.set(a);
+        for (int32_t v : {(1 << 24) + 1, hi - 1, hi}) {
+            a(0) = v;
+            Buffer<float> result = f.realize({1});
+            internal_assert(result(0) == (float)v) << "max of " << v << " gave " << result(0) << "\n";
+        }
     }
 #endif
     return 0;

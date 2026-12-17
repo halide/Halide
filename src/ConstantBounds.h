@@ -15,19 +15,17 @@
 namespace Halide {
 namespace Internal {
 
-/** Return [-2^p, 2^p], the largest contiguous range of integers that
- * floating-point type `t` represents without rounding (where `p` is the
- * significand precision including the implicit leading bit). */
-ConstantInterval float_exact_integer_bounds(Type t);
-
 /** Deduce constant integer bounds on an expression. This can be useful to
  * decide if, for example, the expression can be cast to another type, be
  * negated, be incremented, etc without risking overflow.
  *
- * For floating-point expressions, a bounded interval is returned only when
- * the expression provably evaluates to an exact integer within that interval
- * without rounding in floating-point arithmetic; otherwise the result is
- * unbounded (`ConstantInterval::everything()`).
+ * For floating-point expressions, a bounded interval (`is_bounded()`) is
+ * returned only when the expression provably evaluates to a finite exact
+ * integer within that interval (with float arithmetic operations staying
+ * within `float_exact_integer_bounds` so no rounding occurs). A float cast
+ * that overflows on only one side may return a half-bounded interval; any
+ * other non-integral or potentially rounding float expression returns
+ * `ConstantInterval::everything()`.
  *
  * Also optionally accepts a scope containing the integer bounds of any
  * variables that may be referenced, a cache of constant integer bounds on

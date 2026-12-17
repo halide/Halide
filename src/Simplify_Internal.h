@@ -100,10 +100,9 @@ public:
 
         void cast_to(Type t) {
             if (t.is_float()) {
-                // Rounding is monotonic, so representable bounds survive it.
-                // Alignment is not tracked for floats.
-                bounds.min_defined &= t.can_represent(bounds.min);
-                bounds.max_defined &= t.can_represent(bounds.max);
+                // Rounding is monotonic, so outward-rounded representable
+                // bounds survive it. Alignment is not tracked for floats.
+                bounds.cast_to(t);
                 alignment = ModulusRemainder();
                 return;
             }
