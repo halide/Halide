@@ -148,6 +148,13 @@ jobs:
           ctest --test-dir apps-build --build-config RelWithDebInfo
           --output-on-failure -LE slow_tests --timeout 3600
 
+      - name: Test iOS runtime symbol loaders
+        if: matrix.arch == 'arm-64'
+        run: >-
+          python3 test/integration/ios_runtime_symbols/run.py
+          --halide-root "${{ github.workspace }}/install"
+          --build-dir "${{ github.workspace }}/build-ios-runtime-symbols"
+
       - name: Configure HelloiOS
         if: matrix.arch == 'arm-64'
         run: ./setup.sh

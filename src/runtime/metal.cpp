@@ -291,9 +291,7 @@ WEAK void *nsarray_first_object(objc_id arr) {
 WEAK mtl_device *get_default_mtl_device() {
     mtl_device *device = (mtl_device *)MTLCreateSystemDefaultDevice();
     if (device == nullptr) {
-        // We assume Metal.framework is already loaded
-        // (call dlsym directly, rather than halide_get_symbol, as we
-        // currently don't provide halide_get_symbol for iOS, only OSX)
+        // We assume Metal.framework is already loaded.
         void *handle = dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
         if (handle != nullptr) {
             typedef objc_id (*mtl_copy_all_devices_method)();
