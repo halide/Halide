@@ -121,14 +121,9 @@ constexpr int64_t ns_per_yield = 1000000;
 
 // The cost of halide_spin_pause varies by two orders of magnitude across CPUs
 // (about 15ns for pause on recent x86, well under 1ns for yield on Apple
-// silicon), so spinning is bounded by the clock. Until the clock is known to
-// be started, and on platforms without one, spin_until assumes this much time
-// per poll instead.
+// silicon), so spinning is bounded by the clock. On platforms without a clock,
+// spin_until assumes this much time per poll instead.
 constexpr int64_t assumed_ns_per_poll = 15;
-
-// Set once halide_start_clock has been called, after which spin_until may
-// call halide_current_time_ns.
-WEAK bool spin_clock_started = false;
 
 // spin_until first reads the clock after min_polls_per_clock_read polls, then
 // whenever the number of polls doubles, up to every max_polls_per_clock_read
@@ -150,11 +145,9 @@ ALWAYS_INLINE bool keep_awake_held() {
 // done().
 template<typename Fn>
 ALWAYS_INLINE bool spin_until(Fn done, bool keep_awake = true) {
-    bool use_clock;
-    atomic_load_acquire(&spin_clock_started, &use_clock);
     int64_t first_read = 0;
     int64_t next_yield = ns_per_yield;
-    for (int i = 0;; i++) {
+    for (int64_t i = 0;; i++) {
         if (done()) {
             return true;
         }
@@ -163,17 +156,20 @@ ALWAYS_INLINE bool spin_until(Fn done, bool keep_awake = true) {
             ((i & (i - 1)) != 0 && (i % max_polls_per_clock_read) != 0)) {
             continue;
         }
-        int64_t now = (int64_t)i * assumed_ns_per_poll;
-#ifndef HALIDE_SPIN_WITHOUT_CLOCK
-        if (use_clock) {
-            now = halide_current_time_ns(nullptr);
-        }
+#ifdef HALIDE_SPIN_WITHOUT_CLOCK
+        int64_t now = i * assumed_ns_per_poll;
+#else
+        int64_t now = halide_current_time_ns(nullptr);
 #endif
         if (i == min_polls_per_clock_read) {
             first_read = now;
             continue;
         }
-        const int64_t elapsed = (now - first_read) * i / (i - min_polls_per_clock_read);
+        const int64_t clock_elapsed = (now - first_read) * i / (i - min_polls_per_clock_read);
+        // Guard against stalled or very coarse clocks with a conservative
+        // lower bound (~0.25ns per poll) so spinning always terminates.
+        const int64_t min_elapsed = i >> 2;
+        const int64_t elapsed = clock_elapsed > min_elapsed ? clock_elapsed : min_elapsed;
         if (elapsed >= spin_ns &&
             !(keep_awake && elapsed < keep_awake_max_ns && keep_awake_held())) {
             break;

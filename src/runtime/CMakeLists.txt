@@ -7,7 +7,6 @@ set(RUNTIME_CPP
     alignment_32
     alignment_64
     allocation_cache
-    android_clock
     android_host_cpu_count
     android_io
     arm_cpu_features
@@ -24,7 +23,9 @@ set(RUNTIME_CPP
     fopen
     fopen_lfs
     force_include_types
+    freebsd_clock
     freebsd_host_cpu_count
+    freebsd_i386_clock
     freebsd_thread_id
     fuchsia_clock
     fuchsia_host_cpu_count
@@ -63,7 +64,6 @@ set(RUNTIME_CPP
     osx_yield
     posix_aligned_alloc
     posix_allocator
-    posix_clock
     posix_error_handler
     posix_get_symbol
     posix_io
@@ -90,6 +90,7 @@ set(RUNTIME_CPP
     trace_helper
     tracing
     vulkan
+    wasm_clock
     wasm_cpu_features
     wasm_thread_id
     # webgpu # TODO(https://github.com/halide/Halide/issues/7248)

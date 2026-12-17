@@ -1413,10 +1413,6 @@ bool should_sanitize_thread(const llvm::Function &function) {
              // we should really fix it properly inside the implementation, rather than disabling
              // it here as a band-aid.
              function.getName().starts_with("halide_default_can_use_target_features") ||
-             // Called while spinning in the uninstrumented synchronization
-             // code, so TSan can't see what orders its read of the
-             // reference clock after halide_start_clock's write.
-             function.getName().starts_with("halide_current_time_ns") ||
              function.getName().starts_with("halide_mutex_") ||
              function.getName().starts_with("halide_cond_"));
 }
