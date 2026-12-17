@@ -1,7 +1,6 @@
 #include "ConstantBounds.h"
 #include "IR.h"
 #include <cfloat>
-#include <cmath>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -24,16 +23,6 @@ int64_t max_int(int bits) {
 
 int64_t min_int(int bits) {
     return -max_int(bits) - 1;
-}
-
-bool float_round_trips_int64(double d, int64_t x) {
-    // (double)INT64_MAX rounds to 2^63, so the upper bound is exclusive.
-    return std::isfinite(d) && d >= -0x1p63 && d < 0x1p63 && (int64_t)d == x;
-}
-
-bool float_round_trips_uint64(double d, uint64_t x) {
-    // (double)UINT64_MAX rounds to 2^64, so the upper bound is exclusive.
-    return std::isfinite(d) && d >= 0.0 && d < 0x1p64 && (uint64_t)d == x;
 }
 
 }  // namespace
@@ -275,28 +264,24 @@ bool Type::can_represent(int64_t x) const {
         return x >= min_int(bits()) && x <= max_int(bits());
     } else if (is_uint()) {
         return x >= 0 && (uint64_t)x <= max_uint(bits());
-    } else if (is_bfloat()) {
-        switch (bits()) {
-        case 16:
-            // Round-trip from int64_t to bfloat16_t and back to see
-            // if the value was preserved. This round-tripping must be
-            // done via float in both directions, which gives us the
-            // following ridiculous chain of casts:
-            return float_round_trips_int64((double)(float)(bfloat16_t)(float)x, x);
-        default:
-            return false;
-        }
     } else if (is_float()) {
-        switch (bits()) {
-        case 16:
-            return float_round_trips_int64((double)(float)(float16_t)(float)x, x);
-        case 32:
-            return float_round_trips_int64((double)(float)x, x);
-        case 64:
-            return float_round_trips_int64((double)x, x);
-        default:
+        // Round-trip from int64_t to the float type and back to see if the
+        // value was preserved. Conversions to and from the 16-bit types must
+        // go via float.
+        double y;
+        if (is_bfloat() && bits() == 16) {
+            y = (float)(bfloat16_t)(float)x;
+        } else if (bits() == 16) {
+            y = (float)(float16_t)(float)x;
+        } else if (bits() == 32) {
+            y = (float)x;
+        } else if (bits() == 64) {
+            y = (double)x;
+        } else {
             return false;
         }
+        // Converting an out-of-range y back to int64_t is UB
+        return y >= -0x1p63 && y < 0x1p63 && (int64_t)y == x;
     } else {
         return false;
     }
@@ -307,24 +292,24 @@ bool Type::can_represent(uint64_t x) const {
         return x <= (uint64_t)(max_int(bits()));
     } else if (is_uint()) {
         return x <= max_uint(bits());
-    } else if (is_bfloat()) {
-        switch (bits()) {
-        case 16:
-            return float_round_trips_uint64((double)(float)(bfloat16_t)(float)x, x);
-        default:
-            return false;
-        }
     } else if (is_float()) {
-        switch (bits()) {
-        case 16:
-            return float_round_trips_uint64((double)(float)(float16_t)(float)x, x);
-        case 32:
-            return float_round_trips_uint64((double)(float)x, x);
-        case 64:
-            return float_round_trips_uint64((double)x, x);
-        default:
+        // Round-trip from uint64_t to the float type and back to see if the
+        // value was preserved. Conversions to and from the 16-bit types must
+        // go via float.
+        double y;
+        if (is_bfloat() && bits() == 16) {
+            y = (float)(bfloat16_t)(float)x;
+        } else if (bits() == 16) {
+            y = (float)(float16_t)(float)x;
+        } else if (bits() == 32) {
+            y = (float)x;
+        } else if (bits() == 64) {
+            y = (double)x;
+        } else {
             return false;
         }
+        // Converting an out-of-range y back to uint64_t is UB
+        return y >= 0.0 && y < 0x1p64 && (uint64_t)y == x;
     } else {
         return false;
     }
@@ -386,7 +371,7 @@ public:
             }
         }
         table.push_back(ptr);
-        internal_assert(table.size() < (size_t)0xffffffffu) << "intern table overflow";
+        internal_assert(table.size() <= (size_t)0xffffu) << "intern table overflow";
         return (uint32_t)table.size();
     }
 
