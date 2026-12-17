@@ -780,7 +780,7 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             halide_mutex_unlock(&work_queue.mutex);
             run_simple_tasks(job, job->claim_task(preferred_task(job, me)));
             release_simple_job(job);
-            if (owned_job) {
+            if (owned_job && !owned_job->has_unclaimed_tasks()) {
                 // The threads that helped with our job will be taking the
                 // lock to look for more work as they finish, so wait for
                 // them without it.
