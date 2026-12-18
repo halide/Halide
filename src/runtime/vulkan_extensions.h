@@ -204,7 +204,7 @@ uint32_t vk_get_required_device_extensions(void *user_context, uint32_t major_ve
     const uint32_t before_v1p2_ext_count = sizeof(before_v1p2_ext_table) / sizeof(before_v1p2_ext_table[0]);
 
     uint32_t required_ext_count = 0;
-    if (major_version >= 1) {
+    if (major_version == 1) {
         if (minor_version < 1) {
             ext_table.fill(user_context, (const char **)before_v1p1_ext_table, before_v1p1_ext_count);
             required_ext_count = before_v1p1_ext_count;
@@ -232,21 +232,31 @@ uint32_t vk_get_optional_device_extensions(void *user_context, uint32_t major_ve
 
     const char *v1p3_ext_table[] = {
         "VK_KHR_portability_subset",           //< requires v1.1, always optional, necessary for running under Molten (aka Vulkan on Mac)
-        VK_KHR_MAINTENANCE_5_EXTENSION_NAME};  //< requires v1.3
+        VK_KHR_MAINTENANCE_5_EXTENSION_NAME};  //< requires v1.3, promoted to core in v1.4
     const uint32_t v1p3_ext_count = sizeof(v1p3_ext_table) / sizeof(v1p3_ext_table[0]);
 
+    const char *v1p4_ext_table[] = {
+        "VK_KHR_portability_subset"};  //< requires v1.1, always optional, necessary for running under Molten (aka Vulkan on Mac)
+    const uint32_t v1p4_ext_count = sizeof(v1p4_ext_table) / sizeof(v1p4_ext_table[0]);
+
     uint32_t optional_ext_count = 0;
-    if (major_version >= 1) {
+    if (major_version == 1) {
         if (minor_version < 1) {
             ext_table.fill(user_context, (const char **)before_v1p1_ext_table, before_v1p1_ext_count);
             optional_ext_count = before_v1p1_ext_count;
         } else if (minor_version < 2) {
             ext_table.fill(user_context, (const char **)before_v1p2_ext_table, before_v1p2_ext_count);
             optional_ext_count = before_v1p2_ext_count;
-        } else if (minor_version >= 3) {
+        } else if (minor_version == 3) {
             ext_table.fill(user_context, (const char **)v1p3_ext_table, v1p3_ext_count);
             optional_ext_count = v1p3_ext_count;
+        } else {
+            ext_table.fill(user_context, (const char **)v1p4_ext_table, v1p4_ext_count);
+            optional_ext_count = v1p4_ext_count;
         }
+    } else if (major_version > 1) {
+        ext_table.fill(user_context, (const char **)v1p4_ext_table, v1p4_ext_count);
+        optional_ext_count = v1p4_ext_count;
     }
     return optional_ext_count;
 }

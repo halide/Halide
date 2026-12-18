@@ -1,4 +1,4 @@
-find_package(VulkanHeaders 1.3.296 REQUIRED HINTS "${Halide_SOURCE_DIR}/dependencies/vulkan")
+find_package(VulkanHeaders 1.4.328 REQUIRED HINTS "${Halide_SOURCE_DIR}/dependencies/vulkan")
 get_target_property(VulkanHeaders_INCLUDE_DIR Vulkan::Headers INTERFACE_INCLUDE_DIRECTORIES)
 
 set(RUNTIME_CPP

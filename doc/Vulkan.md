@@ -167,6 +167,7 @@ Halide:
 | `vk_v10`       | Generates code compatible with the Vulkan v1.0+ API            |
 | `vk_v12`       | Generates code compatible with the Vulkan v1.2+ API            |
 | `vk_v13`       | Generates code compatible with the Vulkan v1.3+ API            |
+| `vk_v14`       | Generates code compatible with the Vulkan v1.4+ API            |
 
 Note that 32-bit integer and floating-point types are always available. All
 other optional device features are off by default (since they are not required

@@ -321,6 +321,12 @@ const char *vk_get_error_name(VkResult error) {
         return "VK_ERROR_OUT_OF_POOL_MEMORY_KHR";
     case VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR:
         return "VK_ERROR_INVALID_EXTERNAL_HANDLE_KHR";
+    case VK_ERROR_UNKNOWN:
+        return "VK_ERROR_UNKNOWN";
+    case VK_ERROR_NOT_PERMITTED:
+        return "VK_ERROR_NOT_PERMITTED";
+    case VK_PIPELINE_COMPILE_REQUIRED:
+        return "VK_PIPELINE_COMPILE_REQUIRED";
     default:
         return "<Unknown Vulkan Result Code>";
     }

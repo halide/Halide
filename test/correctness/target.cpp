@@ -257,6 +257,10 @@ int main(int argc, char **argv) {
         {"x86-64-linux-vulkan", "x86-64-linux", "x86-64-linux-vulkan"},
         {"x86-64-linux-vulkan-vk_v13", "x86-64-linux-vulkan", "x86-64-linux-vulkan"},
         {"x86-64-linux-vulkan-vk_v13", "x86-64-linux-vulkan-vk_v10", "x86-64-linux-vulkan-vk_v10"},
+        {"x86-64-linux-vulkan-vk_v14", "x86-64-linux-vulkan", "x86-64-linux-vulkan"},
+        {"x86-64-linux-vulkan-vk_v14", "x86-64-linux-vulkan-vk_v13", "x86-64-linux-vulkan-vk_v13"},
+        {"x86-64-linux-vulkan-vk_v14", "x86-64-linux-vulkan-vk_v10", "x86-64-linux-vulkan-vk_v10"},
+        {"x86-64-linux-vulkan-vk_v14", "x86-64-linux-vulkan-vk_v14", "x86-64-linux-vulkan-vk_v14"},
         {"hexagon-32-qurt-hvx_v65", "hexagon-32-qurt-hvx_v62", "hexagon-32-qurt-hvx_v62"},
         {"hexagon-32-qurt-hvx_v62", "hexagon-32-qurt", "hexagon-32-qurt"},
         {"hexagon-32-qurt-hvx_v62-hvx", "hexagon-32-qurt", ""},
@@ -298,6 +302,16 @@ int main(int argc, char **argv) {
                    a.to_string().c_str(), b.to_string().c_str(), test.c);
             return 1;
         }
+    }
+
+    // Vulkan version capability lower bounds
+    if (Target("x86-64-linux-vulkan").get_vulkan_capability_lower_bound() != 10 ||
+        Target("x86-64-linux-vulkan-vk_v10").get_vulkan_capability_lower_bound() != 10 ||
+        Target("x86-64-linux-vulkan-vk_v12").get_vulkan_capability_lower_bound() != 12 ||
+        Target("x86-64-linux-vulkan-vk_v13").get_vulkan_capability_lower_bound() != 13 ||
+        Target("x86-64-linux-vulkan-vk_v14").get_vulkan_capability_lower_bound() != 14) {
+        printf("get_vulkan_capability_lower_bound failure\n");
+        return 1;
     }
 
     for (const char *s : {"arm-64-ios-arm64e", "arm-64-macos-arm64e",

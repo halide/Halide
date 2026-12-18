@@ -258,6 +258,7 @@ struct Target {
         VulkanV10 = halide_target_feature_vulkan_version10,
         VulkanV12 = halide_target_feature_vulkan_version12,
         VulkanV13 = halide_target_feature_vulkan_version13,
+        VulkanV14 = halide_target_feature_vulkan_version14,
         Semihosting = halide_target_feature_semihosting,
         AVX10_1 = halide_target_feature_avx10_1,
         X86APX = halide_target_feature_x86_apx,

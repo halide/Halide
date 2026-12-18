@@ -2834,7 +2834,7 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::reset() {
 void CodeGen_Vulkan_Dev::SPIRV_Emitter::init_spirv_module() {
     reset();
 
-    if (target.has_feature(Target::VulkanV13)) {
+    if (target.get_vulkan_capability_lower_bound() >= 13) {
         // Encode to SPIR-V v1.2 to allow dynamic dispatching (if needed)
         builder.set_version_format(0x00010200);
     } else {
@@ -3038,7 +3038,7 @@ void CodeGen_Vulkan_Dev::SPIRV_Emitter::declare_workgroup_size(SpvId kernel_func
     if (workgroup_size[0] == 0) {
 
         // workgroup size is dynamic ...
-        if (!target.has_feature(Target::VulkanV13)) {
+        if (target.get_vulkan_capability_lower_bound() < 13) {
             user_error << "Vulkan: Dynamic workgroup sizes require Vulkan v1.3+ support! "
                        << "Either enable the target feature, or adjust the pipeline's schedule "
                        << "to use static workgroup sizes!";
