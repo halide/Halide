@@ -6,8 +6,8 @@ part of the API surface.
 ## SPIR-V
 
 This folder contains a copy of the officially released v1.6 ANSI-C header file
-for [SPIR-V], obtained from the `vulkan-sdk-1.4.328` branch of
-https://github.com/KhronosGroup/SPIRV-Headers.
+for [SPIR-V], obtained from the `main` branch (commit `ce4f29cd5a`, package
+version `1.202610.0`) of https://github.com/KhronosGroup/SPIRV-Headers.
 
 The directory structure within this folder matches that of the official
 version's install tree, plus the upstream `LICENSE` notice, minus files that
