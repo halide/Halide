@@ -23,7 +23,11 @@ struct halide_cond_with_spinning {
     halide_cond cond;
     uintptr_t counter;
 
-    void wait(halide_mutex *mutex) {
+    void wait(halide_mutex *mutex, bool spin = true, bool keep_awake = true) {
+        if (!spin) {
+            halide_cond_wait(&cond, mutex);
+            return;
+        }
         uintptr_t initial;
         Synchronization::atomic_load_relaxed(&counter, &initial);
         auto bumped = [&]() {
@@ -32,7 +36,7 @@ struct halide_cond_with_spinning {
             return current != initial;
         };
         halide_mutex_unlock(mutex);
-        bool woken = Synchronization::spin_until(bumped);
+        bool woken = Synchronization::spin_until(bumped, keep_awake);
         halide_mutex_lock(mutex);
         // The counter is only ever incremented with the lock held, so checking
         // it again here means we can't miss a broadcast.
@@ -527,13 +531,13 @@ WEAK void release_simple_job(work *job) {
 
 WEAK void worker_thread(void *);
 
-WEAK void worker_thread_stall(work *owned_job) {
+WEAK void worker_thread_stall(work *owned_job, bool spin) {
     Synchronization::atomic_fetch_add_sequentially_consistent(&work_queue.owners_sleeping, 1);
     // Pairs with the fence in release_simple_job, which drops references
     // without the lock.
     Synchronization::atomic_thread_fence_sequentially_consistent();
     if (owned_job->running()) {
-        work_queue.wake_owners.wait(&work_queue.mutex);
+        work_queue.wake_owners.wait(&work_queue.mutex, spin, false);
     }
     Synchronization::atomic_fetch_sub_sequentially_consistent(&work_queue.owners_sleeping, 1);
 }
@@ -673,6 +677,7 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
     // Set the first time this job stalls. Threads that don't own a job are
     // free to work on anything, so they never need it.
     int slot = -1;
+    bool spun = false;
 
     while (owned_job ? owned_job->running() : !work_queue.shutdown) {
         work *job = work_queue.jobs;
@@ -760,7 +765,8 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             // There is no runnable job. These are separate functions so that
             // they show up in profiles.
             if (owned_job) {
-                worker_thread_stall(owned_job);
+                worker_thread_stall(owned_job, !spun);
+                spun = false;
             } else if (blocked) {
                 worker_thread_blocked();
             } else {
@@ -770,6 +776,7 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
         }
 
         log_message("Working on job " << job->task.name);
+        spun = false;
 
         // Increment the active_worker count so that other threads
         // are aware that this job is still in progress even
@@ -785,6 +792,7 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
                 // lock to look for more work as they finish, so wait for
                 // them without it.
                 Synchronization::spin_until([&]() { return !owned_job->running(); }, false);
+                spun = true;
             }
             halide_mutex_lock(&work_queue.mutex);
             continue;
