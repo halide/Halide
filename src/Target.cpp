@@ -702,6 +702,7 @@ const std::map<std::string, Target::Feature> feature_name_map = {
     {"no_metadata", Target::NoMetadata},
     {"arm64e", Target::ARM64e},
     {"arm64e_x1", Target::ARM64eX1},
+    {"metal_v4", Target::MetalV4},
     // NOTE: When adding features to this map, be sure to update PyEnums.cpp as well.
 };
 

@@ -275,6 +275,7 @@ struct Target {
         NoMetadata = halide_target_feature_no_metadata,
         ARM64e = halide_target_feature_arm64e,
         ARM64eX1 = halide_target_feature_arm64e_x1,
+        MetalV4 = halide_target_feature_metal_v4,
         FeatureEnd = halide_target_feature_end
     };
     Target() = default;

@@ -14,8 +14,10 @@
 #include <map>
 
 /** \file Support extraction of NVIDIA tensor core (wmma) instructions, and
- * of the equivalent Metal simdgroup_matrix operations, which work the same way
- * but only on 8x8x8 tiles of floats or halves.
+ * of the equivalent Metal operations. Metal simdgroup_matrix works the same way
+ * but only on 8x8x8 tiles of floats or halves. Metal 4 tensor ops (the
+ * matmul2d op of MetalPerformancePrimitives, used with Target::MetalV4) work on
+ * much larger tiles of the same types.
  *
  * The wmma instructions are warp-level: the 32 lanes of a warp cooperate to
  * hold a tile of a matrix, and each instruction is executed by the warp as a
@@ -52,14 +54,30 @@ using std::vector;
 
 namespace {
 
-// The tile shapes the hardware supports, in the order we try them.
 struct Shape {
     int M, N, K;
 };
-const vector<Shape> &supported_shapes(DeviceAPI api) {
-    static const vector<Shape> cuda = {{16, 16, 16}, {32, 8, 16}, {8, 32, 16}};
-    static const vector<Shape> metal = {{8, 8, 8}};
-    return api == DeviceAPI::Metal ? metal : cuda;
+
+// The tile shapes the hardware supports with M * N outputs and a reduction of
+// size K, in the order we try them. Metal 4 tensor ops support any M and N that
+// are multiples of 8, at least one of which is a multiple of 16, and any K that
+// is a multiple of 16.
+vector<Shape> candidate_shapes(DeviceAPI api, bool metal_tensor_ops, int MN, int K) {
+    vector<Shape> shapes;
+    if (api == DeviceAPI::Metal) {
+        shapes.push_back({8, 8, 8});
+        if (metal_tensor_ops && K % 16 == 0) {
+            for (int M = 8; M <= MN; M += 8) {
+                const int N = MN / M;
+                if (MN % M == 0 && N % 8 == 0 && (M % 16 == 0 || N % 16 == 0)) {
+                    shapes.push_back({M, N, K});
+                }
+            }
+        }
+    } else {
+        shapes = {{16, 16, 16}, {32, 8, 16}, {8, 32, 16}};
+    }
+    return shapes;
 }
 
 // A matrix operand is stored either with its rows contiguous or its columns
@@ -269,7 +287,7 @@ struct MatmulInfo {
     vector<std::pair<string, Expr>> peeled_lets;
 };
 
-MatmulInfo analyze_matmul(const Store *op, DeviceAPI api) {
+MatmulInfo analyze_matmul(const Store *op, DeviceAPI api, bool metal_tensor_ops) {
     // We expect the pattern:
     //
     // out[idx] = reduce_add(widen(lhs[multiramp]) * widen(rhs[multiramp])) + out[idx]
@@ -369,8 +387,9 @@ MatmulInfo analyze_matmul(const Store *op, DeviceAPI api) {
 
     // Deduce which operand is which and what tile shape this is by trying each
     // supported shape and seeing which one the access patterns fit.
+    const vector<Shape> candidates = candidate_shapes(api, metal_tensor_ops, MN, K);
     const Shape *shape = nullptr;
-    for (const Shape &candidate : supported_shapes(api)) {
+    for (const Shape &candidate : candidates) {
         if (candidate.M * candidate.N != MN || candidate.K != K) {
             continue;
         }
@@ -393,12 +412,18 @@ MatmulInfo analyze_matmul(const Store *op, DeviceAPI api) {
     }
 
     if (!shape) {
-        return fail(api == DeviceAPI::Metal ?
-                        "the operands' access patterns do not describe an 8x8x8 matrix "
-                        "multiply supported by Metal simdgroup_matrix" :
+        return fail(api != DeviceAPI::Metal ?
                         "the operands' access patterns do not describe a matrix "
                         "multiply of a tile shape the tensor cores support (16x16x16, "
-                        "32x8x16, or 8x32x16)");
+                        "32x8x16, or 8x32x16)" :
+                    metal_tensor_ops ?
+                        "the operands' access patterns do not describe a matrix "
+                        "multiply of a tile shape Metal supports (8x8x8, or MxNxK "
+                        "with M and N multiples of 8, one of them a multiple of 16, "
+                        "and K a multiple of 16)" :
+                        "the operands' access patterns do not describe an 8x8x8 matrix "
+                        "multiply supported by Metal simdgroup_matrix (larger tiles "
+                        "need the metal_v4 target feature)");
     }
     info.shape = *shape;
     return info;
@@ -501,6 +526,9 @@ class ExtractWMMAOperations : public IRMutator {
     // device API of the innermost one.
     vector<string> gpu_loop_vars;
     DeviceAPI device_api = DeviceAPI::Host;
+
+    // Whether Metal 4 tensor ops are available.
+    bool metal_tensor_ops = false;
 
     Fragment *find_fragment(const string &name) {
         for (auto it = in_scope.rbegin(); it != in_scope.rend(); it++) {
@@ -807,7 +835,7 @@ class ExtractWMMAOperations : public IRMutator {
             return pass == 0 ? Stmt(op) : convert_to_fill(op, f);
         }
 
-        MatmulInfo info = analyze_matmul(op, f->api);
+        MatmulInfo info = analyze_matmul(op, f->api, metal_tensor_ops);
         if (pass == 0) {
             set_role(f, Role::Accumulator);
             set_shape(f, info.shape);
@@ -820,6 +848,10 @@ class ExtractWMMAOperations : public IRMutator {
     }
 
 public:
+    ExtractWMMAOperations(const Target &t)
+        : metal_tensor_ops(t.has_feature(Target::MetalV4)) {
+    }
+
     void next_pass() {
         pass = 1;
     }
@@ -827,14 +859,18 @@ public:
 
 }  // namespace
 
-Stmt extract_wmma_operations(const Stmt &s) {
-    ExtractWMMAOperations mutator;
+Stmt extract_wmma_operations(const Stmt &s, const Target &t) {
+    ExtractWMMAOperations mutator(t);
     // The first pass only looks. What it learns about a fragment from one use
     // of it is needed at all the others, including the ones it has already
     // walked past.
     mutator(s);
     mutator.next_pass();
     return mutator(s);
+}
+
+bool is_metal_tensor_op_shape(int M, int N, int K) {
+    return !(M == 8 && N == 8 && K == 8);
 }
 
 bool is_wmma_intrinsic(const Call *op) {

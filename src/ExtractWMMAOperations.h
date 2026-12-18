@@ -3,12 +3,13 @@
 
 /** \file
  * Defines the lowering pass that injects calls to the warp-level matrix
- * multiply-accumulate intrinsics that drive NVIDIA tensor cores and Metal
- * simdgroup matrices.
+ * multiply-accumulate intrinsics that drive NVIDIA tensor cores, Metal
+ * simdgroup matrices, and Metal 4 tensor ops.
  */
 
 #include "Expr.h"
 #include "MultiRamp.h"
+#include "Target.h"
 
 namespace Halide {
 namespace Internal {
@@ -18,8 +19,14 @@ struct Store;
 
 /** Rewrite matrix multiplies that accumulate into Tile memory as
  * calls to the wmma intrinsics understood by the PTX and Metal backends, and
- * wrap them in a loop over the 32 lanes of a warp or SIMD-group. */
-Stmt extract_wmma_operations(const Stmt &s);
+ * wrap them in a loop over the 32 lanes of a warp or SIMD-group. The target
+ * decides which tile shapes are available. */
+Stmt extract_wmma_operations(const Stmt &s, const Target &t);
+
+/** Whether a Metal matrix multiply of the given shape is done with a Metal 4
+ * tensor op, rather than with simdgroup_matrix. Only 8x8x8 multiplies use
+ * simdgroup_matrix. */
+bool is_metal_tensor_op_shape(int M, int N, int K);
 
 /** Whether a Call is one of the wmma intrinsics produced by the pass above. */
 bool is_wmma_intrinsic(const Call *op);
