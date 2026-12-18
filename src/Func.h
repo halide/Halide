@@ -2156,7 +2156,12 @@ public:
 
     /** Schedule for aarch64 SME Streaming Mode.
      * When a loop is marked with sme_streaming(), that loop including its inner loops
-     * are executed in Streaming mode. */
+     * are executed in Streaming mode. With the SME2 target feature, a
+     * matrix-multiply accumulator stored in MemoryType::Tile inside such a
+     * loop is held in the ZA array and updated with outer-product
+     * instructions. Those read a column of the left-hand matrix and a row of
+     * the right-hand one at a time, so they are fastest when the left-hand
+     * matrix is stored column-major and the right-hand one row-major. */
     Func &sme_streaming(const VarOrRVar &x = Var::outermost());
 
     /** Schedule a loop for execution on the host. This can be used inside an

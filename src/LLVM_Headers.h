@@ -51,6 +51,9 @@
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Intrinsics.h>
+#if defined(WITH_ARM) || defined(WITH_AARCH64)
+#include <llvm/IR/IntrinsicsAArch64.h>
+#endif
 #ifdef WITH_HEXAGON
 #include <llvm/IR/IntrinsicsHexagon.h>
 #endif

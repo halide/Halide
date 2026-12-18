@@ -111,6 +111,19 @@ static const std::map<std::string, uint64_t> arm32_sync_builtins = {
 
 #endif  // defined(__arm__)
 
+// Code that uses SME's ZA storage calls the SME ABI support routines from
+// compiler-rt, which only exist as a static library. Provide the ones
+// libHalide was linked with, under their Mach-O symbol names.
+#if defined(__APPLE__) && defined(__aarch64__)
+extern "C" void __arm_tpidr2_save();
+extern "C" void __arm_tpidr2_restore(void *);
+
+static const std::map<std::string, uint64_t> sme_abi_builtins = {
+    {"___arm_tpidr2_save", (uintptr_t)&__arm_tpidr2_save},
+    {"___arm_tpidr2_restore", (uintptr_t)&__arm_tpidr2_restore},
+};
+#endif
+
 #ifdef _WIN32
 void *get_symbol_address(const char *s) {
     return (void *)GetProcAddress(GetModuleHandle(nullptr), s);
@@ -522,6 +535,14 @@ void compile_module_impl(
     // On 32-bit targets, add libgcc builtins that dlsym can't find.
 #if defined(__GNUC__) && defined(__i386__)
     for (const auto &[sym_name, sym_addr] : i386_builtins) {
+        auto name = symbolStringPool->intern(sym_name);
+        if (!newSymbols.count(name)) {
+            newSymbols.insert({name, {llvm::orc::ExecutorAddr(sym_addr), JITSymbolFlags::Exported}});
+        }
+    }
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+    for (const auto &[sym_name, sym_addr] : sme_abi_builtins) {
         auto name = symbolStringPool->intern(sym_name);
         if (!newSymbols.count(name)) {
             newSymbols.insert({name, {llvm::orc::ExecutorAddr(sym_addr), JITSymbolFlags::Exported}});

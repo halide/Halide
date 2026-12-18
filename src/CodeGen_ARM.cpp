@@ -9,6 +9,7 @@
 #include "Debug.h"
 #include "DecomposeVectorShuffle.h"
 #include "DistributeShifts.h"
+#include "ExtractWMMAOperations.h"
 #include "FindIntrinsics.h"
 #include "IREquality.h"
 #include "IRMatch.h"
@@ -146,6 +147,8 @@ protected:
     void visit(const Max *) override;
     void visit(const Store *) override;
     void visit(const Load *) override;
+    void visit(const Allocate *) override;
+    void visit(const Free *) override;
     void visit(const Shuffle *) override;
     void visit(const Ramp *) override;
     void visit(const Call *) override;
@@ -233,6 +236,14 @@ protected:
     IntrinsicsMap intrinsics_streaming;
     IntrinsicsMap *effective_intrinsics;
     bool in_streaming = false;
+
+    /** The ZA tile holding each matrix multiply accumulator in Tile memory in
+     * SME streaming code. */
+    std::map<std::string, int> za_tiles;
+    bool codegen_za_store(const Store *);
+    void codegen_za_slices(llvm::Intrinsic::ID id, int tile, int slices,
+                           const std::string &name, Type t, const WMMAMatrixLayout &mem);
+    void codegen_za_mma(int tile, const Call *mma);
 };
 
 CodeGen_ARM::CodeGen_ARM(const Target &target)
@@ -1239,6 +1250,11 @@ void CodeGen_ARM::compile_func(const LoweredFunc &f,
 
         mutate_with(func.body, [&](auto *self, const Expr &e) {
             lanes_used.insert(e.type().lanes());
+            // The matrices a ZA tile is multiplied from are loaded in whole
+            // vectors, whatever shape their access patterns describe.
+            if (const Call *c = e.as<Call>(); c && is_wmma_intrinsic(c)) {
+                return e;
+            }
             return self->mutate_base(e);
         });
 
@@ -1586,7 +1602,173 @@ void CodeGen_ARM::visit(const Max *op) {
     CodeGen_CPU::visit(op);
 }
 
+void CodeGen_ARM::visit(const Allocate *op) {
+    if (op->memory_type != MemoryType::Tile || !target.has_feature(Target::SME2)) {
+        CodeGen_CPU::visit(op);
+        return;
+    }
+    user_assert(in_streaming)
+        << op->name << " is stored in Tile memory, but is not in SME streaming "
+        << "code. Tile memory on SME must be inside a loop scheduled with "
+        << "sme_streaming(), and streaming mode must not have been disabled by "
+        << "a vector width unsuited to the streaming vector length.\n";
+    // Each accumulator gets a ZA tile of its own. There are four of them for
+    // 32-bit elements.
+    const int tile = (int)za_tiles.size();
+    user_assert(tile < 4)
+        << "Too many matrix multiply accumulators are live at once in SME "
+        << "streaming code at " << op->name << ". There are four ZA tiles.\n";
+    function->addFnAttr("aarch64_new_za");
+    za_tiles[op->name] = tile;
+    codegen(op->body);
+    za_tiles.erase(op->name);
+}
+
+void CodeGen_ARM::visit(const Free *op) {
+    if (!za_tiles.count(op->name)) {
+        CodeGen_CPU::visit(op);
+    }
+}
+
+// Load or store each row or column of a ZA tile, depending on the intrinsic.
+void CodeGen_ARM::codegen_za_slices(llvm::Intrinsic::ID id, int tile, int slices,
+                                    const std::string &name, Type t,
+                                    const WMMAMatrixLayout &mem) {
+    llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(
+        module.get(), id, {llvm::PointerType::getUnqual(*context)});
+    Value *all_true = ConstantInt::getTrue(ScalableVectorType::get(i1_t, 4));
+    for (int i = 0; i < slices; i++) {
+        Value *ptr = codegen_buffer_pointer(name, t, simplify(mem.base + i * mem.stride));
+        builder->CreateCall(fn, {all_true, ptr, ConstantInt::get(i32_t, tile),
+                                 ConstantInt::get(i32_t, i)});
+    }
+}
+
+// Accumulate a matrix multiply into a ZA tile as a sequence of outer products,
+// each of a column of the left-hand side with a row of the right-hand side.
+// Outer products of narrower types reduce over a few adjacent columns and rows
+// at once, which come interleaved.
+void CodeGen_ARM::codegen_za_mma(int tile, const Call *mma) {
+    const int M = *as_const_int(mma->args[0]);
+    const int N = *as_const_int(mma->args[1]);
+    const int K = *as_const_int(mma->args[2]);
+    const Call *a = mma->args[5].as<Call>();
+    const Call *b = mma->args[6].as<Call>();
+    internal_assert(a && b) << "SME matrix multiply operands must come from memory: "
+                            << Expr(mma) << "\n";
+    int rows, cols;
+    WMMAMatrixLayout a_mem, b_mem;
+    const Load *a_matrix = wmma_matrix(a, &rows, &cols, &a_mem);
+    const Load *b_matrix = wmma_matrix(b, &rows, &cols, &b_mem);
+    const Type t = a_matrix->type.element_of();
+    const int step = 4 / t.bytes();
+
+    // The vector of entries k to k + step of each of the n rows of A or columns
+    // of B, with k varying fastest.
+    auto operand = [&](const Load *matrix, const WMMAMatrixLayout &mem, bool is_a,
+                       int n, int k) {
+        const bool k_dense = is_a == mem.row_major;
+        Expr k_stride = k_dense ? Expr(1) : mem.stride;
+        Expr n_stride = k_dense ? mem.stride : Expr(1);
+        vector<Expr> parts;
+        for (int i = 0; i < step; i++) {
+            Expr base = simplify(mem.base + (k + i) * k_stride);
+            parts.push_back(Load::make(t.with_lanes(n), matrix->name,
+                                       Ramp::make(base, n_stride, n), matrix->image,
+                                       matrix->param, const_true(n), ModulusRemainder(),
+                                       false));
+        }
+        Value *v = codegen(step == 1 ? parts[0] : Shuffle::make_interleave(parts));
+        llvm::Type *elem = t.is_bfloat() ? llvm::Type::getBFloatTy(*context) :
+                                           llvm_type_of(t);
+        llvm::Type *vec = ScalableVectorType::get(elem, 128 / t.bits());
+        if (t.is_bfloat()) {
+            v = convert_fixed_or_scalable_vector_type(
+                v, ScalableVectorType::get(i16_t, 128 / t.bits()));
+            return builder->CreateBitCast(v, vec);
+        }
+        return convert_fixed_or_scalable_vector_type(v, vec);
+    };
+
+    llvm::Intrinsic::ID id;
+    if (t == Float(32)) {
+        id = llvm::Intrinsic::aarch64_sme_mopa;
+    } else if (t.is_float()) {
+        id = llvm::Intrinsic::aarch64_sme_mopa_wide;
+    } else if (t.bits() == 8) {
+        id = t.is_int() ? llvm::Intrinsic::aarch64_sme_smopa_wide :
+                          llvm::Intrinsic::aarch64_sme_umopa_wide;
+    } else {
+        id = t.is_int() ? llvm::Intrinsic::aarch64_sme_smopa_za32 :
+                          llvm::Intrinsic::aarch64_sme_umopa_za32;
+    }
+    Value *all_true = ConstantInt::getTrue(ScalableVectorType::get(i1_t, 128 / t.bits()));
+    for (int k = 0; k < K; k += step) {
+        Value *zn = operand(a_matrix, a_mem, true, M, k);
+        Value *zm = operand(b_matrix, b_mem, false, N, k);
+        llvm::Function *fn =
+            llvm::Intrinsic::getOrInsertDeclaration(module.get(), id, {zn->getType()});
+        builder->CreateCall(fn, {ConstantInt::get(i32_t, tile), all_true, all_true, zn, zm});
+    }
+}
+
+// Stores to and from matrix multiply accumulators held in ZA tiles.
+bool CodeGen_ARM::codegen_za_store(const Store *op) {
+    if (za_tiles.empty()) {
+        return false;
+    }
+    if (auto it = za_tiles.find(op->name); it != za_tiles.end()) {
+        const int tile = it->second;
+        const Call *c = op->value.as<Call>();
+        if (is_const_zero(op->value)) {
+            // The 32-bit tile n is made of the 64-bit tiles n and n + 4.
+            llvm::Function *fn = llvm::Intrinsic::getOrInsertDeclaration(
+                module.get(), llvm::Intrinsic::aarch64_sme_zero);
+            builder->CreateCall(fn, {ConstantInt::get(i32_t, 0x11 << tile)});
+        } else if (c && c->is_intrinsic(Call::wmma_mma)) {
+            codegen_za_mma(tile, c);
+        } else {
+            internal_assert(c && c->is_intrinsic(Call::wmma_matrix_to_fragment_c))
+                << "Unexpected store to a ZA tile: " << Stmt(op) << "\n";
+            int rows, cols;
+            WMMAMatrixLayout mem;
+            const Load *matrix = wmma_matrix(c, &rows, &cols, &mem);
+            codegen_za_slices(mem.row_major ? llvm::Intrinsic::aarch64_sme_ld1w_horiz :
+                                              llvm::Intrinsic::aarch64_sme_ld1w_vert,
+                              tile, mem.row_major ? rows : cols, matrix->name,
+                              matrix->type.element_of(), mem);
+        }
+        return true;
+    }
+    if (!is_wmma_matrix_store(op)) {
+        return false;
+    }
+    Expr index;
+    const Call *c = peel_store_permutations(op, &index).as<Call>();
+    const Load *frag = c->args[3].as<Load>();
+    auto it = frag ? za_tiles.find(frag->name) : za_tiles.end();
+    if (it == za_tiles.end()) {
+        return false;
+    }
+    const int M = *as_const_int(c->args[0]);
+    const int N = *as_const_int(c->args[1]);
+    MultiRamp mr;
+    WMMAMatrixLayout mem;
+    internal_assert(is_multiramp(index, Scope<Expr>::empty_scope(), &mr) &&
+                    wmma_matrix_layout(mr, M, N, &mem))
+        << "Unexpected store of a ZA tile: " << Stmt(op) << "\n";
+    codegen_za_slices(mem.row_major ? llvm::Intrinsic::aarch64_sme_st1w_horiz :
+                                      llvm::Intrinsic::aarch64_sme_st1w_vert,
+                      it->second, mem.row_major ? M : N, op->name,
+                      op->value.type().element_of(), mem);
+    return true;
+}
+
 void CodeGen_ARM::visit(const Store *op) {
+    if (codegen_za_store(op)) {
+        return;
+    }
+
     // Predicated store
     const bool is_predicated_store = !is_const_one(op->predicate);
     if (is_predicated_store && target_vscale() == 0) {
