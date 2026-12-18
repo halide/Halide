@@ -21,7 +21,6 @@ tests(
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
     associativity.cpp
-    async_cpu_runtime.cpp
     async_device_copy.cpp
     async_require_fail.cpp
     atomics_gpu_8_bit.cpp
@@ -686,6 +685,7 @@ tests(
     assertion_failure_in_parallel_for.cpp
     async.cpp
     async_copy_chain.cpp
+    async_cpu_runtime.cpp
     async_deadlock.cpp
     async_order.cpp
     atomic_tuples.cpp
