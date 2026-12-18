@@ -1426,7 +1426,11 @@ void CodeGen_LLVM::instrument_module_for_tsan(llvm::Module &module) {
         }
     }
 
+#if LLVM_VERSION >= 240
     llvm::PassBuilder pb(module.getContext());
+#else
+    llvm::PassBuilder pb;
+#endif
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
     llvm::CGSCCAnalysisManager cgam;
