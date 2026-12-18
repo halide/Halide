@@ -1227,7 +1227,7 @@ int main(int argc, char **argv) {
         // sum over x in [0, 6) of d/dp: (0 + 1) + 2 * 2p + 2 * 3p^2 = 33 at p = 2.
         float gb = multiway_grad(true), gs = multiway_grad(false);
         if (std::abs(gb - 33.0f) > 1e-3f || std::abs(gb - gs) > 1e-3f) {
-            printf("multi-way branch adjoint is %f, select %f, expected 33\\n", gb, gs);
+            printf("multi-way branch adjoint is %f, select %f, expected 33\n", gb, gs);
             return 1;
         }
 
@@ -1259,7 +1259,8 @@ int main(int argc, char **argv) {
             float ab = param_cond_grad(true, mode), as = param_cond_grad(false, mode);
             if (std::abs(ab - want) > 1e-3f || std::abs(ab - as) > 1e-3f) {
                 printf("branch adjoint under a parameter condition (mode %d) is %f, "
-                       "select %f, expected %f\\n", mode, ab, as, want);
+                       "select %f, expected %f\n",
+                       mode, ab, as, want);
                 return 1;
             }
         }
