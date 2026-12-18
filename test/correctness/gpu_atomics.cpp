@@ -255,18 +255,28 @@ int test_shared_subexpressions(const Target &target) {
     Expr b = bin_of(r);
     Expr v = value_of<T>(r);
 
-    // The value depends on the bin, and the update is vectorized.
+    // The value depends on the bin, and the update is vectorized where supported.
+    const bool vectorize = get_default_device_api_for_target(target) != DeviceAPI::OpenCL;
     Func f;
     f(x) = cast<T>(0);
     f(b) += cast<T>(b);
     RVar ro, ri, rio, rii;
-    f.update()
-        .atomic()
-        .split(r, ro, ri, 80)
-        .split(ri, rio, rii, 4)
-        .gpu_blocks(ro)
-        .gpu_threads(rio)
-        .vectorize(rii);
+    if (vectorize) {
+        f.update()
+            .atomic()
+            .split(r, ro, ri, 80)
+            .split(ri, rio, rii, 4)
+            .gpu_blocks(ro)
+            .gpu_threads(rio)
+            .vectorize(rii);
+    } else {
+        // OpenCL atomic stores do not support vectorization.
+        f.update()
+            .atomic()
+            .split(r, ro, ri, 64)
+            .gpu_blocks(ro)
+            .gpu_threads(ri);
+    }
 
     // The operand of a min uses a value twice.
     Func g;
@@ -292,8 +302,8 @@ int test_shared_subexpressions(const Target &target) {
         Buffer<T> out_g = g.realize({hist_size}, target);
         for (int i = 0; i < hist_size; i++) {
             if (out_f(i) != ref_f[i]) {
-                printf("vectorized update of %s depending on the bin: out(%d) = %f instead of %f\n",
-                       type_name<T>().c_str(), i, (double)out_f(i), (double)ref_f[i]);
+                printf("%supdate of %s depending on the bin: out(%d) = %f instead of %f\n",
+                       vectorize ? "vectorized " : "", type_name<T>().c_str(), i, (double)out_f(i), (double)ref_f[i]);
                 return 1;
             }
             if (std::abs((double)out_g(i) - (double)ref_g[i]) > 1e-3 * std::max(1.0, std::abs((double)ref_g[i]))) {
@@ -325,8 +335,9 @@ int main(int argc, char **argv) {
         printf("[SKIP] No GPU target enabled.\n");
         return 0;
     }
-    if (!target.has_feature(Target::Vulkan)) {
-        printf("[SKIP] These atomic updates are only tested on Vulkan.\n");
+    DeviceAPI api = get_default_device_api_for_target(target);
+    if (api != DeviceAPI::CUDA && api != DeviceAPI::OpenCL && api != DeviceAPI::Vulkan) {
+        printf("[SKIP] These atomic updates are only tested on CUDA, OpenCL, and Vulkan.\n");
         return 0;
     }
 
@@ -336,12 +347,16 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (target.has_feature(Target::VulkanInt64)) {
+    const bool has_int64_atomics =
+        (api == DeviceAPI::CUDA) ||
+        (api == DeviceAPI::OpenCL && target.has_feature(Target::CLAtomics64)) ||
+        (api == DeviceAPI::Vulkan && target.has_feature(Target::VulkanInt64));
+    if (has_int64_atomics) {
         if (test_all<uint64_t>(target) ||
             test_all<int64_t>(target)) {
             return 1;
         }
-        if (target.has_feature(Target::VulkanFloat64) &&
+        if (target.supports_type(Float(64), api) &&
             test_all<double>(target)) {
             return 1;
         }

@@ -23,6 +23,7 @@ tests(
     associativity.cpp
     async_device_copy.cpp
     async_require_fail.cpp
+    atomics_cas_loop.cpp
     atomics_gpu_8_bit.cpp
     atomics_gpu_mutex.cpp
     atomics_self_reference.cpp
@@ -56,6 +57,7 @@ tests(
     bad_rvar_order.cpp
     bad_schedule.cpp
     bad_store_at.cpp
+    benchmark_environment.cpp
     bit_counting.cpp
     bits_known.cpp
     bitwise_ops.cpp
@@ -166,6 +168,7 @@ tests(
     deinterleave_lets.cpp
     deinterleave_vector.cpp
     deinterleave_vector_based_ramp.cpp
+    deinterleave_vector_reduce.cpp
     dense_multiramp_index.cpp
     device_buffer_copies_with_profile.cpp
     device_buffer_copy.cpp
@@ -267,8 +270,8 @@ tests(
     gpu_many_kernels.cpp
     gpu_max_registers.cpp
     gpu_metal_completion_handler_error_check.cpp
-    gpu_min_resident_blocks.cpp
     gpu_metal_large_scalar_args.cpp
+    gpu_min_resident_blocks.cpp
     gpu_mixed_dimensionality.cpp
     gpu_mixed_shared_mem_types.cpp
     gpu_multi_kernel.cpp
@@ -286,6 +289,7 @@ tests(
     gpu_register_stored_by_one_thread.cpp
     gpu_register_stored_by_one_warp.cpp
     gpu_reuse_shared_memory.cpp
+    gpu_shared_alloc_loop_liveness.cpp
     gpu_shared_vector_codegen.cpp
     gpu_specialize.cpp
     gpu_store_in_register_with_no_lanes_loop.cpp
@@ -294,6 +298,7 @@ tests(
     gpu_texture.cpp
     gpu_thread_barrier.cpp
     gpu_thread_extent_under_outer_split.cpp
+    gpu_tile_with_amx_host.cpp
     gpu_transpose.cpp
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
@@ -346,6 +351,7 @@ tests(
     intrinsics.cpp
     invalid_gpu_loop_nests.cpp
     inverse.cpp
+    ios_runtime_symbols.cpp
     ir_equality.cpp
     ir_printer.cpp
     irmatch.cpp
@@ -405,6 +411,7 @@ tests(
     narrow_predicates.cpp
     negative_split_factors.cpp
     nested_tail_strategies.cpp
+    nested_vectors_after_flattening.cpp
     newtons_method.cpp
     no_default_device.cpp
     no_metadata.cpp
@@ -553,6 +560,7 @@ tests(
     struct_nested_field_store.cpp
     struct_type.cpp
     struct_type_dot_product.cpp
+    struct_type_host_alignment.cpp
     struct_type_record_field_reads.cpp
     sve_codegen_predicated.cpp
     sve_codegen_reinterpret.cpp

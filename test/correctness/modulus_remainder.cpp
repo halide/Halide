@@ -34,6 +34,25 @@ int main(int argc, char **argv) {
     // Check overflow
     check((5045320 * x + 4) * (405713 * y + 3) * (8000123 * x + 4354), 1, 0);
 
+    // Moduli are non-negative and remainders are in [0, modulus).
+    ModulusRemainder n(-6, -7);
+    if (n.modulus != 6 || n.remainder != 5) {
+        std::cerr << "ModulusRemainder(-6, -7) = " << n.modulus << ", " << n.remainder << "\n";
+        exit(1);
+    }
+    n = ModulusRemainder(INT64_MIN, 5);
+    if (n.modulus != ((int64_t)1 << 62) || n.remainder != 5) {
+        std::cerr << "ModulusRemainder(INT64_MIN, 5) = " << n.modulus << ", " << n.remainder << "\n";
+        exit(1);
+    }
+
+    // x / INT64_MIN is zero or one.
+    n = ModulusRemainder(1, 0) / ModulusRemainder(0, INT64_MIN);
+    if (n.modulus != 1 || n.remainder != 0) {
+        std::cerr << "x / INT64_MIN = " << n.modulus << ", " << n.remainder << "\n";
+        exit(1);
+    }
+
     printf("Success!\n");
     return 0;
 }
