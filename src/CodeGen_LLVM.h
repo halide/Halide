@@ -76,6 +76,9 @@ public:
     /** Tell the code generator which LLVM context to use. */
     void set_context(llvm::LLVMContext &context);
 
+    /** Populate Halide target option metadata flags on an LLVM module. */
+    void apply_target_options(llvm::Module &m) const;
+
     /** Initialize internal llvm state for the enabled targets. */
     static void initialize_llvm();
 
@@ -139,6 +142,10 @@ protected:
 
     /** What's the natural vector bit-width to use for loads, stores, etc. */
     virtual int native_vector_bits() const = 0;
+
+    /** The alignment in bytes of the pointer to an external buffer's data
+     * that the generated code receives. */
+    virtual int external_buffer_alignment(const Parameter &p) const;
 
     /** Used to decide whether to break a vector up into multiple smaller
      * operations. This is the largest size the architecture supports. */
@@ -590,6 +597,15 @@ protected:
 
     /** Emit atomic store instructions? */
     bool emit_atomic_stores = false;
+
+    /** Active compare-and-swap target while codegenning the RHS of a CAS loop.
+     *  Loads from `buffer` reuse `cmp` rather than reloading from memory. */
+    struct ActiveCAS {
+        std::string buffer;
+        Expr index;
+        llvm::Value *cmp = nullptr;
+    };
+    ActiveCAS active_cas;
 
     /** Can we call this operation with float16 type?
         This is used to avoid "emulated" equivalent code-gen in case target has FP16 feature **/

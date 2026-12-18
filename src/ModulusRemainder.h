@@ -34,8 +34,22 @@ class Scope;
 
 struct ModulusRemainder {
     ModulusRemainder() = default;
+
+    /** Construct a ModulusRemainder, normalizing it so that the modulus is
+     * non-negative, and the remainder is in [0, modulus) if the modulus is
+     * non-zero. 2^63 can't be represented as an int64_t, so a modulus of
+     * INT64_MIN is weakened to 2^62. */
     ModulusRemainder(int64_t m, int64_t r)
         : modulus(m), remainder(r) {
+        if (modulus < 0) {
+            modulus = (modulus == INT64_MIN) ? ((int64_t)1 << 62) : -modulus;
+        }
+        if (modulus > 0) {
+            remainder %= modulus;
+            if (remainder < 0) {
+                remainder += modulus;
+            }
+        }
     }
 
     int64_t modulus = 1, remainder = 0;

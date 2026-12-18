@@ -32,7 +32,17 @@ public:
     }
 
 private:
+    using IRMutator::mutate;
     using IRMutator::visit;
+
+    // Once we stop collecting, leave everything else untouched.
+    Expr mutate(const Expr &e) override {
+        return collecting ? IRMutator::mutate(e) : e;
+    }
+
+    Stmt mutate(const Stmt &s) override {
+        return collecting ? IRMutator::mutate(s) : s;
+    }
 
     // Don't enter any inner constructs for which it's not safe to pull out stores.
     Stmt visit(const For *op) override {
@@ -63,10 +73,6 @@ private:
     std::vector<std::pair<std::string, Expr>> potential_lets;
 
     Expr visit(const Load *op) override {
-        if (!collecting) {
-            return op;
-        }
-
         // If we hit a load from the buffer we're trying to collect
         // stores for, stop collecting to avoid reordering loads and
         // stores from the same buffer.
@@ -79,22 +85,15 @@ private:
     }
 
     Stmt visit(const Store *op) override {
-        if (!collecting) {
-            return op;
-        }
-
-        // By default, do nothing.
-        Stmt stmt = op;
-
         if (stores.size() >= (size_t)max_stores) {
             // Already have enough stores.
             collecting = false;
-            return stmt;
+            return op;
         }
 
         // Make sure this Store doesn't do anything that causes us to
         // stop collecting.
-        stmt = IRMutator::visit(op);
+        Stmt stmt = IRMutator::visit(op);
         if (!collecting) {
             return stmt;
         }
@@ -115,13 +114,12 @@ private:
 
         // This store is good, collect it and replace with a no-op.
         stores.emplace_back(op);
-        stmt = Evaluate::make(0);
 
         // Because we collected this store, we need to save the
         // potential lets since the last collected store.
         let_stmts.insert(let_stmts.end(), potential_lets.begin(), potential_lets.end());
         potential_lets.clear();
-        return stmt;
+        return Evaluate::make(0);
     }
 
     Expr visit(const Call *op) override {
@@ -135,40 +133,22 @@ private:
     }
 
     Stmt visit(const LetStmt *op) override {
-        if (!collecting) {
-            return op;
-        }
-
-        // Walk inside the let chain
-        Stmt stmt = IRMutator::visit(op);
-
-        // If we're still collecting, we need to save the entire let chain as potential lets.
-        if (collecting) {
-            peel_lets(op, &potential_lets);
-        }
-        return stmt;
-    }
-
-    Stmt visit(const Block *op) override {
-        if (!collecting) {
-            return op;
-        }
-
-        Stmt first = mutate(op->first);
-        Stmt rest = op->rest;
-        // We might have decided to stop collecting during mutation of first.
-        if (collecting) {
-            rest = mutate(rest);
-        }
-        return Block::make(first, rest);
+        potential_lets.emplace_back(op->name, op->value);
+        return IRMutator::visit(op);
     }
 };
 
 Stmt collect_strided_stores(const Stmt &stmt, const std::string &name, int stride, int max_stores,
-                            std::vector<std::pair<std::string, Expr>> lets,
+                            std::vector<std::pair<std::string, Expr>> &lets,
                             std::vector<Stmt> &stores) {
 
     return StoreCollector(name, stride, max_stores, lets, stores)(stmt);
+}
+
+// The name of the let holding every lane_stride'th lane of the vector let
+// 'name', starting at starting_lane.
+std::string split_let_name(const std::string &name, int starting_lane, int lane_stride) {
+    return name + ".lanes_" + std::to_string(starting_lane) + "_of_" + std::to_string(lane_stride);
 }
 
 class Deinterleaver : public IRGraphMutator {
@@ -185,10 +165,20 @@ private:
     int lane_stride;
     int new_lanes;
 
-    // lets for which we have even and odd lane specializations
+    // Vector lets which also have split versions named by split_let_name
     const Scope<> &external_lets;
 
+    using IRGraphMutator::mutate;
     using IRMutator::visit;
+
+    Expr mutate(const Expr &e) override {
+        // Scalars are the same in every lane.
+        if (e.type().is_scalar()) {
+            return e;
+        } else {
+            return IRGraphMutator::mutate(e);
+        }
+    }
 
     Expr visit(const VectorReduce *op) override {
         std::vector<int> input_lanes;
@@ -204,18 +194,9 @@ private:
 
     Expr visit(const Broadcast *op) override {
         if (new_lanes == 1) {
-            if (op->value.type().lanes() == 1) {
-                return op->value;
-            } else {
-                int old_starting_lane = starting_lane;
-                int old_lane_stride = lane_stride;
-                starting_lane = starting_lane % op->value.type().lanes();
-                lane_stride = op->value.type().lanes();
-                Expr e = mutate(op->value);
-                starting_lane = old_starting_lane;
-                lane_stride = old_lane_stride;
-                return e;
-            }
+            ScopedValue<int> old_starting_lane(starting_lane, starting_lane % op->value.type().lanes());
+            ScopedValue<int> old_lane_stride(lane_stride, op->value.type().lanes());
+            return mutate(op->value);
         }
         if (op->value.type().lanes() > 1) {
             // There is probably a more efficient way to do this.
@@ -226,121 +207,71 @@ private:
     }
 
     Expr visit(const Load *op) override {
-        if (op->type.is_scalar()) {
-            return op;
-        } else {
-            Type t = op->type.with_lanes(new_lanes);
-            ModulusRemainder align = op->alignment;
-            // The alignment of a Load refers to the alignment of the first
-            // lane, so we can preserve the existing alignment metadata if the
-            // deinterleave is asking for any subset of lanes that includes the
-            // first. Otherwise we just drop it. We could check if the index is
-            // a ramp with constant stride or some other special case, but if
-            // that's the case, the simplifier is very good at figuring out the
-            // alignment, and it has access to context (e.g. the alignment of
-            // enclosing lets) that we do not have here.
-            if (starting_lane != 0) {
-                align = ModulusRemainder();
-            }
-            return Load::make(t, op->name, mutate(op->index), op->image, op->param, mutate(op->predicate), align, op->is_streaming);
+        Type t = op->type.with_lanes(new_lanes);
+        ModulusRemainder align = op->alignment;
+        // The alignment of a Load refers to the alignment of the first
+        // lane, so we can preserve the existing alignment metadata if the
+        // deinterleave is asking for any subset of lanes that includes the
+        // first. Otherwise we just drop it. We could check if the index is
+        // a ramp with constant stride or some other special case, but if
+        // that's the case, the simplifier is very good at figuring out the
+        // alignment, and it has access to context (e.g. the alignment of
+        // enclosing lets) that we do not have here.
+        if (starting_lane != 0) {
+            align = ModulusRemainder();
         }
+        return Load::make(t, op->name, mutate(op->index), op->image, op->param, mutate(op->predicate), align, op->is_streaming);
     }
 
     Expr visit(const Ramp *op) override {
         int base_lanes = op->base.type().lanes();
-        if (base_lanes > 1) {
-            if (new_lanes == 1) {
-                int index = starting_lane / base_lanes;
-                Expr expr = simplify(op->base + cast(op->base.type(), index) * op->stride);
-                ScopedValue<int> old_starting_lane(starting_lane, starting_lane % base_lanes);
-                ScopedValue<int> old_lane_stride(lane_stride, base_lanes);
-                expr = mutate(expr);
-                return expr;
-            } else if (base_lanes == lane_stride &&
-                       starting_lane < base_lanes) {
-                // Base class mutator actually works fine in this
-                // case, but we only want one lane from the base and
-                // one lane from the stride.
-                ScopedValue<int> old_new_lanes(new_lanes, 1);
-                return IRMutator::visit(op);
-            } else {
-                // There is probably a more efficient way to this by
-                // generalizing the two cases above.
-                return mutate(flatten_nested_ramps(op));
-            }
+        if (new_lanes == 1) {
+            int index = starting_lane / base_lanes;
+            Expr expr = simplify(op->base + cast(op->base.type(), index) * op->stride);
+            ScopedValue<int> old_starting_lane(starting_lane, starting_lane % base_lanes);
+            ScopedValue<int> old_lane_stride(lane_stride, base_lanes);
+            return mutate(expr);
+        } else if (base_lanes == 1) {
+            Expr base = simplify(op->base + cast(op->base.type(), starting_lane) * op->stride);
+            return Ramp::make(base, simplify(op->stride * lane_stride), new_lanes);
+        } else if (base_lanes == lane_stride &&
+                   starting_lane < base_lanes) {
+            // Base class mutator actually works fine in this
+            // case, but we only want one lane from the base and
+            // one lane from the stride.
+            ScopedValue<int> old_new_lanes(new_lanes, 1);
+            return IRMutator::visit(op);
+        } else {
+            // There is probably a more efficient way to this by
+            // generalizing the cases above.
+            return mutate(flatten_nested_ramps(op));
         }
-        Expr expr = simplify(op->base + cast(op->base.type(), starting_lane) * op->stride);
-        internal_assert(expr.type() == op->base.type());
-        if (new_lanes > 1) {
-            expr = Ramp::make(expr, simplify(op->stride * lane_stride), new_lanes);
-        }
-        return expr;
-    }
-
-    Expr give_up_and_shuffle(const Expr &e) {
-        // Uh-oh, we don't know how to deinterleave this vector expression
-        // Make llvm do it
-        std::vector<int> indices;
-        indices.reserve(new_lanes);
-        for (int i = 0; i < new_lanes; i++) {
-            indices.push_back(starting_lane + lane_stride * i);
-        }
-        return Shuffle::make({e}, indices);
     }
 
     Expr visit(const Variable *op) override {
-        if (op->type.is_scalar()) {
-            return op;
-        } else {
-
-            // The lets below are defined by the mutator further down, which
-            // splits a vector let into exactly two halves or exactly three
-            // thirds. A partial extract doesn't correspond to any of them.
-            if (new_lanes * lane_stride != op->type.lanes()) {
-                return give_up_and_shuffle(op);
-            }
-
+        // The Interleaver below defines each vector let's even and odd
+        // lanes, and its lanes split three ways. A partial extract
+        // doesn't correspond to any of them.
+        if (external_lets.contains(op->name) &&
+            (lane_stride == 2 || lane_stride == 3) &&
+            new_lanes * lane_stride == op->type.lanes()) {
             Type t = op->type.with_lanes(new_lanes);
-            if (external_lets.contains(op->name) &&
-                starting_lane == 0 &&
-                lane_stride == 2) {
-                return Variable::make(t, op->name + ".even_lanes", op->image, op->param, op->reduction_domain);
-            } else if (external_lets.contains(op->name) &&
-                       starting_lane == 1 &&
-                       lane_stride == 2) {
-                return Variable::make(t, op->name + ".odd_lanes", op->image, op->param, op->reduction_domain);
-            } else if (external_lets.contains(op->name) &&
-                       starting_lane == 0 &&
-                       lane_stride == 3) {
-                return Variable::make(t, op->name + ".lanes_0_of_3", op->image, op->param, op->reduction_domain);
-            } else if (external_lets.contains(op->name) &&
-                       starting_lane == 1 &&
-                       lane_stride == 3) {
-                return Variable::make(t, op->name + ".lanes_1_of_3", op->image, op->param, op->reduction_domain);
-            } else if (external_lets.contains(op->name) &&
-                       starting_lane == 2 &&
-                       lane_stride == 3) {
-                return Variable::make(t, op->name + ".lanes_2_of_3", op->image, op->param, op->reduction_domain);
-            } else {
-                return give_up_and_shuffle(op);
-            }
+            return Variable::make(t, split_let_name(op->name, starting_lane, lane_stride),
+                                  op->image, op->param, op->reduction_domain);
+        } else {
+            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
         }
     }
 
     Expr visit(const Cast *op) override {
-        if (op->type.is_scalar()) {
-            return op;
-        } else {
-            Type t = op->type.with_lanes(new_lanes);
-            return Cast::make(t, mutate(op->value));
-        }
+        Type t = op->type.with_lanes(new_lanes);
+        return Cast::make(t, mutate(op->value));
     }
 
     Expr visit(const Reinterpret *op) override {
-        if (op->type.is_scalar()) {
-            return op;
-        } else if (op->type.bits() != op->value.type().bits()) {
-            return give_up_and_shuffle(op);
+        if (op->type.bits() != op->value.type().bits()) {
+            // The lanes of the value don't line up with ours.
+            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
         } else {
             Type t = op->type.with_lanes(new_lanes);
             return Reinterpret::make(t, mutate(op->value));
@@ -348,37 +279,26 @@ private:
     }
 
     Expr visit(const Call *op) override {
+        // Vector calls are always parallel across the lanes, so we
+        // can just deinterleave the args.
+
+        // Beware of intrinsics for which this is not true!
         Type t = op->type.with_lanes(new_lanes);
-
-        // Don't mutate scalars
-        if (op->type.is_scalar()) {
-            return op;
-        } else {
-
-            // Vector calls are always parallel across the lanes, so we
-            // can just deinterleave the args.
-
-            // Beware of intrinsics for which this is not true!
-            auto args = mutate(op->args);
-            return Call::make(t, op->name, args, op->call_type,
-                              op->func, op->value_index, op->image, op->param);
-        }
+        auto args = mutate(op->args);
+        return Call::make(t, op->name, args, op->call_type,
+                          op->func, op->value_index, op->image, op->param);
     }
 
     Expr visit(const Shuffle *op) override {
-        if (op->is_interleave()) {
-            // Special case where we can discard some of the vector arguments entirely.
+        if (op->is_interleave() && op->vectors.size() % lane_stride == 0) {
+            // Special case where we can discard some of the vector arguments
+            // entirely by picking up every lane-stride vector.
             internal_assert(starting_lane >= 0 && starting_lane < lane_stride);
-            if ((int)op->vectors.size() == lane_stride) {
-                return op->vectors[starting_lane];
-            } else if ((int)op->vectors.size() % lane_stride == 0) {
-                // Pick up every lane-stride vector.
-                std::vector<Expr> new_vectors(op->vectors.size() / lane_stride);
-                for (size_t i = 0; i < new_vectors.size(); i++) {
-                    new_vectors[i] = op->vectors[i * lane_stride + starting_lane];
-                }
-                return Shuffle::make_interleave(new_vectors);
+            std::vector<Expr> new_vectors(op->vectors.size() / lane_stride);
+            for (size_t i = 0; i < new_vectors.size(); i++) {
+                new_vectors[i] = op->vectors[i * lane_stride + starting_lane];
             }
+            return Shuffle::make_interleave(new_vectors);
         }
 
         // Keep the same set of vectors and extract every nth numeric
@@ -414,38 +334,20 @@ Expr deinterleave(Expr e, int starting_lane, int lane_stride, int new_lanes, con
     return e;
 }
 
-Expr extract_odd_lanes(const Expr &e, const Scope<> &lets) {
-    internal_assert(e.type().lanes() % 2 == 0);
-    return deinterleave(e, 1, 2, e.type().lanes() / 2, lets);
-}
-
-Expr extract_even_lanes(const Expr &e, const Scope<> &lets) {
-    internal_assert(e.type().lanes() % 2 == 0);
-    return deinterleave(e, 0, 2, (e.type().lanes() + 1) / 2, lets);
-}
-
-Expr extract_mod3_lanes(const Expr &e, int lane, const Scope<> &lets) {
-    internal_assert(e.type().lanes() % 3 == 0);
-    return deinterleave(e, lane, 3, (e.type().lanes() + 2) / 3, lets);
-}
-
 }  // namespace
 
 Expr extract_even_lanes(const Expr &e) {
     internal_assert(e.type().lanes() % 2 == 0);
-    Scope<> lets;
-    return extract_even_lanes(e, lets);
+    return deinterleave(e, 0, 2, e.type().lanes() / 2, Scope<>());
 }
 
 Expr extract_odd_lanes(const Expr &e) {
     internal_assert(e.type().lanes() % 2 == 0);
-    Scope<> lets;
-    return extract_odd_lanes(e, lets);
+    return deinterleave(e, 1, 2, e.type().lanes() / 2, Scope<>());
 }
 
 Expr extract_lane(const Expr &e, int lane) {
-    Scope<> lets;
-    return deinterleave(e, lane, e.type().lanes(), 1, lets);
+    return deinterleave(e, lane, e.type().lanes(), 1, Scope<>());
 }
 
 namespace {
@@ -460,9 +362,9 @@ class Interleaver : public IRMutator {
 
     Expr deinterleave_expr(const Expr &e) {
         std::vector<Expr> exprs;
+        exprs.reserve(num_lanes);
         for (int i = 0; i < num_lanes; i++) {
-            Scope<> lets;
-            exprs.emplace_back(deinterleave(e, i, num_lanes, e.type().lanes() / num_lanes, lets));
+            exprs.emplace_back(deinterleave(e, i, num_lanes, e.type().lanes() / num_lanes, Scope<>()));
         }
         return Shuffle::make_interleave(exprs);
     }
@@ -495,16 +397,16 @@ class Interleaver : public IRMutator {
 
             result = frame.op->with(value, result);
 
-            // For vector lets, we may additionally need a let defining the even and odd lanes only
-            if (value.type().is_vector()) {
-                if (value.type().lanes() % 2 == 0) {
-                    result = LetOrLetStmt::make(frame.op->name + ".even_lanes", extract_even_lanes(value, vector_lets), result);
-                    result = LetOrLetStmt::make(frame.op->name + ".odd_lanes", extract_odd_lanes(value, vector_lets), result);
-                }
-                if (value.type().lanes() % 3 == 0) {
-                    result = LetOrLetStmt::make(frame.op->name + ".lanes_0_of_3", extract_mod3_lanes(value, 0, vector_lets), result);
-                    result = LetOrLetStmt::make(frame.op->name + ".lanes_1_of_3", extract_mod3_lanes(value, 1, vector_lets), result);
-                    result = LetOrLetStmt::make(frame.op->name + ".lanes_2_of_3", extract_mod3_lanes(value, 2, vector_lets), result);
+            // For vector lets, we may additionally need lets defining the even
+            // and odd lanes, and the lanes split three ways.
+            int lanes = value.type().lanes();
+            for (int stride : {2, 3}) {
+                if (lanes > 1 && lanes % stride == 0) {
+                    for (int i = 0; i < stride; i++) {
+                        result = LetOrLetStmt::make(split_let_name(frame.op->name, i, stride),
+                                                    deinterleave(value, i, stride, lanes / stride, vector_lets),
+                                                    result);
+                    }
                 }
             }
         }
@@ -593,8 +495,8 @@ class Interleaver : public IRMutator {
     }
 
     Expr visit(const Load *op) override {
-        bool old_should_deinterleave = should_deinterleave;
-        int old_num_lanes = num_lanes;
+        ScopedValue<bool> old_should_deinterleave(should_deinterleave);
+        ScopedValue<int> old_num_lanes(num_lanes);
 
         should_deinterleave = false;
         Expr idx = mutate(op->index);
@@ -604,26 +506,21 @@ class Interleaver : public IRMutator {
         Expr predicate = mutate(op->predicate);
         bool should_deinterleave_predicate = should_deinterleave;
 
-        Expr expr;
         if (should_deinterleave_idx && (should_deinterleave_predicate || is_const_one(predicate))) {
             // If we want to deinterleave both the index and predicate
             // (or the predicate is one), then deinterleave the
             // resulting load.
-            expr = deinterleave_expr(op->with(idx, predicate, op->alignment));
-        } else {
-            // Otherwise deinterleave whichever child wants it prior to the
-            // load, leaving the load itself interleaved.
-            if (should_deinterleave_idx) {
-                idx = deinterleave_expr(idx);
-            } else if (should_deinterleave_predicate) {
-                predicate = deinterleave_expr(predicate);
-            }
-            expr = op->with(idx, predicate, op->alignment);
+            return deinterleave_expr(op->with(idx, predicate, op->alignment));
         }
 
-        should_deinterleave = old_should_deinterleave;
-        num_lanes = old_num_lanes;
-        return expr;
+        // Otherwise deinterleave whichever child wants it prior to the
+        // load, leaving the load itself interleaved.
+        if (should_deinterleave_idx) {
+            idx = deinterleave_expr(idx);
+        } else if (should_deinterleave_predicate) {
+            predicate = deinterleave_expr(predicate);
+        }
+        return op->with(idx, predicate, op->alignment);
     }
 
     Scope<MemoryType> allocation_scope;
@@ -639,8 +536,8 @@ class Interleaver : public IRMutator {
             return op;
         }
 
-        bool old_should_deinterleave = should_deinterleave;
-        int old_num_lanes = num_lanes;
+        ScopedValue<bool> old_should_deinterleave(should_deinterleave);
+        ScopedValue<int> old_num_lanes(num_lanes);
 
         should_deinterleave = false;
         Expr idx = mutate(op->index);
@@ -660,12 +557,7 @@ class Interleaver : public IRMutator {
             predicate = deinterleave_expr(predicate);
         }
 
-        Stmt stmt = op->with(value, idx, predicate, op->alignment);
-
-        should_deinterleave = old_should_deinterleave;
-        num_lanes = old_num_lanes;
-
-        return stmt;
+        return op->with(value, idx, predicate, op->alignment);
     }
 
     HALIDE_NEVER_INLINE Stmt gather_stores(const Block *op) {
@@ -700,21 +592,20 @@ class Interleaver : public IRMutator {
 
         const int64_t stride = *optional_stride;
         const int lanes = r0->lanes;
-        const int64_t expected_stores = stride;
 
         // Collect the rest of the stores.
         std::vector<Stmt> stores;
         stores.emplace_back(store);
         Stmt rest = collect_strided_stores(op->rest, store->name,
-                                           stride, expected_stores,
+                                           stride, stride,
                                            let_stmts, stores);
 
         // Check the store collector didn't collect too many
         // stores (that would be a bug).
-        internal_assert(stores.size() <= (size_t)expected_stores);
+        internal_assert(stores.size() <= (size_t)stride);
 
         // Not enough stores collected.
-        if (stores.size() != (size_t)expected_stores) {
+        if (stores.size() != (size_t)stride) {
             return Stmt();
         }
 
@@ -725,7 +616,6 @@ class Interleaver : public IRMutator {
             return Stmt();
         }
 
-        Type t = store->value.type();
         Expr base;
         std::vector<Expr> args(stores.size());
         std::vector<Expr> predicates(stores.size());
@@ -733,9 +623,6 @@ class Interleaver : public IRMutator {
         int64_t min_offset = 0;
         std::vector<int64_t> offsets(stores.size());
 
-        std::string load_name;
-        Buffer<> load_image;
-        Parameter load_param;
         for (size_t i = 0; i < stores.size(); ++i) {
             const Ramp *ri = stores[i].as<Store>()->index.as<Ramp>();
             internal_assert(ri);
@@ -781,14 +668,24 @@ class Interleaver : public IRMutator {
         internal_assert(base.defined());
 
         // Generate a single interleaving store.
-        t = t.with_lanes(lanes * stores.size());
-        Expr index = Ramp::make(base, make_one(base.type()), t.lanes());
+        Expr index = Ramp::make(base, make_one(base.type()), lanes * stride);
         Expr value = Shuffle::make_interleave(args);
         Expr predicate = Shuffle::make_interleave(predicates);
         Stmt new_store = store->with(value, index, predicate, ModulusRemainder());
 
-        // Rewrap the let statements we pulled off.
-        new_store = rewrap_all_lets(new_store, let_stmts);
+        // Rewrap the let statements we pulled off. Stores from unrolled code
+        // may each be wrapped in their own copy of the same let.
+        std::vector<std::pair<std::string, Expr>> unique_lets;
+        for (const auto &let : let_stmts) {
+            auto it = std::find_if(unique_lets.begin(), unique_lets.end(),
+                                   [&](const auto &l) { return l.first == let.first; });
+            if (it == unique_lets.end()) {
+                unique_lets.push_back(let);
+            } else if (!equal(it->second, let.second)) {
+                return Stmt();
+            }
+        }
+        new_store = rewrap_all_lets(new_store, unique_lets);
 
         // Continue recursively into the stuff that
         // collect_strided_stores didn't collect.
@@ -803,18 +700,9 @@ class Interleaver : public IRMutator {
         if (s.defined()) {
             return s;
         } else {
-            Stmt first = mutate(op->first);
-            Stmt rest = mutate(op->rest);
-            if (first.same_as(op->first) && rest.same_as(op->rest)) {
-                return op;
-            } else {
-                return Block::make(first, rest);
-            }
+            return IRMutator::visit(op);
         }
     }
-
-public:
-    Interleaver() = default;
 };
 
 }  // namespace

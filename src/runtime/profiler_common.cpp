@@ -1452,6 +1452,11 @@ WEAK void halide_profiler_report_unlocked(void *user_context, halide_profiler_st
             }
         }
 
+        // Scratch for emit_name below: the ancestors of the Func being
+        // named, outermost first. A Func's depth is bounded by the number of
+        // entries in the pipeline.
+        int *lineage = (int *)__builtin_alloca(p->num_funcs * sizeof(int));
+
         // Func name slot, including a tree-art indent. One column per
         // tree level: │ continues an ancestor's subtree; ├/└ are this
         // row's connector. Glyphs and ANSI escapes contribute zero
@@ -1462,7 +1467,6 @@ WEAK void halide_profiler_report_unlocked(void *user_context, halide_profiler_st
             int idx = (int)(fs - p->funcs);
             int depth = func_depth[idx];
             if (depth > 0) {
-                int lineage[64];
                 int j = idx;
                 for (int k = depth; k > 0; k--) {
                     lineage[k - 1] = j;

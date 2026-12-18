@@ -45,7 +45,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@v7
       - uses: ilammy/msvc-dev-cmd@v1
-      - uses: lukka/get-cmake@v4.4.2
+      - uses: lukka/get-cmake@v4.5.1
         with:
           cmakeVersion: "~3.28.0"
 
@@ -80,7 +80,7 @@ jobs:
       #- uses: mxschmitt/action-tmate@v3
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3.1
+        uses: pypa/cibuildwheel@v4.3.5
         with:
           package-dir: python_bindings/halide-bin
         env:
@@ -143,7 +143,7 @@ jobs:
           fetch-tags: true
 
       - uses: ilammy/msvc-dev-cmd@v1
-      - uses: lukka/get-cmake@v4.4.2
+      - uses: lukka/get-cmake@v4.5.1
         with:
           cmakeVersion: "~3.28.0"
 
@@ -179,7 +179,7 @@ jobs:
       #- uses: mxschmitt/action-tmate@v3
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3.1
+        uses: pypa/cibuildwheel@v4.3.5
         with:
           package-dir: python_bindings/halide
         env:
@@ -268,7 +268,7 @@ jobs:
           fetch-tags: true
 
       - uses: ilammy/msvc-dev-cmd@v1
-      - uses: lukka/get-cmake@v4.4.2
+      - uses: lukka/get-cmake@v4.5.1
         with:
           cmakeVersion: "~3.28.0"
 
@@ -291,7 +291,7 @@ jobs:
       ########################################################################
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3.1
+        uses: pypa/cibuildwheel@v4.3.5
         with:
           package-dir: python_bindings/halide-runtime
         env:

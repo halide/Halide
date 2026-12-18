@@ -219,6 +219,41 @@ add_test(
         --test-command ${CMAKE_CTEST_COMMAND} --output-on-failure
 )
 
+if (APPLE)
+    set(aot_deploy_dir "${CMAKE_CURRENT_BINARY_DIR}/aot-deployment-target")
+    add_test(
+        NAME aot_apple_deployment_target
+        COMMAND
+            ${CMAKE_CTEST_COMMAND}
+            --build-and-test "${CMAKE_CURRENT_LIST_DIR}/aot" "${aot_deploy_dir}"
+            --build-generator Ninja
+            --build-options -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER} -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=12.3
+            --test-command ${CMAKE_CTEST_COMMAND} --output-on-failure
+    )
+    set_tests_properties(
+        aot_apple_deployment_target
+        PROPERTIES
+        FIXTURES_SETUP aot_apple_deployment_target
+    )
+
+    if (Halide_OTOOL_EXECUTABLE)
+        foreach (obj IN ITEMS add.o add.runtime.o)
+            string(MAKE_C_IDENTIFIER "aot_apple_deployment_target_check_${obj}" check_test_name)
+            add_test(
+                NAME "${check_test_name}"
+                COMMAND "${Halide_OTOOL_EXECUTABLE}" -l "${aot_deploy_dir}/${obj}"
+            )
+            set_tests_properties(
+                "${check_test_name}"
+                PROPERTIES
+                FIXTURES_REQUIRED aot_apple_deployment_target
+                PASS_REGULAR_EXPRESSION "minos 12\\.3"
+            )
+        endforeach ()
+    endif ()
+endif ()
+
 ##
 # Generator compile cache (HL_CACHE_DIR) tests
 #

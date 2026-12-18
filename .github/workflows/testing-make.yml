@@ -19,6 +19,7 @@ on:
       - "doc/**"
       - "packaging/**"
       - "python_bindings/**"
+      - "tools/halidoscope/**"
 
       - "pyproject.toml"
       - "uv.lock"

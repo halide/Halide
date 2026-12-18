@@ -57,6 +57,10 @@ following are guaranteed to produce identical outputs:
   excluded so that computing a cache key never requires running a (potentially
   expensive) autoscheduler.
 - **The value of `HL_LLVM_ARGS`**, since it passes options directly to LLVM.
+- **The value of `IPHONEOS_DEPLOYMENT_TARGET` or `MACOSX_DEPLOYMENT_TARGET`**
+  for iOS/macOS targets that do not explicitly specify an OS version suffix
+  (e.g. `ios14.0` / `macos13.5`), since they determine the Mach-O minimum OS
+  version load command.
 - **The contents of any `-p` plugins** (e.g. autoschedulers), since they affect
   codegen but live outside libHalide.
 

@@ -82,6 +82,11 @@ std::vector<StorageAxis> storage_layout(const Function &f, bool ring_buffered,
     return result;
 }
 
+// The loop-invariant allocated extent of a buffer dimension of hoisted storage.
+std::string hoisted_extent_name(const std::string &name, int d) {
+    return name + ".hoisted_extent." + std::to_string(d);
+}
+
 class FlattenDimensions : public IRMutator {
 public:
     FlattenDimensions(const map<string, pair<Function, int>> &e,
@@ -97,7 +102,7 @@ public:
     set<string> outputs;
     set<string> textures;
     const Target &target;
-    Scope<> realizations;
+    Scope<> realizations, hoisted;
     bool in_gpu = false;
 
     // The name of the Function whose Provide node is currently being
@@ -373,10 +378,16 @@ public:
             stmt = Block::make(Block::make(bound_asserts), stmt);
         }
 
-        // Strides, innermost (layout position 0) first.
+        // Strides, innermost (layout position 0) first. Hoisted storage is
+        // allocated with loop-invariant extents (see HoistStorage), and its
+        // strides must be loop-invariant too, or the slots of a ring buffer
+        // would overlap.
         for (int p = n - 1; p > 0; p--) {
-            stmt = LetStmt::make(stride_name[buffer_dim(p)],
-                                 stride_var[buffer_dim(p - 1)] * alloc_extent[buffer_dim(p - 1)], stmt);
+            int d = buffer_dim(p - 1);
+            Expr e = hoisted.contains(op->name) ?
+                         Variable::make(Int(32), hoisted_extent_name(op->name, d)) :
+                         alloc_extent[d];
+            stmt = LetStmt::make(stride_name[buffer_dim(p)], stride_var[d] * e, stmt);
         }
         if (n > 0) {
             stmt = LetStmt::make(stride_name[buffer_dim(0)], 1, stmt);
@@ -400,6 +411,11 @@ public:
         }
 
         return stmt;
+    }
+
+    Stmt visit(const HoistedStorage *op) override {
+        ScopedBinding<> bind(hoisted, op->name);
+        return IRMutator::visit(op);
     }
 
     Stmt visit(const StreamingStore *op) override {
@@ -622,8 +638,21 @@ public:
         }
         args[1] = base_offset;
 
+        // A struct-typed buffer's prefetch is of its bytes: a record's bytes
+        // as the innermost dimension, the offset and strides in bytes.
+        Type t = op->types[0];
+        if (t.is_struct()) {
+            Expr bytes = make_const(base_offset.type(), t.bytes());
+            args[1] = base_offset * bytes;
+            for (size_t p = 3; p < args.size(); p += 2) {
+                args[p] = args[p] * t.bytes();
+            }
+            args.insert(args.begin() + 2, {t.bytes(), 1});
+            t = UInt(8);
+        }
+
         // TODO: Consider generating a prefetch call for each tuple element.
-        Stmt prefetch_call = Evaluate::make(Call::make(op->types[0], Call::prefetch, args, Call::Intrinsic));
+        Stmt prefetch_call = Evaluate::make(Call::make(t, Call::prefetch, args, Call::Intrinsic));
         if (!is_const_one(condition)) {
             prefetch_call = IfThenElse::make(condition, prefetch_call);
         }
@@ -728,6 +757,9 @@ protected:
             condition = condition || ai.condition;
         }
         body = Allocate::make(alloc_info.name, alloc_info.type, alloc_info.memory_type, extents, condition, body);
+        for (int i = (int)extents.size() - 1; i >= 0; i--) {
+            body = LetStmt::make(hoisted_extent_name(alloc_info.name, i), extents[i], body);
+        }
         hoisted_storages_map.erase(op->name);
         hoisted_storages.pop_back();
         return body;
