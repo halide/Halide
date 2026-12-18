@@ -13,9 +13,9 @@
 #include "analysis/Analyzer.h"
 #include "analysis/ProxyTrace.h"
 #include "hardware/Profile.h"
-#include "search/Pruner.h"
 #include "runner/Bindings.h"
 #include "schedule/Schedule.h"
+#include "search/Pruner.h"
 #include "synthesis/Candidates.h"
 
 #include <cmath>

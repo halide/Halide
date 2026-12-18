@@ -171,34 +171,27 @@ struct GuardAtom {
     int64_t min_val = 0;
     int64_t value = 1;
     bool check_min_modulus = false;  // When true on DimModulus, also requires `(min / value) * value == min`
+
+    bool operator==(const GuardAtom &o) const {
+        return kind == o.kind && param_name == o.param_name && dim_index == o.dim_index &&
+               min_val == o.min_val && value == o.value && check_min_modulus == o.check_min_modulus;
+    }
+    bool operator!=(const GuardAtom &o) const {
+        return !(*this == o);
+    }
+
+    static GuardAtom output_dim_eq(int dim_idx, int64_t min_v, int64_t ext_v) {
+        return GuardAtom{GuardKind::DimEq, {}, dim_idx, min_v, ext_v, false};
+    }
+    static GuardAtom output_dim_modulus(int dim_idx, int64_t mod_v, bool check_min = false) {
+        return GuardAtom{GuardKind::DimModulus, {}, dim_idx, 0, mod_v, check_min};
+    }
 };
 
 struct StageSpecialization {
     int stage_index = 0;
     std::vector<GuardAtom> guards;
     std::optional<StageScheduleSpec> stage_override;  // nullopt = empty `.specialize(cond)`
-};
-
-struct DimSpecializationSpec {
-    int dim_index = 0;
-    int64_t min_val = 0;
-    int64_t extent_val = 1;
-    int modulus_val = 0;  // >= 2 specializes `(dim.extent() / M) * M == dim.extent()`
-};
-
-enum class ParamGuardKind {
-    ScalarEq = 0,        // `param == value`
-    BufferDimEq = 1,     // `buf.dim(dim_index).min() == min_val && buf.dim(dim_index).extent() == extent_val`
-    BufferStrideEq = 2,  // `buf.dim(dim_index).stride() == stride_val`
-    BufferModulus = 3,   // `buf.dim(dim_index).extent() >= mod && (ext / mod) * mod == ext`
-};
-
-struct ParamGuardSpec {
-    ParamGuardKind kind = ParamGuardKind::ScalarEq;
-    std::string param_name;
-    int dim_index = 0;
-    int64_t min_val = 0;
-    int64_t value = 1;  // scalar value, extent, stride, or modulus
 };
 
 enum class StagingKind {
@@ -234,6 +227,13 @@ struct StagingSpec {
     int scatter_dim = -1;
     int scatter_x_tile = 1;
     std::vector<BoundExtentSpec> bound_extents;
+    // First-class stage schedule plan(s) for the synthesized wrapper/clone/rfactor Func.
+    // Pure dimension `d` may be referenced as `"$d"` (e.g. `"$0"`, `"$1"`) or `wrapper.args()[d]`.
+    // When empty, `Staging.cpp` synthesizes the canonical stage plan from `(bx, by, vec_lanes, ...)`.
+    std::vector<StageScheduleSpec> wrapper_stages;
+    // Recursive N-hop child stagings applied to this wrapper Func (e.g. `.in(c)` in GPUShared
+    // followed by a child `.in(c)` in `MemoryType::Register`).
+    std::vector<StagingSpec> nested_stagings;
 
     std::string effective_anchor_func() const {
         if (!anchor_func.empty()) {
@@ -263,10 +263,35 @@ struct FuncScheduleSpec {
     std::vector<BoundExtentSpec> bound_extents;
     std::optional<StorageFoldSpec> fold_storage;
     std::vector<StagingSpec> stagings;
-    std::vector<DimSpecializationSpec> specializations;
-    std::vector<ParamGuardSpec> param_guards;
     std::vector<StageSpecialization> stage_specializations;
     std::vector<TargetDirective> target_directives;
+
+    void add_baseline_guard(const GuardAtom &atom, int stg_idx = 0) {
+        for (StageSpecialization &ss : stage_specializations) {
+            if (ss.stage_index == stg_idx && !ss.stage_override.has_value()) {
+                if (std::find(ss.guards.begin(), ss.guards.end(), atom) == ss.guards.end()) {
+                    ss.guards.push_back(atom);
+                }
+                return;
+            }
+        }
+        stage_specializations.push_back(StageSpecialization{stg_idx, {atom}, std::nullopt});
+    }
+
+    void clear_baseline_guards() {
+        stage_specializations.erase(
+            std::remove_if(stage_specializations.begin(), stage_specializations.end(),
+                           [](const StageSpecialization &ss) { return !ss.stage_override.has_value(); }),
+            stage_specializations.end());
+    }
+
+    size_t total_guard_atoms() const {
+        size_t n = 0;
+        for (const StageSpecialization &ss : stage_specializations) {
+            n += ss.guards.size();
+        }
+        return n;
+    }
 
     std::string compute_with_func;
     std::string compute_with_var;
@@ -623,13 +648,6 @@ inline constexpr EnumName<StagingKind> kStagingKindNames[] = {
     {StagingKind::FactorReduction, "FactorReduction"},
 };
 
-inline constexpr EnumName<ParamGuardKind> kParamGuardKindNames[] = {
-    {ParamGuardKind::ScalarEq, "ScalarEq"},
-    {ParamGuardKind::BufferDimEq, "BufferDimEq"},
-    {ParamGuardKind::BufferStrideEq, "BufferStrideEq"},
-    {ParamGuardKind::BufferModulus, "BufferModulus"},
-};
-
 inline constexpr EnumName<SymbolicSplitKind> kSymbolicSplitKindNames[] = {
     {SymbolicSplitKind::Constant, "Constant"},
     {SymbolicSplitKind::WorkGatedParallel, "WorkGatedParallel"},
@@ -727,10 +745,6 @@ inline const char *target_directive_name(TargetDirectiveKind k) {
 
 inline const char *staging_kind_name(StagingKind k) {
     return enum_name(kStagingKindNames, k, "WrapEdge");
-}
-
-inline const char *param_guard_kind_name(ParamGuardKind k) {
-    return enum_name(kParamGuardKindNames, k, "ScalarEq");
 }
 
 inline const char *symbolic_split_kind_name(SymbolicSplitKind k) {

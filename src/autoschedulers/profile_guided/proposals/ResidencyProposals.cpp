@@ -24,10 +24,25 @@ namespace Internal {
 namespace Autoscheduler {
 namespace ProfileGuided {
 
+namespace {
+
+const TransferEngineSpec *find_async_shared_copy_engine(const HardwareCapabilities &caps) {
+    if (const TransferEngineSpec *eng = caps.find_transfer_engine(
+            MemoryTierId::DRAM, MemoryTierId::GPUSharedAsync,
+            TransferKind::AsyncGlobalToShared)) {
+        return eng;
+    }
+    return caps.find_transfer_engine(MemoryTierId::DRAM, MemoryTierId::GPUShared,
+                                     TransferKind::AsyncGlobalToShared);
+}
+
+}  // namespace
+
 bool wrap_edge_supports_async_copy(const FuncNode &node, const FuncNode *anchor,
                                    const StagingSpec &vn, const HardwareCapabilities &caps) {
+    const TransferEngineSpec *async_eng = find_async_shared_copy_engine(caps);
     if (vn.kind != StagingKind::WrapEdge || vn.memory_type != MemoryType::GPUShared ||
-        caps.async_copy_units.empty() || node.num_tuple_elements != 1 ||
+        (async_eng == nullptr && caps.async_copy_units.empty()) || node.num_tuple_elements != 1 ||
         node.has_boundary_clamp_select || is_extern_func(node)) {
         return false;
     }
@@ -39,6 +54,12 @@ bool wrap_edge_supports_async_copy(const FuncNode &node, const FuncNode *anchor,
     const bool anchor_const =
         (anchor != nullptr && !anchor->root_bounds.empty() && anchor->root_bounds[0].is_constant) ||
         (!node.root_bounds.empty() && node.root_bounds[0].is_constant);
+    if (async_eng != nullptr &&
+        (async_eng->can_transfer_vector(elem_bytes, (std::max)(1, vn.vec_lanes), ext0, vn.bx,
+                                        anchor_const) ||
+         async_eng->can_transfer_scalar(elem_bytes))) {
+        return true;
+    }
     for (const AsyncCopySpec &spec : caps.async_copy_units) {
         if (spec.can_transfer_vector(elem_bytes, (std::max)(1, vn.vec_lanes), ext0, vn.bx,
                                      anchor_const) ||
@@ -59,7 +80,7 @@ constexpr uint32_t kReorderStorageTriggers =
     TacticTrigger::CegarPhase | TacticTrigger::GatherScatter | TacticTrigger::MemoryBound;
 
 struct ResidencyWalkState {
-    bool is_gpu = false;
+    const ExecutionHierarchy &hierarchy;
     uint64_t stack_budget = 0;
     uint64_t l1_budget = 0;
     uint64_t l2_budget = 0;
@@ -75,7 +96,7 @@ struct ResidencyWalkState {
         async_by_anchor;
 
     explicit ResidencyWalkState(const TacticContext &ctx)
-        : is_gpu(ctx.hw_model.caps.is_gpu),
+        : hierarchy(ctx.hw_model.hierarchy),
           stack_budget(tier_budget_bytes(ctx, MemoryTierId::CPUStack)),
           l1_budget(tier_budget_bytes(ctx, MemoryTierId::L1D)),
           l2_budget(tier_budget_bytes(ctx, MemoryTierId::L2)),
@@ -85,9 +106,10 @@ struct ResidencyWalkState {
         const uint64_t hw_sh = ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes > 0 ?
                                    ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes :
                                    shared_budget;
-        edge_cap = is_gpu ? hw_sh : stack_budget;
-        rvar_tier_budget = is_gpu ? shared_budget : l2_budget;
-        ext_gather_cap = is_gpu ? (shared_budget / 2) : (std::min)(stack_budget, l1_budget);
+        edge_cap = hierarchy.has_shared_scratchpad() ? hw_sh : stack_budget;
+        rvar_tier_budget = hierarchy.has_shared_scratchpad() ? shared_budget : l2_budget;
+        ext_gather_cap = hierarchy.has_shared_scratchpad() ? (shared_budget / 2) :
+                                                             (std::min)(stack_budget, l1_budget);
     }
 };
 
@@ -100,7 +122,7 @@ void decide_memory_tier_promotion(const DecisionCursor &cursor, const ResidencyW
         return;
     }
     const uint64_t bytes = orig.est_l1_bytes;
-    if (!st.is_gpu && bytes <= st.stack_budget && !orig.hoist_storage) {
+    if (!st.hierarchy.has_shared_scratchpad() && bytes <= st.stack_budget && !orig.hoist_storage) {
         cursor.emit("StageOperand:MemoryTierPromotion", node, node.subgraph_id,
                     tier_staging_delta_ns(cursor.ctx, bytes, 2.0),
                     "promoted nested tile buffer (" + format_bytes(static_cast<double>(bytes)) +
@@ -108,7 +130,7 @@ void decide_memory_tier_promotion(const DecisionCursor &cursor, const ResidencyW
                         " stack budget) to MemoryType::Stack",
                     {make_mem_type_op(node.topo_index, MemoryType::Stack)},
                     /*clear_compute_with=*/false, ScheduleLock::Storage, {node.name});
-    } else if (st.is_gpu && bytes <= st.shared_budget / 2) {
+    } else if (st.hierarchy.has_shared_scratchpad() && bytes <= st.shared_budget / 2) {
         cursor.emit("StageOperand:MemoryTierPromotion", node, node.subgraph_id,
                     tier_staging_delta_ns(cursor.ctx, bytes, 3.0),
                     "promoted nested GPU tile (" + format_bytes(static_cast<double>(bytes)) +
@@ -119,7 +141,8 @@ void decide_memory_tier_promotion(const DecisionCursor &cursor, const ResidencyW
 }
 
 int find_single_reused_read_stage(const FuncNode &pnode, const FuncNode &cnode,
-                                  int64_t min_stencil_span, bool is_gpu) {
+                                  int64_t min_stencil_span, const ExecutionHierarchy &hierarchy) {
+    const bool shared_scratch = hierarchy.has_shared_scratchpad();
     bool has_reuse = false;
     std::set<int> reading_stages;
     for (const EdgeFootprint &ef : cnode.incoming_edges) {
@@ -131,9 +154,10 @@ int find_single_reused_read_stage(const FuncNode &pnode, const FuncNode &cnode,
         const int64_t sy = ef.stencil_span_per_dim.size() >= 2 ? ef.stencil_span_per_dim[1] : 1;
         if (ef.binds_rvar_to_pure_dim || sx >= min_stencil_span || sy >= min_stencil_span ||
             (ef.call_site_count >= 2 &&
-             (!is_gpu || sx >= 2 || sy >= 2 || ef.is_upsample || ef.is_downsample)) ||
-            (!is_gpu && std::any_of(ef.stencil_span_per_dim.begin(), ef.stencil_span_per_dim.end(),
-                                    [&](int64_t sp) { return sp >= min_stencil_span; }))) {
+             (!shared_scratch || sx >= 2 || sy >= 2 || ef.is_upsample || ef.is_downsample)) ||
+            (!shared_scratch &&
+             std::any_of(ef.stencil_span_per_dim.begin(), ef.stencil_span_per_dim.end(),
+                         [&](int64_t sp) { return sp >= min_stencil_span; }))) {
             has_reuse = true;
         }
     }
@@ -141,14 +165,15 @@ int find_single_reused_read_stage(const FuncNode &pnode, const FuncNode &cnode,
 }
 
 std::string find_stage_staging_anchor_var(const FuncNode &anchor_node, const TraceReport *trace,
-                                          const StageScheduleSpec &read_st, bool is_gpu,
+                                          const StageScheduleSpec &read_st,
+                                          const ExecutionHierarchy &hierarchy,
                                           bool descend_to_inner_serial) {
     const SimulatedStage sim = simulate_stage_loops(anchor_node, trace, read_st);
     if (!sim.valid || sim.inner_to_outer.empty()) {
         return {};
     }
-    if (is_gpu) {
-        return find_simulated_loop(sim, LoopAnnotation::GPUBlock, /*from_outer=*/false);
+    if (hierarchy.has_simt_workgroups()) {
+        return find_simulated_loop(sim, hierarchy.grid_annotation, /*from_outer=*/false);
     }
     int par_pos = -1;
     for (int k = static_cast<int>(sim.inner_to_outer.size()) - 1; k >= 0; --k) {
@@ -221,14 +246,13 @@ std::vector<int64_t> root_extents_box(const FuncNode &node, int64_t min_val = 0)
     return box;
 }
 
-MemoryType default_edge_mem(bool is_gpu) {
-    return is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
+const char *fast_tile_mem_label(const ExecutionHierarchy &hierarchy) {
+    return hierarchy.has_shared_scratchpad() ? "GPUShared" : "Stack";
 }
 
-const char *staging_mem_label(const StagingSpec &wrap, bool is_gpu) {
+const char *staging_mem_label(const StagingSpec &wrap, const ExecutionHierarchy &hierarchy) {
     return wrap.memory_type == MemoryType::GPUSharedAsync ? "GPUSharedAsync" :
-           is_gpu                                         ? "GPUShared" :
-                                                            "Stack";
+                                                            fast_tile_mem_label(hierarchy);
 }
 
 void attach_stack_wrapper_bounds(const FuncNode &pnode, const std::vector<int64_t> &pbox,
@@ -325,8 +349,8 @@ void decide_subspace_table_hoisting(const DecisionCursor &cursor, ResidencyWalkS
         return;
     }
 
-    if (!st.is_gpu && pspec.placement == PlacementKind::ComputeInline && !pnode.is_wrapper &&
-        !pnode.root_bounds.empty() && pnode.estimated_root_bytes > 0 &&
+    if (!st.hierarchy.has_simt_workgroups() && pspec.placement == PlacementKind::ComputeInline &&
+        !pnode.is_wrapper && !pnode.root_bounds.empty() && pnode.estimated_root_bytes > 0 &&
         static_cast<uint64_t>(pnode.estimated_root_bytes) <= st.l1_budget) {
         const std::vector<int64_t> root_pbox = root_extents_box(pnode, 1);
         double max_root_reuse = 0.0;
@@ -384,7 +408,7 @@ void decide_subspace_table_hoisting(const DecisionCursor &cursor, ResidencyWalkS
         return;
     }
     const std::string at_var = find_stage_staging_anchor_var(
-        *target_anchor.anchor_node, ctx.trace, *read_st, st.is_gpu,
+        *target_anchor.anchor_node, ctx.trace, *read_st, st.hierarchy,
         /*descend_to_inner_serial=*/false);
     const auto loop_fp =
         at_var.empty() ?
@@ -406,19 +430,18 @@ void decide_subspace_table_hoisting(const DecisionCursor &cursor, ResidencyWalkS
         best_tile_reuse = (std::max)(best_tile_reuse, ef->relation.reuse_ratio(cbox, pbox));
     }
     const uint64_t box_bytes = compute_box_bytes(pnode, pbox);
-    const uint64_t cap = st.is_gpu ? st.shared_budget : st.stack_budget;
+    const uint64_t cap = st.hierarchy.has_shared_scratchpad() ? st.shared_budget : st.stack_budget;
     if (best_tile_reuse < 2.0 || box_bytes == 0 || box_bytes > cap) {
         return;
     }
 
-    StagingSpec wrap =
-        build_edge_staging_spec(ctx, pnode, pspec.placement, *target_anchor.anchor_node,
-                                *target_anchor.anchor_spec, {target_anchor.cnode->name}, at_var,
-                                pbox, box_bytes, default_edge_mem(st.is_gpu));
-    if (!st.is_gpu) {
+    StagingSpec wrap = build_edge_staging_spec(
+        ctx, pnode, pspec.placement, *target_anchor.anchor_node, *target_anchor.anchor_spec,
+        {target_anchor.cnode->name}, at_var, pbox, box_bytes, st.hierarchy.fast_tile_memory_type());
+    if (!st.hierarchy.has_shared_scratchpad()) {
         attach_stack_wrapper_bounds(pnode, pbox, wrap);
     }
-    const char *mem_lbl = staging_mem_label(wrap, st.is_gpu);
+    const char *mem_lbl = staging_mem_label(wrap, st.hierarchy);
     cursor.emit("StageOperand:EdgeOperand", pnode, target_anchor.cnode->subgraph_id,
                 tier_staging_delta_ns(ctx, box_bytes, 3.0),
                 "staged subspace/axis operand (" + format_bytes(static_cast<double>(box_bytes)) +
@@ -438,15 +461,16 @@ void decide_edge_operand_staging(const DecisionCursor &cursor, ResidencyWalkStat
         pnode.is_output) {
         return;
     }
-    const bool is_gpu_raw_wrap = st.is_gpu && pnode.is_wrapper && pnode.producers.empty();
+    const bool is_simt_raw_wrap =
+        st.hierarchy.has_shared_scratchpad() && pnode.is_wrapper && pnode.producers.empty();
     if (pnode.consumers.size() != 1 ||
-        (pspec.placement != PlacementKind::ComputeRoot && !is_gpu_raw_wrap) ||
+        (pspec.placement != PlacementKind::ComputeRoot && !is_simt_raw_wrap) ||
         pspec.has_lock(ScheduleLock::Placement) || has_staging(pspec, StagingKind::WrapEdge)) {
         decide_subspace_table_hoisting(cursor, st, pnode, pspec);
         return;
     }
     const SingleConsumerAnchor target_anchor =
-        resolve_single_consumer_anchor(cursor, pnode, /*allow_nested_consumer=*/is_gpu_raw_wrap);
+        resolve_single_consumer_anchor(cursor, pnode, /*allow_nested_consumer=*/is_simt_raw_wrap);
     if (target_anchor.rejected_nested_consumer) {
         decide_subspace_table_hoisting(cursor, st, pnode, pspec);
         return;
@@ -455,8 +479,8 @@ void decide_edge_operand_staging(const DecisionCursor &cursor, ResidencyWalkStat
         return;
     }
 
-    const int reuse_stage =
-        find_single_reused_read_stage(pnode, *target_anchor.cnode, st.min_stencil_span, st.is_gpu);
+    const int reuse_stage = find_single_reused_read_stage(pnode, *target_anchor.cnode,
+                                                          st.min_stencil_span, st.hierarchy);
     const StageScheduleSpec *read_st =
         reuse_stage >= 0 ?
             find_stage_spec(*target_anchor.anchor_spec,
@@ -467,11 +491,11 @@ void decide_edge_operand_staging(const DecisionCursor &cursor, ResidencyWalkStat
         return;
     }
     const std::string at_var = find_stage_staging_anchor_var(
-        *target_anchor.anchor_node, ctx.trace, *read_st, st.is_gpu,
+        *target_anchor.anchor_node, ctx.trace, *read_st, st.hierarchy,
         /*descend_to_inner_serial=*/true);
     std::vector<int64_t> pbox;
     uint64_t box_bytes = 0;
-    if ((!st.is_gpu && pspec.placement == PlacementKind::ComputeAt &&
+    if ((!st.hierarchy.has_shared_scratchpad() && pspec.placement == PlacementKind::ComputeAt &&
          pspec.compute_at_func == target_anchor.anchor_node->name &&
          pspec.compute_at_var == at_var) ||
         !compute_staged_box_at_loop(ctx, pnode, *target_anchor.anchor_node, *read_st, at_var,
@@ -479,11 +503,10 @@ void decide_edge_operand_staging(const DecisionCursor &cursor, ResidencyWalkStat
         return;
     }
 
-    StagingSpec wrap =
-        build_edge_staging_spec(ctx, pnode, pspec.placement, *target_anchor.anchor_node,
-                                *target_anchor.anchor_spec, {target_anchor.cnode->name}, at_var,
-                                pbox, box_bytes, default_edge_mem(st.is_gpu));
-    const char *mem_lbl = staging_mem_label(wrap, st.is_gpu);
+    StagingSpec wrap = build_edge_staging_spec(
+        ctx, pnode, pspec.placement, *target_anchor.anchor_node, *target_anchor.anchor_spec,
+        {target_anchor.cnode->name}, at_var, pbox, box_bytes, st.hierarchy.fast_tile_memory_type());
+    const char *mem_lbl = staging_mem_label(wrap, st.hierarchy);
     cursor.emit("StageOperand:EdgeOperand", pnode, target_anchor.cnode->subgraph_id,
                 tier_staging_delta_ns(ctx, box_bytes, 3.0),
                 "staged reused " + format_bytes(static_cast<double>(box_bytes)) +
@@ -507,9 +530,9 @@ int floor_pow2_int(int v) {
 }
 
 StageScheduleSpec build_transpose_stage_plan(const FuncNode &node, const TacticContext &ctx,
-                                             bool is_gpu, int nat_vec, int dim_x, int dim_y,
-                                             bool has_chan_d0, int tx_used, int ty_used,
-                                             std::string &tile_anchor_out) {
+                                             const ExecutionHierarchy &hierarchy, int nat_vec,
+                                             int dim_x, int dim_y, bool has_chan_d0, int tx_used,
+                                             int ty_used, std::string &tile_anchor_out) {
     StageScheduleSpec tst;
     tst.stage_index = 0;
     const std::string &var_c = node.root_bounds[0].var;
@@ -517,7 +540,7 @@ StageScheduleSpec build_transpose_stage_plan(const FuncNode &node, const TacticC
     const std::string &var_y = node.root_bounds[dim_y].var;
     const int64_t ext0 = node.root_bounds[0].extent_est;
 
-    if (!is_gpu) {
+    if (!hierarchy.has_simt_workgroups()) {
         if (tx_used > nat_vec) {
             tst.splits.push_back(
                 {var_x, "pg_tr_xo", "pg_tr_xt", tx_used, TailStrategy::GuardWithIf, false});
@@ -652,15 +675,17 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
     }
 
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
+    const ExecutionHierarchy &hierarchy = st.hierarchy;
+    const bool has_simt = hierarchy.has_simt_workgroups();
     const int elem_bytes = (std::max)(1, widest_output_type(node).bytes());
     const int nat_vec = (std::max)(2, natural_vector_lanes(node, hw));
     const int cache_line_bytes = (std::max)(32, hw.cache_hierarchy.cache_line_bytes);
-    const uint64_t tier_cap = st.is_gpu ? st.shared_budget : st.stack_budget;
+    const uint64_t tier_cap = hierarchy.has_shared_scratchpad() ? st.shared_budget : st.stack_budget;
     const double max_sq_d = std::sqrt(static_cast<double>(
         (std::max<uint64_t>)(16, tier_cap / static_cast<uint64_t>(2 * elem_bytes))));
     int max_tile = floor_pow2_int((std::max)(nat_vec, static_cast<int>(max_sq_d)));
-    if (st.is_gpu) {
-        const int max_wg = (std::max)(64, ctx.hw_model.hierarchy.max_workgroup_threads);
+    if (has_simt) {
+        const int max_wg = (std::max)(64, hierarchy.max_workgroup_threads);
         while (max_tile > 8 && max_tile * max_tile > max_wg) {
             max_tile >>= 1;
         }
@@ -668,13 +693,13 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
     } else {
         max_tile = (std::min)(max_tile, 64);
     }
-    const int lo_tile = st.is_gpu ? (std::min)(8, max_tile) : next_power_of_two_int(nat_vec);
+    const int lo_tile = has_simt ? (std::min)(8, max_tile) : next_power_of_two_int(nat_vec);
     const int line_tile = next_power_of_two_int((std::max)(1, cache_line_bytes / elem_bytes));
     const int sq_t = std::clamp(line_tile, lo_tile, (std::max)(lo_tile, max_tile));
 
     const int64_t ext0 = node.root_bounds[0].extent_est;
     const int64_t ext_cross = node.root_bounds[cross_dim].extent_est;
-    if (ext_cross < (st.is_gpu ? 8 : nat_vec)) {
+    if (ext_cross < (has_simt ? 8 : nat_vec)) {
         return;
     }
 
@@ -688,7 +713,7 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
     int gpu_by = sq_t;
 
     if (!small_channel_d0) {
-        if (ext0 < (st.is_gpu ? 8 : nat_vec)) {
+        if (ext0 < (has_simt ? 8 : nat_vec)) {
             return;
         }
         tx_used =
@@ -696,13 +721,13 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
         ty_used =
             (std::min)(sq_t,
                        floor_pow2_int(static_cast<int>((std::min<int64_t>)(ext_cross, 1024))));
-        if (!st.is_gpu && tx_used < nat_vec) {
+        if (!has_simt && tx_used < nat_vec) {
             tx_used = nat_vec;
         }
         if (ty_used < 4) {
             return;
         }
-        if (st.is_gpu) {
+        if (has_simt) {
             gpu_bx = tx_used;
             gpu_by = ty_used;
         }
@@ -731,17 +756,15 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
         ty_used =
             (std::min)({sq_t, max_sub_t,
                         floor_pow2_int(static_cast<int>((std::min<int64_t>)(ext_other, 1024)))});
-        if (!st.is_gpu && tx_used < nat_vec) {
+        if (!has_simt && tx_used < nat_vec) {
             tx_used = nat_vec;
         }
         if (ty_used < 2) {
             return;
         }
-        if (st.is_gpu) {
+        if (has_simt) {
             gpu_bx = (std::min)(tx_used, 32);
-            gpu_by =
-                (std::min)(ty_used,
-                           (std::max)(2, ctx.hw_model.hierarchy.max_workgroup_threads / gpu_bx));
+            gpu_by = (std::min)(ty_used, (std::max)(2, hierarchy.max_workgroup_threads / gpu_bx));
             tx_used = gpu_bx;
             ty_used = gpu_by;
         }
@@ -749,7 +772,7 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
 
     std::string tile_anchor_var;
     StageScheduleSpec tst =
-        build_transpose_stage_plan(node, ctx, st.is_gpu, nat_vec, dim_x, dim_y, small_channel_d0,
+        build_transpose_stage_plan(node, ctx, hierarchy, nat_vec, dim_x, dim_y, small_channel_d0,
                                    tx_used, ty_used, tile_anchor_var);
 
     std::vector<int64_t> pbox;
@@ -766,17 +789,17 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
 
     StagingSpec wrap = build_edge_staging_spec(
         ctx, *pnode, pspec->placement, node, node_scratch, {node.name}, tile_anchor_var, pbox,
-        box_bytes, st.is_gpu ? MemoryType::GPUShared : MemoryType::Stack,
-        /*adapt_gpu_threads=*/st.is_gpu, /*override_gpu_bx=*/gpu_bx, /*override_gpu_by=*/gpu_by);
+        box_bytes, hierarchy.fast_tile_memory_type(),
+        /*adapt_gpu_threads=*/has_simt, /*override_gpu_bx=*/gpu_bx, /*override_gpu_by=*/gpu_by);
     if (wrap.align_modulus <= 0) {
         const int raw_align = compute_coprime_stride_modulus(
-            *pnode, pbox, st.is_gpu ? MemoryTierId::GPUShared : MemoryTierId::CPUStack,
-            (std::max)(1, wrap.vec_lanes), ctx.hw_model, ctx.tuning.grammar);
+            *pnode, pbox, hierarchy.fast_tile_tier, (std::max)(1, wrap.vec_lanes), ctx.hw_model,
+            ctx.tuning.grammar);
         if (raw_align > 1) {
             wrap.align_modulus = raw_align;
         }
     }
-    if (!st.is_gpu) {
+    if (!hierarchy.has_shared_scratchpad()) {
         attach_stack_wrapper_bounds(*pnode, pbox, wrap);
     }
 
@@ -791,8 +814,7 @@ void decide_transpose_tile_staging(const DecisionCursor &cursor, const Residency
     cursor.emit("StageOperand:TransposeTile", node, node.subgraph_id, strided_gain,
                 "tiled crossed-stride transpose " + node.name + " into " + std::to_string(tx_used) +
                     "x" + std::to_string(ty_used) + " tiles and staged " + pnode->name + " in " +
-                    (st.is_gpu ? std::string("GPUShared") : std::string("Stack")) +
-                    " with unit-stride IO",
+                    fast_tile_mem_label(hierarchy) + " with unit-stride IO",
                 std::move(edits), /*clear_compute_with=*/true,
                 ScheduleLock::Storage | ScheduleLock::Stages, {node.name, pnode->name});
 }
@@ -847,7 +869,7 @@ void emit_coupled_rvar_cone_edits(const DecisionCursor &cursor, const ResidencyW
                                         max_outgoing_stencil_span(ctx.dag, *up_n, 1) *
                                         max_outgoing_stencil_span(ctx.dag, *up_n, 2);
                 const bool stage_inlined_boundary =
-                    !st.is_gpu &&
+                    !st.hierarchy.has_shared_scratchpad() &&
                     (up_n->has_boundary_clamp_select ||
                      up_area >= ctx.tuning.tactics.multi_consumer_stencil_min_area) &&
                     !up_n->producers.empty();
@@ -859,28 +881,29 @@ void emit_coupled_rvar_cone_edits(const DecisionCursor &cursor, const ResidencyW
                 return;
             }
             const uint64_t up_bytes = compute_box_bytes(*up_n, up_box);
+            const bool shared_scratch = st.hierarchy.has_shared_scratchpad();
             const bool fits_tier =
                 (up_bytes > 0) &&
-                (st.is_gpu ? (cur.materialized_bytes + up_bytes <= st.rvar_tier_budget) :
-                             (cone_bytes + up_bytes <= st.rvar_tier_budget));
+                (shared_scratch ? (cur.materialized_bytes + up_bytes <= st.rvar_tier_budget) :
+                                  (cone_bytes + up_bytes <= st.rvar_tier_budget));
             if (!fits_tier) {
                 return;
             }
 
             const MemoryType up_mem =
-                st.is_gpu ? MemoryType::GPUShared :
-                            (up_bytes <= st.stack_budget ? MemoryType::Stack : MemoryType::Auto);
+                shared_scratch ? MemoryType::GPUShared :
+                                 (up_bytes <= st.stack_budget ? MemoryType::Stack : MemoryType::Auto);
             cone_edits.push_back(make_compute_at_op(
                 up_n->topo_index, cnode.name, rvar_loop, up_mem, /*hoist_storage=*/false,
-                /*retile_after=*/!st.is_gpu, /*retile_gpu_shared=*/st.is_gpu,
+                /*retile_after=*/!shared_scratch, /*retile_gpu_shared=*/shared_scratch,
                 FusionDepth::OuterTileComputeAt, up_box));
 
-            cone_bytes = st.is_gpu ? (std::max)(cone_bytes, cur.materialized_bytes + up_bytes) :
-                                     (cone_bytes + up_bytes);
+            cone_bytes = shared_scratch ? (std::max)(cone_bytes, cur.materialized_bytes + up_bytes) :
+                                          (cone_bytes + up_bytes);
             cone_mutated.insert(up_n->name);
             added_upstream = true;
             ++materialized_upstream_count;
-            if (st.is_gpu && materialized_upstream_count == 1) {
+            if (shared_scratch && materialized_upstream_count == 1) {
                 cursor.emit("StageOperand:CoupledRVarCone", pnode, cnode.subgraph_id,
                             tier_staging_delta_ns(ctx, cone_bytes, 4.0) +
                                 materialization_delta_ns(ctx, up_n->estimated_root_bytes, 0.5),
@@ -900,8 +923,7 @@ void emit_coupled_rvar_cone_edits(const DecisionCursor &cursor, const ResidencyW
                         materialization_delta_ns(ctx, pnode.estimated_root_bytes, 0.75),
                     "fused coupled RVar producer cone (" +
                         format_bytes(static_cast<double>(cone_bytes)) + " total slice) at " +
-                        cnode.name + "." + rvar_loop + " in " +
-                        (st.is_gpu ? std::string("GPUShared") : std::string("Stack")),
+                        cnode.name + "." + rvar_loop + " in " + fast_tile_mem_label(st.hierarchy),
                     std::move(cone_edits), /*clear_compute_with=*/false,
                     ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages,
                     std::move(cone_mutated));
@@ -947,16 +969,17 @@ bool emit_rvar_slice_for_loop(const DecisionCursor &cursor, const ResidencyWalkS
         }
     }
 
+    const bool shared_scratch = st.hierarchy.has_shared_scratchpad();
     const MemoryType mem =
-        st.is_gpu ? MemoryType::GPUShared :
-                    (slice_bytes <= st.stack_budget ? MemoryType::Stack : MemoryType::Auto);
+        shared_scratch ? MemoryType::GPUShared :
+                         (slice_bytes <= st.stack_budget ? MemoryType::Stack : MemoryType::Auto);
     if (is_raw_wrapper) {
-        if (!st.is_gpu && slice_bytes > st.stack_budget) {
+        if (!shared_scratch && slice_bytes > st.stack_budget) {
             return false;
         }
         StagingSpec wrap = build_edge_staging_spec(ctx, pnode, pspec.placement, cnode, cspec,
                                                    {cnode.name}, rvar_loop, pbox, slice_bytes, mem);
-        const char *mem_lbl = staging_mem_label(wrap, st.is_gpu);
+        const char *mem_lbl = staging_mem_label(wrap, st.hierarchy);
         cursor.emit("StageOperand:RVarSlice", pnode, cnode.subgraph_id,
                     tier_staging_delta_ns(ctx, slice_bytes, 4.0),
                     "staged " + format_bytes(static_cast<double>(slice_bytes)) +
@@ -971,7 +994,7 @@ bool emit_rvar_slice_for_loop(const DecisionCursor &cursor, const ResidencyWalkS
     }
     PlaceComputeAtOp place_op =
         make_compute_at_op(pnode.topo_index, cnode.name, rvar_loop, mem, /*hoist_storage=*/false,
-                           /*retile_after=*/!st.is_gpu, /*retile_gpu_shared=*/st.is_gpu,
+                           /*retile_after=*/!shared_scratch, /*retile_gpu_shared=*/shared_scratch,
                            FusionDepth::OuterTileComputeAt, pbox);
     place_op.clear_bound_extents = !direct_rvar_edge;
     std::vector<EditOp> edits{std::move(place_op)};
@@ -987,7 +1010,7 @@ bool emit_rvar_slice_for_loop(const DecisionCursor &cursor, const ResidencyWalkS
                     materialization_delta_ns(ctx, pnode.estimated_root_bytes, 0.5),
                 "fused RVar-bound producer (" + format_bytes(static_cast<double>(slice_bytes)) +
                     " slice) at " + cnode.name + "." + rvar_loop + " in " +
-                    (st.is_gpu ? std::string("GPUShared") : std::string("Stack")),
+                    fast_tile_mem_label(st.hierarchy),
                 edits, /*clear_compute_with=*/false,
                 ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages, base_mut);
 
@@ -1080,7 +1103,7 @@ void decide_rvar_slice_staging(const DecisionCursor &cursor, ResidencyWalkState 
         !outer_rv.empty()) {
         candidate_rvars.push_back(outer_rv);
     }
-    if (st.is_gpu) {
+    if (st.hierarchy.has_shared_scratchpad()) {
         if (const std::string inner_rv =
                 find_serial_rvar_loop(cnode, ctx.trace, *cst, /*from_outer=*/false);
             !inner_rv.empty() && (candidate_rvars.empty() || candidate_rvars.front() != inner_rv)) {
@@ -1143,8 +1166,7 @@ void decide_external_gather_staging(const DecisionCursor &cursor, ResidencyWalkS
         }
         const SimulatedStage sim = simulate_stage_loops(*cnode, ctx.trace, *cst);
         const std::string anchor_var = find_simulated_loop(
-            sim, st.is_gpu ? LoopAnnotation::GPUBlock : LoopAnnotation::Parallel,
-            /*from_outer=*/!st.is_gpu);
+            sim, st.hierarchy.grid_annotation, /*from_outer=*/!st.hierarchy.has_simt_workgroups());
         std::vector<int64_t> pbox;
         uint64_t box_bytes = 0;
         if (!compute_staged_box_at_loop(ctx, pnode, *cnode, *cst, anchor_var, st.ext_gather_cap,
@@ -1154,11 +1176,11 @@ void decide_external_gather_staging(const DecisionCursor &cursor, ResidencyWalkS
 
         StagingSpec wrap = build_edge_staging_spec(
             ctx, pnode, pspec.placement, *cnode, *cspec, {cnode->name}, anchor_var, pbox, box_bytes,
-            default_edge_mem(st.is_gpu), /*adapt_gpu_threads=*/false);
+            st.hierarchy.fast_tile_memory_type(), /*adapt_gpu_threads=*/false);
         cursor.emit("StageOperand:ExternalGather", pnode, cnode->subgraph_id,
                     tier_staging_delta_ns(ctx, box_bytes, 3.0),
                     "staged coarse/gathered " + format_bytes(static_cast<double>(box_bytes)) +
-                        " external brick in " + (st.is_gpu ? "GPUShared" : "Stack") + " via .in(" +
+                        " external brick in " + fast_tile_mem_label(st.hierarchy) + " via .in(" +
                         cnode->name + ") at " + cnode->name + "." + anchor_var,
                     {AddStagingOp{pnode.topo_index, std::move(wrap)}}, /*clear_compute_with=*/false,
                     ScheduleLock::Placement | ScheduleLock::Storage, {pnode.name, cnode->name});
@@ -1167,20 +1189,21 @@ void decide_external_gather_staging(const DecisionCursor &cursor, ResidencyWalkS
     });
 }
 
-GPUCandidateConfig make_register_stage_gcfg(const FuncScheduleSpec &spec, int init_bx,
-                                            int init_by) {
-    GPUCandidateConfig gcfg;
-    gcfg.bx = init_bx;
-    gcfg.by = init_by;
-    std::tie(gcfg.bx, gcfg.by) = extract_effective_gpu_threads(spec, gcfg);
-    gcfg.stage_rvar_in_shared = true;
-    return gcfg;
+ScopeTilePlan make_register_stage_plan(const ExecutionHierarchy &hierarchy,
+                                       const FuncScheduleSpec &spec, int init_bx, int init_by) {
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hierarchy);
+    plan.workgroup_x = init_bx;
+    plan.workgroup_y = init_by;
+    std::tie(plan.workgroup_x, plan.workgroup_y) = extract_effective_gpu_threads(spec, plan);
+    plan.stage_rvar_in_fast_tile = true;
+    return plan;
 }
 
 void decide_double_stage_register(const DecisionCursor &cursor, const FuncNode &node,
                                   const FuncScheduleSpec &orig) {
     const TacticContext &ctx = cursor.ctx;
-    if (!ctx.hw_model.caps.is_gpu ||
+    const ExecutionHierarchy &hierarchy = ctx.hw_model.hierarchy;
+    if (!hierarchy.has_shared_scratchpad() ||
         (ctx.target_subgraph_id >= 0 && node.subgraph_id != ctx.target_subgraph_id) ||
         orig.has_lock(ScheduleLock::Storage)) {
         return;
@@ -1206,12 +1229,12 @@ void decide_double_stage_register(const DecisionCursor &cursor, const FuncNode &
         } else {
             c_outer_box = root_extents_box(*cnode);
         }
-        const GPUCandidateConfig gcfg =
-            make_register_stage_gcfg(*cspec, vn.bx > 0 ? vn.bx : ctx.tuning.tactics.clone_block_x,
-                                     vn.by > 0 ? vn.by : ctx.tuning.tactics.clone_block_y);
+        const ScopeTilePlan plan = make_register_stage_plan(
+            hierarchy, *cspec, vn.bx > 0 ? vn.bx : ctx.tuning.tactics.clone_block_x,
+            vn.by > 0 ? vn.by : ctx.tuning.tactics.clone_block_y);
 
         StagingSpec upgraded = vn;
-        try_attach_register_load_stage_in(ctx.dag, node, *cnode, *cspec, c_outer_box, gcfg,
+        try_attach_register_load_stage_in(ctx.dag, node, *cnode, *cspec, c_outer_box, plan,
                                           ctx.tuning.grammar, upgraded);
         if (!upgraded.stage_loads_in_registers) {
             continue;
@@ -1239,17 +1262,18 @@ void decide_double_stage_register(const DecisionCursor &cursor, const FuncNode &
     if (!hfp.has_value()) {
         return;
     }
-    const GPUCandidateConfig gcfg = make_register_stage_gcfg(
-        *hspec, ctx.tuning.tactics.shared_merge_block_x, ctx.tuning.tactics.shared_merge_block_y);
+    const ScopeTilePlan plan = make_register_stage_plan(
+        hierarchy, *hspec, ctx.tuning.tactics.shared_merge_block_x,
+        ctx.tuning.tactics.shared_merge_block_y);
 
     StagingSpec reg_in;
     reg_in.kind = StagingKind::WrapEdge;
     reg_in.anchor_func = hnode->name;
     reg_in.compute_at_var = orig.compute_at_var;
     reg_in.memory_type = MemoryType::Register;
-    reg_in.bx = gcfg.bx;
-    reg_in.by = gcfg.by;
-    try_attach_register_load_stage_in(ctx.dag, node, *hnode, *hspec, hfp->pure_box, gcfg,
+    reg_in.bx = plan.workgroup_x;
+    reg_in.by = plan.workgroup_y;
+    try_attach_register_load_stage_in(ctx.dag, node, *hnode, *hspec, hfp->pure_box, plan,
                                       ctx.tuning.grammar, reg_in);
     if (!reg_in.stage_loads_in_registers) {
         return;
@@ -1268,8 +1292,8 @@ void emit_async_shared_copy_groups(const DecisionCursor &cursor, const Residency
     if (st.async_by_anchor.empty()) {
         return;
     }
-    GPUCandidateConfig async_gcfg;
-    async_gcfg.use_async_shared_copy = true;
+    ScopeTilePlan async_plan = ScopeTilePlan::for_hierarchy(ctx.hw_model.hierarchy);
+    async_plan.use_async_copy_engine = true;
     for (const auto &[key, items] : st.async_by_anchor) {
         const FuncNode *anchor = cursor.node_by_name(key.first);
         if (!anchor || items.empty()) {
@@ -1286,7 +1310,7 @@ void emit_async_shared_copy_groups(const DecisionCursor &cursor, const Residency
             }
             StagingSpec upgraded = fs.stagings[si];
             try_upgrade_to_gpu_shared_async(node, *anchor, fs.placement, root_extents_box(node),
-                                            ctx.target, async_gcfg, ctx.tuning.grammar, upgraded);
+                                            ctx.target, async_plan, ctx.tuning.grammar, upgraded);
             if (upgraded.memory_type == MemoryType::GPUSharedAsync) {
                 async_bytes += upgraded.est_bytes;
                 edits.push_back(AddStagingOp{idx, std::move(upgraded), /*replace_matching=*/true});
@@ -1395,14 +1419,14 @@ void emit_gpu_chain_staging_for_shape(const DecisionCursor &cursor, const Subgra
     const auto [eff_bx, eff_by] =
         compute_chain_eff_block(chain_edges, load_bx, load_by, coarsen, shrink_halo_x);
 
-    GPUCandidateConfig gcfg;
-    gcfg.bx = eff_bx;
-    gcfg.by = eff_by;
-    gcfg.coarsen_x = coarsen;
-    gcfg.coarsen_y = coarsen;
-    gcfg.stage_rvar_in_shared = true;
-    gcfg.allow_round_up_outer = (ctx.dag.subgraphs.size() == 1);
-    gcfg.lattice_level = FusionDepth::AllRoot;
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(ctx.hw_model.hierarchy);
+    plan.workgroup_x = eff_bx;
+    plan.workgroup_y = eff_by;
+    plan.micro_x = coarsen;
+    plan.micro_y = coarsen;
+    plan.stage_rvar_in_fast_tile = true;
+    plan.allow_round_up_outer = (ctx.dag.subgraphs.size() == 1);
+    plan.lattice_level = FusionDepth::AllRoot;
 
     std::vector<EditOp> sh_edits;
     std::vector<EditOp> reg_edits;
@@ -1422,8 +1446,8 @@ void emit_gpu_chain_staging_for_shape(const DecisionCursor &cursor, const Subgra
         const FuncScheduleSpec *es_orig = cursor.spec_for(entry_node);
         if (es_orig && !es_orig->has_lock(ScheduleLock::Stages)) {
             FuncScheduleSpec scratch = *es_orig;
-            apply_stage_schedules(scratch, entry_node, ctx.trace, ctx.target, ctx.hw_model,
-                                  CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
+            apply_stage_schedules(scratch, entry_node, ctx.trace, ctx.target, ctx.hw_model, plan,
+                                  ctx.tuning.grammar);
             append_chain_stage(entry_idx, scratch, sh_edits);
             reg_edits = sh_edits;
         }
@@ -1437,13 +1461,14 @@ void emit_gpu_chain_staging_for_shape(const DecisionCursor &cursor, const Subgra
             continue;
         }
         FuncScheduleSpec cs_scratch = *cs_orig;
-        apply_stage_schedules(cs_scratch, cnode, ctx.trace, ctx.target, ctx.hw_model,
-                              CPUCandidateConfig{}, gcfg, ctx.tuning.grammar);
+        apply_stage_schedules(cs_scratch, cnode, ctx.trace, ctx.target, ctx.hw_model, plan,
+                              ctx.tuning.grammar);
         if (cs_scratch.stages.empty()) {
             continue;
         }
         const SimulatedStage sim = simulate_stage_loops(cnode, ctx.trace, cs_scratch.stages[0]);
-        const std::string outer_var = find_simulated_loop(sim, LoopAnnotation::GPUBlock, false);
+        const std::string outer_var =
+            find_simulated_loop(sim, ctx.hw_model.hierarchy.grid_annotation, false);
         std::vector<int64_t> pbox;
         std::vector<int64_t> cons_box;
         uint64_t box_bytes = 0;
@@ -1468,7 +1493,7 @@ void emit_gpu_chain_staging_for_shape(const DecisionCursor &cursor, const Subgra
             wrap.unroll_outer = static_cast<int>(pbox[1] / wrap.by);
         }
         StagingSpec wrap_reg = wrap;
-        try_attach_register_load_stage_in(ctx.dag, pnode, cnode, cs_scratch, cons_box, gcfg,
+        try_attach_register_load_stage_in(ctx.dag, pnode, cnode, cs_scratch, cons_box, plan,
                                           ctx.tuning.grammar, wrap_reg);
 
         sh_edits.push_back(AddStagingOp{edge.prod_idx, std::move(wrap), /*replace_matching=*/true});
@@ -1509,7 +1534,7 @@ void emit_gpu_chain_staging_for_shape(const DecisionCursor &cursor, const Subgra
 
 void decide_gpu_stencil_chain_staging(const DecisionCursor &cursor, const ResidencyWalkState &st) {
     const TacticContext &ctx = cursor.ctx;
-    if (!st.is_gpu) {
+    if (!st.hierarchy.has_shared_scratchpad()) {
         return;
     }
     const TacticsConfig &ttune = ctx.tuning.tactics;
@@ -1702,8 +1727,10 @@ void make_residency_proposals(const TacticContext &ctx, const ScheduleTree &base
 
     if (ctx.matches_triggers(kStageOperandTriggers)) {
         ResidencyWalkState st(ctx);
-        const bool check_async = st.is_gpu && ctx.tuning.grammar.enable_gpu_shared_async &&
-                                 !ctx.hw_model.caps.async_copy_units.empty();
+        const bool check_async = st.hierarchy.has_shared_scratchpad() &&
+                                 ctx.tuning.grammar.enable_gpu_shared_async &&
+                                 (find_async_shared_copy_engine(ctx.hw_model.caps) != nullptr ||
+                                  !ctx.hw_model.caps.async_copy_units.empty());
 
         // Single pass over `ctx.dag.nodes` dispatching tier promotion, edge/RVar/gather staging,
         // cp.async collection, and shared->register double-staging.

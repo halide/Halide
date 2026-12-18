@@ -383,7 +383,9 @@ std::string explain_func(const ExplainContext &ectx,
             parts.push_back(std::string("A copy in ") + memory_name(vn.memory_type) + " buffer at " + where +
                             " (.in()) lets " +
                             (gpu ? "the threads of a block share loads" : "repeated reads hit a small local buffer") +
-                            (vn.stage_loads_in_registers ? ", and a second copy keeps each thread's values in registers" : "") +
+                            (vn.stage_loads_in_registers || !vn.nested_stagings.empty() ?
+                                 ", and a second copy keeps each thread's values in registers" :
+                                 "") +
                             ".");
             break;
         case StagingKind::SelfWrapRoot:
@@ -405,7 +407,7 @@ std::string explain_func(const ExplainContext &ectx,
     if (spec.async_producer) {
         parts.push_back("Runs asynchronously, overlapping with its consumer.");
     }
-    if (!spec.specializations.empty() || !spec.param_guards.empty()) {
+    if (!spec.stage_specializations.empty()) {
         parts.push_back("Has a fast path specialized for the expected runtime sizes, with a general fallback.");
     }
     if (spec.never_partition_all) {

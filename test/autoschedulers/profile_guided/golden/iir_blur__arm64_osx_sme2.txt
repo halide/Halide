@@ -129,7 +129,7 @@ node[5] iir_out
       dim[1] kind=1 ord=0 dep_rvar=0 mask=1 scale=1/1 off=[0,0] phase=1 distinct=1
       dim[2] kind=1 ord=2 dep_rvar=0 mask=4 scale=1/1 off=[0,0] phase=1 distinct=1
 subgraph[0] funcs=[0,1,2,3,4,5] root_cuts=[5] ext_producers=[]
-== baseline hash=0x76647671483f53a5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} ==
+== baseline hash=0x45de4944af9e0878 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} ==
 (void)target;
 Func iir_out = pipeline.get_func(5);
 Func iir_p2_blur = pipeline.get_func(4);
@@ -238,7 +238,7 @@ iir_p1_blur
     .compute_root();
 
 analytical_seed_score_ns=1.967e+05
-== analytical_seed hash=0x76647671483f53a5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} ==
+== analytical_seed hash=0x45de4944af9e0878 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} ==
 (void)target;
 Func iir_out = pipeline.get_func(5);
 Func iir_p2_blur = pipeline.get_func(4);
@@ -347,146 +347,146 @@ iir_p1_blur
     .compute_root();
 
 == phase2 subgraph 0 raw=111 ==
-raw[0] hash=0x76647671483f53a5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.291e+06
-raw[1] hash=0x481f5f727851be55 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.293e+06
-raw[2] hash=0x21ac2a645216de91 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=1 tlb_repair=0 roofline_ns=1.356e+06
-raw[3] hash=0xeff170ed5fb718c2 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.337e+06
-raw[4] hash=0x6e340a8323035866 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.295e+06
-raw[5] hash=0x2d67b38301711088 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.287e+06
-raw[6] hash=0xda3594999b3c9105 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.301e+06
-raw[7] hash=0x4eedb66daeecab67 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.289e+06
-raw[8] hash=0xaba3407a910daacd {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.288e+06
-raw[9] hash=0xd4f552a5f5f37056 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.697e+07
-raw[10] hash=0xb79dd5534b3d8ec1 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.811e+06
-raw[11] hash=0x6a07638024bbe79a {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.575e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[12] hash=0xd7e266996fb567b0 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.245e+08
-raw[13] hash=0xbd7a402e268ad4db {at=2 fuse=1 inline=2 par=2 root=2 specialize=1 unroll=6 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.707e+07
-raw[14] hash=0x27436ba803d3ff51 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.799e+06
-raw[15] hash=0x5d5127292c98b252 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.312e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[16] hash=0x2b8036a08b93292b {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.305e+06
-raw[17] hash=0x5693ec3ce89beb51 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=1.975e+05
-raw[18] hash=0x73d1d070b82f14a1 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.801e+06
-raw[19] hash=0x150d132c41e411f2 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.562e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[20] hash=0x9662783f8b379acb {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.326e+06
-raw[21] hash=0xbf74c8ba455aab0e {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.701e+07
-raw[22] hash=0xa2d8c6f292ab6efc {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.797e+06
-raw[23] hash=0xe7ab124aebb58dda {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.299e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[24] hash=0x91156207090c8a5f {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.701e+07
-raw[25] hash=0xbdf995bd501f5cd9 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.803e+06
-raw[26] hash=0xcf2e992da765cee5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.313e+06
-raw[27] hash=0x8db5a5db1de42f7b {at=2 fuse=1 inline=2 par=2 root=2 specialize=1 unroll=6 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.722e+07
-raw[28] hash=0x359bb72ceebc5e3b {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.8e+06
-raw[29] hash=0x7d23c33e9ed4613a {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.564e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[30] hash=0x240d66a862e16654 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.042e+05
-raw[31] hash=0x406b2daf9cc9f8aa {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.806e+06
-raw[32] hash=0x5f2c079afcf0c7f2 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.302e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[33] hash=0x3544d743d7488a98 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.704e+07
-raw[34] hash=0x07036c439bc14ed6 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.848e+06
-raw[35] hash=0xab3ff6b5da54aea7 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.56e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[36] hash=0x709c3dfae91d4429 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.385e+05
-raw[37] hash=0x6ea6e983b7d7f1b4 {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.786e+06
-raw[38] hash=0x382aca8a72914d0f {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.298e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[39] hash=0x20a8566d309b8670 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.412e+05
-raw[40] hash=0xeea8825939c18c54 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.793e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 262144 B > 0.75 * L1D (49152 B)
-raw[41] hash=0xad7bc6cfb9fd06ed {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.3e+06
-raw[42] hash=0x271aa8a114d4d444 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=4.453e+05
-raw[43] hash=0x804b97a33267f40e {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.782e+06
-raw[44] hash=0x28f75439c8b1887a {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.567e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[45] hash=0x1d947752c86c0f55 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.709e+07
-raw[46] hash=0xde743d590e357cfc {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.781e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 98304 B > 0.75 * L1D (49152 B)
-raw[47] hash=0x1f9dba6d05f40fd2 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.304e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[48] hash=0x62f1f14725640012 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.085e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[49] hash=0x569884aeb5812e46 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.945e+06
-raw[50] hash=0xfa21eb0a7590a5f7 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.679e+05
-raw[51] hash=0xf75304824cf6c9ba {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.203e+05
-raw[52] hash=0xf9d34337e0fae902 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.464e+05
-raw[53] hash=0x9a34224cc623e767 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.177e+05
-raw[54] hash=0x38ff463e77f3f90a {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.519e+05
-raw[55] hash=0xc596c7a49311c72b {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.547e+05
-raw[56] hash=0xe180746ec18bfa97 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=4.588e+05
-raw[57] hash=0x4993cafa9bef17e0 {at=2 fuse=2 inline=2 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.753e+07
-raw[58] hash=0xd8b4862ad6ceead4 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.813e+05
-raw[59] hash=0xd9d3a551dde0e74f {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=9} feasible=1 tlb_repair=0 roofline_ns=7.621e+05
-raw[60] hash=0x8b1fe6163643aa59 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.337e+05
-raw[61] hash=0xd43c27db7e979dc8 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.563e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[62] hash=0x6a3f84e21f17a1e0 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.3e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[63] hash=0xfae750aae7366d45 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.303e+06
-raw[64] hash=0x049aeea3a4f225c5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.303e+06
-raw[65] hash=0x844fd3d870328e68 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.298e+06
-raw[66] hash=0x6499669ae6f5e3f5 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.305e+06
-raw[67] hash=0x49259d9bcf0316c7 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.301e+06
-raw[68] hash=0xfce5db0ba07b02b1 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.569e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[69] hash=0xd0c95ffa39f8ef59 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.306e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[70] hash=0xf380a4d571784b46 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.307e+06
-raw[71] hash=0x8d786ca85c7867f4 {at=2 fuse=3 inline=1 mem_Stack=1 par=3 root=3 specialize=1 unroll=3 vec=9} feasible=1 tlb_repair=0 roofline_ns=7.756e+05
-raw[72] hash=0x85cad87a1b67057d {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.611e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[73] hash=0xee6600feafa47445 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.348e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[74] hash=0x5a85b5d71bab6962 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.349e+06
-raw[75] hash=0x342fd65e8a389b74 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.783e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[76] hash=0x425e32c8264527bf {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.788e+06
-raw[77] hash=0x0949645cd8d02729 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.779e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 59392 B > 0.75 * L1D (49152 B)
-raw[78] hash=0x75154d9bc912a0b7 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[79] hash=0x5e88009d256a2627 {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[80] hash=0xc87fd6f1e302dc57 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[81] hash=0xc9faabf1c4dc1c8a {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[82] hash=0xcc13752c9b20b1df {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[83] hash=0x46a18faa820d49b5 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[84] hash=0x63c748e3cee2045c {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[85] hash=0xaab53832ce5360cf {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.83e+06
-raw[86] hash=0x2b44105a3e6a2244 {at=2 fuse=2 inline=2 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.919e+07
-raw[87] hash=0xbc6d0e5ee6ecafb4 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[88] hash=0x8a4407d8f9da7e6f {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=7} feasible=1 tlb_repair=0 roofline_ns=2.416e+06
-raw[89] hash=0x7ec3e3ed7378d58d {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=5} feasible=1 tlb_repair=0 roofline_ns=1.866e+06
-raw[90] hash=0xac9672ec8eac7f00 {at=2 fuse=3 inline=1 mem_Stack=1 par=3 root=3 specialize=1 unroll=3 vec=7} feasible=1 tlb_repair=0 roofline_ns=2.43e+06
-raw[91] hash=0x868d5632e15bb118 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=0 tlb_repair=0 roofline_ns=1.629e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[92] hash=0xd50254b641ff98a0 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=0 tlb_repair=0 roofline_ns=1.367e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[93] hash=0x736acf6f82dec031 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=1 tlb_repair=0 roofline_ns=1.367e+06
-raw[94] hash=0xace020b2497a5b36 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=7} feasible=1 tlb_repair=0 roofline_ns=3.484e+06
-raw[95] hash=0x716edfda4d304047 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=7} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
-raw[96] hash=0x78827fbf09feef9a {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.072e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[97] hash=0x9e02b69477401046 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.932e+06
-raw[98] hash=0x078a468fae0ff9b2 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.075e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[99] hash=0x805fa61b174ce9a6 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.935e+06
-raw[100] hash=0xc9071f44a3b220cf {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.07e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[101] hash=0x815a5d3f8a5ddfab {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.93e+06
-raw[102] hash=0xf0c73ac8f5f3d992 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.077e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[103] hash=0x8bde9bd38c29730e {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.937e+06
-raw[104] hash=0x51e17c21e8f85da0 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.073e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[105] hash=0xb7837366faa583ac {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.933e+06
-raw[106] hash=0xdf29caf519eb9781 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.813e+06
-raw[107] hash=0x8c4f5e99c7d37919 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.079e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[108] hash=0x32467906eb6eb1e5 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.939e+06
-raw[109] hash=0x429b6c4438a2dd85 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.121e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
-raw[110] hash=0x4f2920295e1f41d1 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.981e+06
+raw[0] hash=0x45de4944af9e0878 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.291e+06
+raw[1] hash=0x7fbcd2c405944800 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.293e+06
+raw[2] hash=0xeb6f94988cba979a {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=1 tlb_repair=0 roofline_ns=1.356e+06
+raw[3] hash=0x2a68a2c13ddf731b {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.337e+06
+raw[4] hash=0xafe2e3aebd0a0b5b {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.295e+06
+raw[5] hash=0xe83f3e1f24f0e3f5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.287e+06
+raw[6] hash=0x7276e0c8f4a18cd8 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.301e+06
+raw[7] hash=0x59b0f03ed57f37ca {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.289e+06
+raw[8] hash=0x5cde6bb8ec1d36e8 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.288e+06
+raw[9] hash=0xb2f11b6016ce64bb {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.697e+07
+raw[10] hash=0x9752756e701fda54 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.811e+06
+raw[11] hash=0x837a059d6a5a037f {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.575e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[12] hash=0x85c9017aeef0086d {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.245e+08
+raw[13] hash=0x3a3ce33d862023d6 {at=2 fuse=1 inline=2 par=2 root=2 specialize=1 unroll=6 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.707e+07
+raw[14] hash=0x4d66c97bb914bafc {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.799e+06
+raw[15] hash=0xbf3adf90eaf7fa57 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.312e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[16] hash=0xb308bc39e6028cb0 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.305e+06
+raw[17] hash=0x1a16c5a872a1b9c4 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=1.975e+05
+raw[18] hash=0xdcd9c973c096e974 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.801e+06
+raw[19] hash=0x540b9d88bf1ea65f {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.562e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[20] hash=0x0397f59ba95acb30 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.326e+06
+raw[21] hash=0x9aad44c3457f3b93 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.701e+07
+raw[22] hash=0xb1f357720f2e7529 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.797e+06
+raw[23] hash=0x0d648438a3d98487 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.299e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[24] hash=0x4329f732e03e6eda {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.701e+07
+raw[25] hash=0xdd9975a662b72fb4 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.803e+06
+raw[26] hash=0x4fc449e3147616b8 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.313e+06
+raw[27] hash=0x0d43616986b120a6 {at=2 fuse=1 inline=2 par=2 root=2 specialize=1 unroll=6 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.722e+07
+raw[28] hash=0x28f58ab868c6420e {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.8e+06
+raw[29] hash=0xf022f0ed4fd3171f {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.564e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[30] hash=0xe4fb74b325921151 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.042e+05
+raw[31] hash=0xeb0825dd5ca375bf {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.806e+06
+raw[32] hash=0x6bd0563ad107beb7 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.302e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[33] hash=0x0c54aa129f0cd8ad {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.704e+07
+raw[34] hash=0x6fdacacbbf68fecf {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.848e+06
+raw[35] hash=0xa714fbb8b4869f62 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.56e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[36] hash=0x4f0575f0359fbddc {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.385e+05
+raw[37] hash=0xf4c699b0f777d1f1 {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.786e+06
+raw[38] hash=0x493341a265dff82a {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.298e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[39] hash=0x6a19c097dbb475fd {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.412e+05
+raw[40] hash=0x4ed4c74f26cdb119 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.793e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 262144 B > 0.75 * L1D (49152 B)
+raw[41] hash=0xd48079d7f6d61d08 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.3e+06
+raw[42] hash=0x7f6026b029c633c1 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=4.453e+05
+raw[43] hash=0xa716d752ddbdb0d3 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.782e+06
+raw[44] hash=0xe68028f949681aa7 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.567e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[45] hash=0xb7b2230c99e82318 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.709e+07
+raw[46] hash=0xd6b026d03d9a1df9 {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.781e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 98304 B > 0.75 * L1D (49152 B)
+raw[47] hash=0xed6efa14936009bf {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.304e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[48] hash=0xd3381e13b5d1bcb7 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.085e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[49] hash=0x09f6d3ab95a8716b {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.945e+06
+raw[50] hash=0xac3c66560da6289a {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.679e+05
+raw[51] hash=0x1a1c117d262418af {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.203e+05
+raw[52] hash=0x83e7b5d7484087c7 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.464e+05
+raw[53] hash=0xe3df5a2b71c49242 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.177e+05
+raw[54] hash=0x537bd5f24b393d2f {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.519e+05
+raw[55] hash=0x9677bb028b6b52e6 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.547e+05
+raw[56] hash=0x15370f8b31995982 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} feasible=1 tlb_repair=0 roofline_ns=4.588e+05
+raw[57] hash=0xbbeb84eb8e69fc19 {at=2 fuse=2 inline=2 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.753e+07
+raw[58] hash=0x3c39ea99f62636f9 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=2.813e+05
+raw[59] hash=0x4a4905cadc6d6c9e {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=9} feasible=1 tlb_repair=0 roofline_ns=7.621e+05
+raw[60] hash=0xff0d6a5706e0287c {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} feasible=1 tlb_repair=0 roofline_ns=3.337e+05
+raw[61] hash=0x370148edba0c5a7d {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.563e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[62] hash=0x59b8b717c4b5dc55 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.3e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[63] hash=0x9acfaf65bb08bc18 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.303e+06
+raw[64] hash=0xc25f8addc9917318 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.303e+06
+raw[65] hash=0x1a04f59b18930ed5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.298e+06
+raw[66] hash=0xdaecbd7cbdfe2b20 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.305e+06
+raw[67] hash=0x097f8025b9bd2aaa {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.301e+06
+raw[68] hash=0xe5b72d59acadc414 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.569e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[69] hash=0xaba0dae55bc16e7c {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.306e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[70] hash=0xfeb009a30baf903b {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.307e+06
+raw[71] hash=0x63185c160bec116d {at=2 fuse=3 inline=1 mem_Stack=1 par=3 root=3 specialize=1 unroll=3 vec=9} feasible=1 tlb_repair=0 roofline_ns=7.756e+05
+raw[72] hash=0xa9c9b2e360a47aac {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.611e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[73] hash=0x1b5cc1a1b237fb14 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.348e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[74] hash=0x8edf88c5598ccdbb {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.349e+06
+raw[75] hash=0x898c690d3183c739 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.783e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[76] hash=0x257759fc845e3812 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.788e+06
+raw[77] hash=0x13267233a1c277e4 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.779e+06 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p2_blur' requires 59392 B > 0.75 * L1D (49152 B)
+raw[78] hash=0x22f3b78bcc14c6aa {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[79] hash=0x834101a4c230db22 {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[80] hash=0xc5c212ef1e8f1a0a {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[81] hash=0xc4473def3cb5d9d7 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[82] hash=0x813f21223260a40a {at=1 fuse=3 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=6 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[83] hash=0x6938814926cdb2b8 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[84] hash=0x9a265f2f7a885cc1 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[85] hash=0x9064ccbd678660de {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=1 tlb_repair=0 roofline_ns=1.83e+06
+raw[86] hash=0x49137382988b64db {at=2 fuse=2 inline=2 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.919e+07
+raw[87] hash=0x10d73970d52421cd {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[88] hash=0x4c056bfbe2daed70 {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=7} feasible=1 tlb_repair=0 roofline_ns=2.416e+06
+raw[89] hash=0x42f5e2ea0942b536 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=5} feasible=1 tlb_repair=0 roofline_ns=1.866e+06
+raw[90] hash=0xc21e47dbd17db387 {at=2 fuse=3 inline=1 mem_Stack=1 par=3 root=3 specialize=1 unroll=3 vec=7} feasible=1 tlb_repair=0 roofline_ns=2.43e+06
+raw[91] hash=0xaa20a0258e585f1f {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=0 tlb_repair=0 roofline_ns=1.629e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[92] hash=0xacac51cf9e1cf727 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=0 tlb_repair=0 roofline_ns=1.367e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p2_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[93] hash=0x3052c0ccc64a79ba {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} feasible=1 tlb_repair=0 roofline_ns=1.367e+06
+raw[94] hash=0x7eca217a846d0075 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=7} feasible=1 tlb_repair=0 roofline_ns=3.484e+06
+raw[95] hash=0xe2c7f5b73202dae8 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=7} feasible=0 tlb_repair=0 roofline_ns=1.351e+08 reject=Rule 1 (CPU L1D cap): inner ComputeAt tile for 'iir_p1_blur' requires 65536 B > 0.75 * L1D (49152 B)
+raw[96] hash=0x8acefcfbcc1f2227 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.072e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[97] hash=0xa9a85860f022f293 {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.932e+06
+raw[98] hash=0x26a2a769cfc1f857 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.075e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[99] hash=0xa693de49a11a5dcb {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.935e+06
+raw[100] hash=0x281d7c69b19b388a {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.07e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[101] hash=0xfec02c705c9df206 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.93e+06
+raw[102] hash=0xf85a718b41d5addf {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.077e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[103] hash=0x1036f02240a31a7b {fuse=4 inline=3 par=5 root=3 specialize=1 unroll=5 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.937e+06
+raw[104] hash=0xa4c460226ecc65b5 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.073e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[105] hash=0xa83b98cfb6040791 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.933e+06
+raw[106] hash=0x1c6980ffaa3e4d94 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.813e+06
+raw[107] hash=0xc1ea195bbba1205c {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.079e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[108] hash=0xe5112619dceed328 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.939e+06
+raw[109] hash=0x523ae47c31566bb4 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=0 tlb_repair=0 roofline_ns=2.121e+06 reject=Rule 1 (CPU L1D cap): root loop 'iir_p1_blur' tile (80x64) working set 98304 B > L1D budget (81920 B)
+raw[110] hash=0x0035d4075f2183e0 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} feasible=1 tlb_repair=0 roofline_ns=1.981e+06
 ranked=24 unique=111 feasible=72 soft_fallback=0
 reject_histogram Rule 1 (CPU L1D cap)=39
 archetypes=[cpu_tile_fused_2d,cpu_tile_fused_2d+perm_in,cpu_conservative_root,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d+perm_in,cpu_tile_fused_2d,cpu_tile_fused_2d,cpu_conservative_root,cpu_conservative_root,cpu_conservative_root,cpu_tile_fused_2d,cpu_conservative_root,cpu_conservative_root,cpu_tile_fused_2d]
-ranked[0] hash=0x5693ec3ce89beb51 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=2.432e+05
-ranked[1] hash=0x240d66a862e16654 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} roofline_ns=3.5e+05
-ranked[2] hash=0x2d67b38301711088 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} roofline_ns=1.425e+06
-ranked[3] hash=0x709c3dfae91d4429 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=2.842e+05
-ranked[4] hash=0x20a8566d309b8670 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=2.87e+05
-ranked[5] hash=0xf9d34337e0fae902 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=3.316e+05
-ranked[6] hash=0x38ff463e77f3f90a {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=3.726e+05
-ranked[7] hash=0xc596c7a49311c72b {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=3.754e+05
-ranked[8] hash=0xfa21eb0a7590a5f7 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=3.136e+05
-ranked[9] hash=0xd8b4862ad6ceead4 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=4.02e+05
-ranked[10] hash=0x9a34224cc623e767 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} roofline_ns=4.384e+05
-ranked[11] hash=0xf75304824cf6c9ba {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=3.66e+05
-ranked[12] hash=0x8b1fe6163643aa59 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=4.544e+05
-ranked[13] hash=0x271aa8a114d4d444 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} roofline_ns=4.911e+05
-ranked[14] hash=0xe180746ec18bfa97 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} roofline_ns=5.795e+05
-ranked[15] hash=0xd9d3a551dde0e74f {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=9} roofline_ns=8.079e+05
-ranked[16] hash=0x8d786ca85c7867f4 {at=2 fuse=3 inline=1 mem_Stack=1 par=3 root=3 specialize=1 unroll=3 vec=9} roofline_ns=8.963e+05
-ranked[17] hash=0xaba3407a910daacd {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} roofline_ns=1.427e+06
-ranked[18] hash=0x2b8036a08b93292b {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} roofline_ns=1.444e+06
-ranked[19] hash=0x21ac2a645216de91 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} roofline_ns=1.494e+06
-ranked[20] hash=0x804b97a33267f40e {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} roofline_ns=1.863e+06
-ranked[21] hash=0xa2d8c6f292ab6efc {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} roofline_ns=1.837e+06
-ranked[22] hash=0x7ec3e3ed7378d58d {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=5} roofline_ns=1.906e+06
-ranked[23] hash=0x8a4407d8f9da7e6f {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=7} roofline_ns=2.462e+06
+ranked[0] hash=0x1a16c5a872a1b9c4 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=2.432e+05
+ranked[1] hash=0xe4fb74b325921151 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} roofline_ns=3.5e+05
+ranked[2] hash=0xe83f3e1f24f0e3f5 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} roofline_ns=1.425e+06
+ranked[3] hash=0x4f0575f0359fbddc {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=2.842e+05
+ranked[4] hash=0x6a19c097dbb475fd {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=2.87e+05
+ranked[5] hash=0x83e7b5d7484087c7 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=3.316e+05
+ranked[6] hash=0x537bd5f24b393d2f {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=3.726e+05
+ranked[7] hash=0x9677bb028b6b52e6 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=3.754e+05
+ranked[8] hash=0xac3c66560da6289a {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=3.136e+05
+ranked[9] hash=0x3c39ea99f62636f9 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=4.02e+05
+ranked[10] hash=0xe3df5a2b71c49242 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} roofline_ns=4.384e+05
+ranked[11] hash=0x1a1c117d262418af {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} roofline_ns=3.66e+05
+ranked[12] hash=0xff0d6a5706e0287c {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9} roofline_ns=4.544e+05
+ranked[13] hash=0x7f6026b029c633c1 {at=3 fuse=1 inline=1 par=2 root=2 specialize=1 unroll=6 vec=9} roofline_ns=4.911e+05
+ranked[14] hash=0x15370f8b31995982 {at=2 fuse=2 inline=1 par=3 root=3 specialize=1 unroll=6 vec=9} roofline_ns=5.795e+05
+ranked[15] hash=0x4a4905cadc6d6c9e {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=9} roofline_ns=8.079e+05
+ranked[16] hash=0x63185c160bec116d {at=2 fuse=3 inline=1 mem_Stack=1 par=3 root=3 specialize=1 unroll=3 vec=9} roofline_ns=8.963e+05
+ranked[17] hash=0x5cde6bb8ec1d36e8 {fuse=5 inline=2 par=6 root=4 specialize=1 unroll=5 vec=8} roofline_ns=1.427e+06
+ranked[18] hash=0xb308bc39e6028cb0 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8} roofline_ns=1.444e+06
+ranked[19] hash=0xeb6f94988cba979a {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=7} roofline_ns=1.494e+06
+ranked[20] hash=0xa716d752ddbdb0d3 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8} roofline_ns=1.863e+06
+ranked[21] hash=0xb1f357720f2e7529 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6} roofline_ns=1.837e+06
+ranked[22] hash=0x42f5e2ea0942b536 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=5} roofline_ns=1.906e+06
+ranked[23] hash=0x4c056bfbe2daed70 {at=3 fuse=2 inline=1 mem_Stack=1 par=2 root=2 specialize=1 unroll=3 vec=7} roofline_ns=2.462e+06
 roofline_winner_ns=2.432e+05
-== roofline_winner hash=0x5693ec3ce89beb51 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} ==
+== roofline_winner hash=0x1a16c5a872a1b9c4 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9} ==
 (void)target;
 Func iir_out = pipeline.get_func(5);
 Func iir_p2_blur = pipeline.get_func(4);
@@ -589,30 +589,30 @@ iir_src
     .compute_at(iir_transpose_1, pg_par);
 
 == default_registry(analytical_seed) moves=13 ==
-FuseSubgraph func=iir_out hash=0x38ff463e77f3f90a delta=-1.078e+05 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9}
-FuseSubgraph func=iir_out hash=0x709c3dfae91d4429 delta=-1.078e+05 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-FuseSubgraph func=iir_out hash=0xbf74c8ba455aab0e delta=-1.078e+05 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8}
-PlaceFunc:GroupMerge func=iir_p1_blur hash=0xc87fd6f1e302dc57 delta=-5.311e+04 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8}
-PlaceFunc:GroupMerge func=iir_p2_blur hash=0x342fd65e8a389b74 delta=-5.311e+04 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8}
-PlaceFunc:GroupMerge func=iir_transpose_1 hash=0x73d1d070b82f14a1 delta=-3.32e+04 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
-TuneLoops:CacheBlockTiling func=iir_out hash=0x049aeea3a4f225c5 delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
-TuneLoops:CacheBlockTiling func=iir_p1_blur hash=0x7d23c33e9ed4613a delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
-TuneLoops:CacheBlockTiling func=iir_p2_blur hash=0x5f2c079afcf0c7f2 delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
-TuneLoops:CacheBlockTiling func=iir_transpose_1 hash=0xfae750aae7366d45 delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
-TuneLoops:TransposeScanTiling func=iir_out hash=0x2b8036a08b93292b delta=-1.431e+05 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
-TuneLoops:TransposeScanTiling func=iir_out hash=0x9662783f8b379acb delta=-1.431e+05 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
-TuneLoops:TransposeScanTiling func=iir_out hash=0xd7e266996fb567b0 delta=-1.431e+05 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 vec=8}
+FuseSubgraph func=iir_out hash=0x4f0575f0359fbddc delta=-1.078e+05 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+FuseSubgraph func=iir_out hash=0x537bd5f24b393d2f delta=-1.078e+05 {at=2 fuse=3 inline=1 par=3 root=3 specialize=1 unroll=4 vec=9}
+FuseSubgraph func=iir_out hash=0x9aad44c3457f3b93 delta=-1.078e+05 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 unroll=4 vec=8}
+PlaceFunc:GroupMerge func=iir_p1_blur hash=0xc5c212ef1e8f1a0a delta=-5.311e+04 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8}
+PlaceFunc:GroupMerge func=iir_p2_blur hash=0x898c690d3183c739 delta=-5.311e+04 {at=1 fuse=4 hoist=1 inline=2 par=4 root=3 specialize=1 unroll=5 vec=8}
+PlaceFunc:GroupMerge func=iir_transpose_1 hash=0xdcd9c973c096e974 delta=-3.32e+04 {fuse=5 inline=3 par=5 root=3 specialize=1 unroll=4 vec=6}
+TuneLoops:CacheBlockTiling func=iir_out hash=0xc25f8addc9917318 delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
+TuneLoops:CacheBlockTiling func=iir_p1_blur hash=0xf022f0ed4fd3171f delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
+TuneLoops:CacheBlockTiling func=iir_p2_blur hash=0x6bd0563ad107beb7 delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
+TuneLoops:CacheBlockTiling func=iir_transpose_1 hash=0x9acfaf65bb08bc18 delta=-2483 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
+TuneLoops:TransposeScanTiling func=iir_out hash=0x0397f59ba95acb30 delta=-1.431e+05 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
+TuneLoops:TransposeScanTiling func=iir_out hash=0x85c9017aeef0086d delta=-1.431e+05 {at=2 fuse=2 inline=2 par=2 root=2 specialize=1 vec=8}
+TuneLoops:TransposeScanTiling func=iir_out hash=0xb308bc39e6028cb0 delta=-1.431e+05 {fuse=6 inline=2 par=6 root=4 specialize=1 unroll=4 vec=8}
 synthetic_bottlenecks=[2,4,1]
 == cegar_registry_raw(roofline_winner) moves=12 ==
-TuneExecution:NeverPartition func=iir_p1_blur hash=0x01f3af7795696ed8 delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneExecution:NeverPartition func=iir_p2_blur hash=0xce9476c5d1058fca delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneExecution:PolymorphicEnvelope func=iir_out hash=0x818a4a0ac0671443 delta=-1.927e+05 {at=3 fuse=2 inline=1 par=2 root=2 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x496cccf65a5fe755 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x5693ec3ce89beb51 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_p1_blur hash=0xc676040fc65b1c7b delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x4dfc6d6c19f8c6a7 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x5693ec3ce89beb51 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_p2_blur hash=0xfadd4e45067cca0d delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
-TuneLoops:TileAndUnroll func=iir_src hash=0x2fb994e6910cd425 delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
-TuneLoops:TileAndUnroll func=iir_src hash=0xa2a3f263831e6723 delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
-TuneLoops:TileAndUnroll func=iir_src hash=0xdffd96d1f97a82dd delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneExecution:NeverPartition func=iir_p1_blur hash=0x7ff61474bd928a5d delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneExecution:NeverPartition func=iir_p2_blur hash=0xb245fee4c465348f delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneExecution:PolymorphicEnvelope func=iir_out hash=0x1cfbf1a336c7d923 delta=-1.927e+05 {at=3 fuse=2 inline=1 par=2 root=2 specialize=2 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x1a16c5a872a1b9c4 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x1e82c1020d3a4bce delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p1_blur hash=0x571e84237949faa8 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x116c176163d66e00 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x1a16c5a872a1b9c4 delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_p2_blur hash=0x2ebb6740adda06fa delta=-6.291e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_src hash=0x29be14fd84665c36 delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}
+TuneLoops:TileAndUnroll func=iir_src hash=0xeea3b5d8b5f34e90 delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=4 vec=9}
+TuneLoops:TileAndUnroll func=iir_src hash=0xffff9284bbefedb8 delta=-3.146e+04 {at=3 fuse=2 inline=1 par=2 root=2 specialize=1 unroll=5 vec=9}

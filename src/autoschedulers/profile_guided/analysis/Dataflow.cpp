@@ -644,11 +644,74 @@ const Subgraph *resolve_subgraph(const FuncGraphInfo &dag, int subgraph_id, Subg
 
 namespace {
 
-std::optional<int64_t> eval_box_expr_i64(const Expr &e, const Scope<Interval> &scope, bool take_upper) {
+const std::map<std::string, Expr> &resolve_dag_estimate_subs(
+    const FuncGraphInfo &dag,
+    std::map<std::string, Expr> &fallback_storage) {
+    if (!dag.estimate_substitutions.empty() || dag.inferred_args.empty()) {
+        return dag.estimate_substitutions;
+    }
+    fallback_storage = build_argument_estimate_substitutions(dag.inferred_args);
+    return fallback_storage;
+}
+
+const std::map<std::string, Expr> &filter_definition_estimate_subs(
+    const std::map<std::string, Expr> &estimate_subs,
+    const std::vector<std::string> &pure_args,
+    const Definition &def,
+    std::map<std::string, Expr> &filtered_storage) {
+    if (estimate_subs.empty()) {
+        return estimate_subs;
+    }
+    bool any_shadowed = false;
+    for (const std::string &a : pure_args) {
+        if (estimate_subs.find(a) != estimate_subs.end()) {
+            any_shadowed = true;
+            break;
+        }
+    }
+    if (!any_shadowed && def.defined()) {
+        for (const ReductionVariable &rv : def.schedule().rvars()) {
+            if (estimate_subs.find(rv.var) != estimate_subs.end()) {
+                any_shadowed = true;
+                break;
+            }
+        }
+    }
+    if (!any_shadowed) {
+        return estimate_subs;
+    }
+    filtered_storage = estimate_subs;
+    for (const std::string &a : pure_args) {
+        filtered_storage.erase(a);
+    }
+    if (def.defined()) {
+        for (const ReductionVariable &rv : def.schedule().rvars()) {
+            filtered_storage.erase(rv.var);
+        }
+    }
+    return filtered_storage;
+}
+
+std::optional<int64_t> eval_box_expr_i64(
+    const Expr &e,
+    const Scope<Interval> &scope,
+    bool take_upper,
+    const std::map<std::string, Expr> *estimate_subs = nullptr) {
     if (!e.defined()) {
         return std::nullopt;
     }
-    Expr simp = simplify(e);
+    Expr simp = (estimate_subs != nullptr && !estimate_subs->empty()) ?
+                    substitute_argument_estimates_safe(*estimate_subs, e, /*simplify_if_changed=*/true) :
+                    e;
+    if (auto ci = as_const_int(simp)) {
+        return *ci;
+    }
+    if (auto cu = as_const_uint(simp)) {
+        if (*cu <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return static_cast<int64_t>(*cu);
+        }
+    }
+    simp = simplify(simp);
     if (auto ci = as_const_int(simp)) {
         return *ci;
     }
@@ -662,7 +725,10 @@ std::optional<int64_t> eval_box_expr_i64(const Expr &e, const Scope<Interval> &s
     if (!bound_e.defined()) {
         return std::nullopt;
     }
-    Expr sb = simplify(bound_e);
+    Expr sub_b = (estimate_subs != nullptr && !estimate_subs->empty()) ?
+                     substitute_argument_estimates_safe(*estimate_subs, bound_e, /*simplify_if_changed=*/true) :
+                     bound_e;
+    Expr sb = simplify(sub_b);
     if (auto ci = as_const_int(sb)) {
         return *ci;
     }
@@ -690,35 +756,15 @@ std::vector<bool> detect_pinned_update_lhs_dims(const FuncNode &producer, size_t
     return pinned;
 }
 
-// Builds an interval `Scope` binding scalar/buffer parameter estimates from `dag` and
+// Builds an interval `Scope` binding scalar/buffer parameter estimates from `estimate_subs` and
 // centering `consumer`'s pure dimensions on interior tiles of width `consumer_box_extents`.
-Scope<Interval> build_consumer_box_scope(const FuncGraphInfo &dag,
+Scope<Interval> build_consumer_box_scope(const std::map<std::string, Expr> &estimate_subs,
                                          const FuncNode &consumer,
                                          const std::vector<int64_t> &consumer_box_extents) {
     Scope<Interval> scope;
-    for (const Argument &arg : dag.inferred_args) {
-        if (!arg.is_buffer() && arg.argument_estimates.scalar_estimate.defined()) {
-            if (auto sv = as_const_int(simplify(arg.argument_estimates.scalar_estimate))) {
-                Expr e = Int(32).can_represent(*sv) ? Expr(static_cast<int32_t>(*sv)) : Expr();
-                if (e.defined()) {
-                    scope.push(arg.name, Interval(e, e));
-                }
-            }
-            continue;
-        }
-        if (!arg.is_buffer()) {
-            continue;
-        }
-        for (size_t bd = 0; bd < arg.argument_estimates.buffer_estimates.size(); ++bd) {
-            const auto &br = arg.argument_estimates.buffer_estimates[bd];
-            auto bm = br.min.defined() ? as_const_int(simplify(br.min)) : std::optional<int64_t>(0);
-            auto be = br.extent.defined() ? as_const_int(simplify(br.extent)) : std::optional<int64_t>();
-            if (bm && be) {
-                scope.push(arg.name + ".min." + std::to_string(bd),
-                           Interval(Expr(static_cast<int32_t>(*bm)), Expr(static_cast<int32_t>(*bm))));
-                scope.push(arg.name + ".extent." + std::to_string(bd),
-                           Interval(Expr(static_cast<int32_t>(*be)), Expr(static_cast<int32_t>(*be))));
-            }
+    for (const auto &[name, val] : estimate_subs) {
+        if (val.defined()) {
+            scope.push(name, Interval(val, val));
         }
     }
 
@@ -741,22 +787,38 @@ Scope<Interval> build_consumer_box_scope(const FuncGraphInfo &dag,
 }
 
 // Merges `Internal::box_required` footprints of `producer_name` across `def`'s values,
-// LHS args, and predicate under `parent_scope` extended with `def`'s RVar intervals
-// (narrowed to `fixed_rvar_extents` when computed inside an enclosing consumer RVar loop).
-// Expands `merged` in place.
+// LHS args, and predicate (after substituting `estimate_subs` into copied `Expr`s) under
+// `parent_scope` extended with `def`'s RVar intervals (narrowed to `fixed_rvar_extents` when
+// computed inside an enclosing consumer RVar loop). Expands `merged` in place.
 void accumulate_definition_box_required(const Definition &def,
+                                        const std::vector<std::string> &pure_args,
                                         const std::string &producer_name,
                                         const Scope<Interval> &parent_scope,
+                                        const std::map<std::string, Expr> &estimate_subs,
+                                        const FuncValueBounds &func_val_bounds,
                                         const std::map<std::string, int64_t> *fixed_rvar_extents,
                                         Box &merged) {
     if (!def.defined()) {
         return;
     }
+    std::map<std::string, Expr> filtered_subs;
+    const std::map<std::string, Expr> &active_subs =
+        filter_definition_estimate_subs(estimate_subs, pure_args, def, filtered_subs);
+    auto sub_est = [&](const Expr &e) -> Expr {
+        if (!e.defined() || active_subs.empty()) {
+            return e;
+        }
+        return substitute_argument_estimates_safe(active_subs, e, /*simplify_if_changed=*/true);
+    };
+
     Scope<Interval> st_scope;
     st_scope.set_containing_scope(&parent_scope);
     for (const ReductionVariable &rv : def.schedule().rvars()) {
-        int64_t rmin = eval_box_expr_i64(rv.min, st_scope, false).value_or(0);
-        const int64_t full_rext = (std::max)(int64_t{1}, eval_box_expr_i64(rv.extent, st_scope, true).value_or(16));
+        Expr rmin_e = sub_est(rv.min);
+        Expr rext_e = sub_est(rv.extent);
+        int64_t rmin = eval_box_expr_i64(rmin_e, st_scope, false, &active_subs).value_or(0);
+        const int64_t full_rext =
+            (std::max)(int64_t{1}, eval_box_expr_i64(rext_e, st_scope, true, &active_subs).value_or(16));
         int64_t active_rext = full_rext;
         if (fixed_rvar_extents != nullptr) {
             if (auto fit = fixed_rvar_extents->find(rv.var); fit != fixed_rvar_extents->end()) {
@@ -771,16 +833,17 @@ void accumulate_definition_box_required(const Definition &def,
     }
     for (const Expr &v : def.values()) {
         if (v.defined()) {
-            merge_boxes(merged, box_required(v, producer_name, st_scope));
+            merge_boxes(merged, box_required(sub_est(v), producer_name, st_scope, func_val_bounds));
         }
     }
     for (const Expr &a : def.args()) {
         if (a.defined()) {
-            merge_boxes(merged, box_required(a, producer_name, st_scope));
+            merge_boxes(merged, box_required(sub_est(a), producer_name, st_scope, func_val_bounds));
         }
     }
     if (def.predicate().defined()) {
-        merge_boxes(merged, box_required(def.predicate(), producer_name, st_scope));
+        merge_boxes(merged,
+                    box_required(sub_est(def.predicate()), producer_name, st_scope, func_val_bounds));
     }
 }
 
@@ -798,14 +861,19 @@ bool try_compute_exact_box_required(const FuncGraphInfo &dag,
     if (!consumer.func.get_contents().defined() || is_extern_func(consumer)) {
         return false;
     }
+    std::map<std::string, Expr> fallback_subs;
+    const std::map<std::string, Expr> &estimate_subs = resolve_dag_estimate_subs(dag, fallback_subs);
+    const std::vector<std::string> &c_args = consumer.func.args();
     const size_t p_dims = producer.root_bounds.size();
     auto eval_with_scope = [&](const Scope<Interval> &scope, std::vector<int64_t> &ext_out) -> bool {
         Box merged;
         accumulate_definition_box_required(
-            consumer.func.definition(), producer.name, scope, fixed_rvar_extents, merged);
+            consumer.func.definition(), c_args, producer.name, scope, estimate_subs,
+            dag.estimated_func_value_bounds, fixed_rvar_extents, merged);
         for (const Definition &upd : consumer.func.updates()) {
             accumulate_definition_box_required(
-                upd, producer.name, scope, fixed_rvar_extents, merged);
+                upd, c_args, producer.name, scope, estimate_subs,
+                dag.estimated_func_value_bounds, fixed_rvar_extents, merged);
         }
         if (merged.size() != p_dims) {
             return false;
@@ -817,8 +885,8 @@ bool try_compute_exact_box_required(const FuncGraphInfo &dag,
                 ext_out[d] = (std::max)(int64_t{1}, producer.root_bounds[d].extent_est);
                 continue;
             }
-            auto bmin = eval_box_expr_i64(merged[d].min, scope, false);
-            auto bmax = eval_box_expr_i64(merged[d].max, scope, true);
+            auto bmin = eval_box_expr_i64(merged[d].min, scope, false, &estimate_subs);
+            auto bmax = eval_box_expr_i64(merged[d].max, scope, true, &estimate_subs);
             if (!bmin || !bmax || *bmax < *bmin) {
                 // Partial data-dependent gather (e.g., `blury(x/8, y/8, zi, c)`): clamp only the
                 // unbounded gather axis `d` to its full extent while preserving exact affine/decimated
@@ -834,7 +902,7 @@ bool try_compute_exact_box_required(const FuncGraphInfo &dag,
         return any_dim_bounded;
     };
 
-    Scope<Interval> scope = build_consumer_box_scope(dag, consumer, consumer_box_extents);
+    Scope<Interval> scope = build_consumer_box_scope(estimate_subs, consumer, consumer_box_extents);
     std::vector<int64_t> exact_ext;
     if (!eval_with_scope(scope, exact_ext)) {
         return false;
@@ -1143,14 +1211,20 @@ int64_t stage_points(const FuncNode &node, const StageAnalysis &sa) {
                               domain_points(sa.rvars));
 }
 
-int64_t estimated_buffer_bytes(const Argument &arg) {
+int64_t estimated_buffer_bytes(const Argument &arg,
+                               const std::map<std::string, Expr> &estimate_subs) {
     const Region &region = arg.argument_estimates.buffer_estimates;
     if (region.empty() || static_cast<int>(region.size()) != arg.dimensions) {
         return 0;
     }
     int64_t points = 1;
     for (const Range &r : region) {
-        const std::optional<int64_t> extent = as_const_int(r.extent);
+        if (!r.extent.defined()) {
+            return 0;
+        }
+        Expr ext_e = substitute_argument_estimates_safe(
+            estimate_subs, r.extent, /*simplify_if_changed=*/true);
+        const std::optional<int64_t> extent = as_const_int(simplify(ext_e));
         if (!extent) {
             return 0;
         }
@@ -1163,6 +1237,8 @@ int64_t estimated_buffer_bytes(const Argument &arg) {
 
 PipelineWork compute_pipeline_work(const FuncGraphInfo &dag) {
     PipelineWork work;
+    std::map<std::string, Expr> fallback_subs;
+    const std::map<std::string, Expr> &estimate_subs = resolve_dag_estimate_subs(dag, fallback_subs);
     for (const FuncNode &node : dag.nodes) {
         if (node.is_extern || (node.is_wrapper && node.producers.empty())) {
             continue;
@@ -1213,7 +1289,7 @@ PipelineWork compute_pipeline_work(const FuncGraphInfo &dag) {
     }
     for (const Argument &arg : dag.inferred_args) {
         if (arg.is_buffer()) {
-            work.input_bytes += estimated_buffer_bytes(arg);
+            work.input_bytes += estimated_buffer_bytes(arg, estimate_subs);
         }
     }
     return work;

@@ -64,7 +64,7 @@ std::map<std::string, uint64_t> compute_stage_var_extents(const FuncNode &node,
 std::pair<uint64_t, uint64_t> infer_tile_xy(const FuncNode &node, const FuncScheduleSpec &spec);
 
 // Returns true when planar dimension `dim_var` (`d >= 2`) sits outside all spatial (`x`/`y`)
-// tile loops in `host_spec.stages[0].reorder_vars`, keeping only 1 plane active per tile.
+// tile loops in `host_spec.stages[0]`, keeping only 1 plane active per tile.
 bool is_channel_hoisted_outside_spatial_tile(const FuncNode &host_node,
                                              const FuncScheduleSpec &host_spec,
                                              const std::string &dim_var);

@@ -132,7 +132,7 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
                                            const FuncScheduleSpec &spec,
                                            const FuncNode &node,
                                            const StageDimsInfo &dims,
-                                           const CPUCandidateConfig &cpu_cfg,
+                                           const ScopeTilePlan &plan,
                                            const HardwareProfile &hw,
                                            int natural_v,
                                            int eff_threads,
@@ -158,7 +158,7 @@ void apply_cpu_sequential_recurrence_stage(StageScheduleSpec &st,
         xi_var = make_unique_var("pg_xi", used_vars);
         // Align parallel/tiled `dx` strips to >= 2 cache lines (e.g., 32 floats = 128 B = 4 AVX2 vectors)
         // and unroll `xti_var` when `ux <= 4` so 4 independent SIMD chains overlap 4-cycle FMA latency!
-        const int req_ux = cpu_cfg.unroll_x > 1 ? clamp_int(cpu_cfg.unroll_x, 2, 4) : 4;
+        const int req_ux = plan.micro_x > 1 ? clamp_int(plan.micro_x, 2, 4) : 4;
         const int safe_cl_strip = (std::max)({v_lanes * req_ux, cache_line_elems * 2});
         const int64_t avail_aligned = (dx.extent_est / v_lanes) * v_lanes;
         const int eff_strip = static_cast<int>((std::min<int64_t>)(safe_cl_strip, avail_aligned));
@@ -226,7 +226,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
                                     const FuncNode &node,
                                     const StageDimsInfo &dims,
                                     const AssocCheckInfo &assoc,
-                                    const CPUCandidateConfig &cpu_cfg,
+                                    const ScopeTilePlan &plan,
                                     int eff_threads,
                                     int reg_unroll_cap,
                                     bool has_parallelism_deficit,
@@ -234,11 +234,11 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
     const bool is_root = (spec.placement == PlacementKind::ComputeRoot);
     const DimBound &outer_rv = dims.rvars.back();
 
-    if (cpu_cfg.rdom_strategy == RDomStrategy::RFactorParallel &&
+    if (plan.rdom_strategy == RDomStrategy::RFactorParallel &&
         is_root && has_parallelism_deficit &&
         assoc.associative && assoc.all_binary_self_update &&
         outer_rv.extent_est >= 16) {
-        const int chunk = compute_rfactor_chunk(outer_rv.extent_est, cpu_cfg.rfactor_split, 2, 16);
+        const int chunk = compute_rfactor_chunk(outer_rv.extent_est, plan.rfactor_split, 2, 16);
         enable_rfactor(st, outer_rv.var, chunk, /*vectorize_intermediate=*/false, used_vars);
         if (!dims.pure_dims.empty() && eff_threads > 1 && dims.pure_dims.back().extent_est >= 4) {
             st.bindings.push_back({dims.pure_dims.back().var, LoopAnnotation::Parallel, false});
@@ -246,7 +246,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
         return;
     }
 
-    if (cpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel &&
+    if (plan.rdom_strategy == RDomStrategy::AtomicParallel &&
         is_root && (dims.pure_dims.empty() || has_parallelism_deficit) && eff_threads > 1 &&
         assoc.associative && assoc.commutative && !assoc.lhs_self_referential &&
         outer_rv.extent_est >= 64) {
@@ -272,7 +272,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
     for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
         if (dims.pure_dims[i].extent_est >= 2 &&
             (dims.pure_dims[i].extent_est <= reg_unroll_cap ||
-             (cpu_cfg.inner_permute_non_stride1 && dims.pure_dims[i].extent_est <= 32 &&
+             (plan.inner_permute_non_stride1 && dims.pure_dims[i].extent_est <= 32 &&
               dims.pure_dims.size() >= 2))) {
             inner_p = i;
             break;
@@ -318,7 +318,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
         const bool inner_is_unsplit_stride1 = (outer_pures.size() >= 2 &&
                                                outer_pures[outer_pures.size() - 2] == stride1_var);
         if (outer_pures.size() >= 2 &&
-            cpu_cfg.fuse_outer_parallel &&
+            plan.fuse_outer_parallel &&
             !inner_is_unsplit_stride1 &&
             outermost_ext < 2 * static_cast<int64_t>(eff_threads)) {
             std::string par_var = make_unique_var("pg_par", used_vars);
@@ -339,7 +339,7 @@ void apply_cpu_scatter_update_stage(StageScheduleSpec &st,
 bool try_schedule_cpu_rfactor_reduction(StageScheduleSpec &st,
                                         const StageDimsInfo &dims,
                                         const AssocCheckInfo &assoc,
-                                        const CPUCandidateConfig &cpu_cfg,
+                                        const ScopeTilePlan &plan,
                                         bool is_root,
                                         int natural_v,
                                         int eff_threads,
@@ -349,13 +349,13 @@ bool try_schedule_cpu_rfactor_reduction(StageScheduleSpec &st,
     const DimBound &target_rv = dims.rvars[best_rf_idx];
     const bool can_rfactor = assoc.associative && assoc.all_binary_self_update &&
                              target_rv.extent_est >= 8 && has_parallelism_deficit;
-    if (!(cpu_cfg.rdom_strategy == RDomStrategy::RFactorParallel && is_root && can_rfactor)) {
+    if (!(plan.rdom_strategy == RDomStrategy::RFactorParallel && is_root && can_rfactor)) {
         return false;
     }
 
     const bool vec_intm = dims.pure_dims.empty();
-    const int req_slices = cpu_cfg.rfactor_split > 1 ? cpu_cfg.rfactor_split :
-                                                       (vec_intm ? natural_v : eff_threads);
+    const int req_slices = plan.rfactor_split > 1 ? plan.rfactor_split :
+                                                    (vec_intm ? natural_v : eff_threads);
     const int chunk = compute_rfactor_chunk(target_rv.extent_est, req_slices, vec_intm ? 1 : 2, 32);
 
     enable_rfactor(st, target_rv.var, chunk, /*vectorize_intermediate=*/vec_intm, used_vars);
@@ -392,11 +392,11 @@ struct CPUReductionAxes {
 CPUReductionAxes select_cpu_reduction_pure_axes(const FuncNode &node,
                                                 const StageDimsInfo &dims,
                                                 const StageAnalysis *sa,
-                                                const CPUCandidateConfig &cpu_cfg,
+                                                const ScopeTilePlan &plan,
                                                 const GrammarConfig &gtune,
                                                 int natural_v) {
     CPUReductionAxes ax;
-    if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis && sa &&
+    if (plan.prefer_reuse_axis && gtune.enable_reuse_matrix_axis && sa &&
         sa->reuse_lane_dim >= 0 &&
         static_cast<size_t>(sa->reuse_lane_dim) < dims.pure_dims.size() &&
         dims.pure_dims[sa->reuse_lane_dim].extent_est >= natural_v &&
@@ -459,32 +459,32 @@ CPUReductionPureSplits split_cpu_reduction_pure_axes(StageScheduleSpec &st,
                                                      bool expose_outer_rvar,
                                                      int natural_v,
                                                      int max_acc_regs,
-                                                     const CPUCandidateConfig &cpu_cfg,
+                                                     const ScopeTilePlan &plan,
                                                      const GrammarConfig &gtune,
                                                      std::set<std::string> &used_vars) {
     CPUReductionPureSplits ps;
     const DimBound &dx = dims.pure_dims[ax.vec_dim_idx];
     const int narrow_mult = compute_cpu_narrow_simd_mult(node, sa, max_acc_regs, gtune);
-    const int req_v_mult = clamp_int((std::max)(cpu_cfg.vec_width_mult, narrow_mult), 1, gtune.max_vector_multiple);
+    const int req_v_mult = clamp_int((std::max)(plan.vec_width_mult, narrow_mult), 1, gtune.max_vector_multiple);
     const int base_v = (dx.extent_est >= static_cast<int64_t>(natural_v) * req_v_mult) ?
                            (natural_v * req_v_mult) :
                            natural_v;
     ps.v_lanes = effective_vector_lanes(base_v, dx.extent_est);
-    ps.ux = (cpu_cfg.unroll_x > 1 && ps.v_lanes >= 2 &&
-             dx.extent_est >= static_cast<int64_t>(ps.v_lanes) * cpu_cfg.unroll_x) ?
-                (std::min)(cpu_cfg.unroll_x, max_acc_regs) :
+    ps.ux = (plan.micro_x > 1 && ps.v_lanes >= 2 &&
+             dx.extent_est >= static_cast<int64_t>(ps.v_lanes) * plan.micro_x) ?
+                (std::min)(plan.micro_x, max_acc_regs) :
                 1;
 
     ps.xo_var = dx.var;
     ps.use_outer_2d_tile_x =
-        (is_root && expose_outer_rvar && cpu_cfg.tile_x > ps.v_lanes * ps.ux &&
-         dx.extent_est >= static_cast<int64_t>(cpu_cfg.tile_x) * 2);
+        (is_root && expose_outer_rvar && plan.tile_x > ps.v_lanes * ps.ux &&
+         dx.extent_est >= static_cast<int64_t>(plan.tile_x) * 2);
 
     if (ps.v_lanes >= 2) {
         ps.xo_var = make_unique_var(kVecTileOuterPrefix, used_vars);
         ps.xi_var = make_unique_var("pg_xi", used_vars);
         if (ps.use_outer_2d_tile_x) {
-            const int tx_l2 = align_up_quantum(cpu_cfg.tile_x, ps.v_lanes);
+            const int tx_l2 = align_up_quantum(plan.tile_x, ps.v_lanes);
             std::string xtile = make_unique_var("pg_xtile", used_vars);
             ps.xti_var = make_unique_var("pg_xti", used_vars);
             st.splits.push_back({dx.var, ps.xo_var, xtile, tx_l2, TailStrategy::GuardWithIf, false});
@@ -506,18 +506,18 @@ CPUReductionPureSplits split_cpu_reduction_pure_axes(StageScheduleSpec &st,
     const int rem_acc_y = (std::max)(1, max_acc_regs / ps.ux);
     if (ax.y_dim_idx >= 0) {
         const DimBound &dy = dims.pure_dims[ax.y_dim_idx];
-        if (is_root && cpu_cfg.tile_y >= 2 && dy.extent_est > cpu_cfg.tile_y) {
+        if (is_root && plan.tile_y >= 2 && dy.extent_est > plan.tile_y) {
             ps.yo_var = make_unique_var("pg_yo", used_vars);
             ps.yi_var = make_unique_var("pg_yi", used_vars);
-            st.splits.push_back({dy.var, ps.yo_var, ps.yi_var, cpu_cfg.tile_y, TailStrategy::GuardWithIf, false});
-            if (cpu_cfg.unroll_y > 1 && cpu_cfg.tile_y <= rem_acc_y) {
+            st.splits.push_back({dy.var, ps.yo_var, ps.yi_var, plan.tile_y, TailStrategy::GuardWithIf, false});
+            if (plan.micro_y > 1 && plan.tile_y <= rem_acc_y) {
                 st.bindings.push_back({ps.yi_var, LoopAnnotation::Unroll, false});
                 ps.yi_is_unrolled = true;
-                ps.uy_used = cpu_cfg.tile_y;
+                ps.uy_used = plan.tile_y;
             }
-        } else if (!is_root && cpu_cfg.unroll_y > 1 && dy.extent_est >= 2 && rem_acc_y >= 2) {
+        } else if (!is_root && plan.micro_y > 1 && dy.extent_est >= 2 && rem_acc_y >= 2) {
             const int uy = static_cast<int>(
-                (std::min)(static_cast<int64_t>((std::min)(cpu_cfg.unroll_y, rem_acc_y)), dy.extent_est));
+                (std::min)(static_cast<int64_t>((std::min)(plan.micro_y, rem_acc_y)), dy.extent_est));
             if (uy >= 2) {
                 std::tie(ps.yo_var, ps.yi_var) = split_and_unroll(st, dy.var, uy, "pg_yo", "pg_yi", used_vars);
                 ps.yi_is_unrolled = true;
@@ -538,9 +538,9 @@ CPUReductionPureSplits split_cpu_reduction_pure_axes(StageScheduleSpec &st,
         int uc = 1;
         if (expose_outer_rvar && dc.extent_est >= 2 && dc.extent_est <= 4 && dc.extent_est <= rem_acc_c) {
             uc = static_cast<int>(dc.extent_est);
-        } else if (cpu_cfg.unroll_c > 1 && dc.extent_est >= 2) {
+        } else if (plan.micro_c > 1 && dc.extent_est >= 2) {
             uc = static_cast<int>(
-                (std::min)(static_cast<int64_t>((std::min)(cpu_cfg.unroll_c, rem_acc_c)), dc.extent_est));
+                (std::min)(static_cast<int64_t>((std::min)(plan.micro_c, rem_acc_c)), dc.extent_est));
         }
         if (uc >= 2) {
             std::tie(ps.co_var, ps.ci_var) = split_and_unroll(st, dc.var, uc, "pg_co", "pg_ci", used_vars);
@@ -560,7 +560,7 @@ void partition_cpu_reduction_rvars(StageScheduleSpec &st,
                                    bool expose_outer_rvar,
                                    int rvar_chunk,
                                    const HardwareProfile &hw,
-                                   const CPUCandidateConfig &cpu_cfg,
+                                   const ScopeTilePlan &plan,
                                    const GrammarConfig &gtune,
                                    std::set<std::string> &used_vars,
                                    bool &commute_x_inside_rvars,
@@ -598,7 +598,7 @@ void partition_cpu_reduction_rvars(StageScheduleSpec &st,
                                      unrolled_rvar_product, inner_rvar_loops, used_vars)) {
             continue;
         }
-        if (r == 0 && rv.extent_est >= 16 && cpu_cfg.unroll_x > 1 && unrolled_rvar_product == 1) {
+        if (r == 0 && rv.extent_est >= 16 && plan.micro_x > 1 && unrolled_rvar_product == 1) {
             const auto [ro, ri] = split_and_unroll(st, rv.var, 2, "pg_ro", "pg_ri", used_vars, /*is_rvar=*/true);
             inner_rvar_loops.push_back(ri);
             inner_rvar_loops.push_back(ro);
@@ -620,7 +620,7 @@ void order_and_parallelize_cpu_reduction(StageScheduleSpec &st,
                                          bool commute_x_inside_rvars,
                                          const std::vector<std::string> &inner_rvar_loops,
                                          const std::vector<std::string> &outer_rvar_loops,
-                                         const CPUCandidateConfig &cpu_cfg,
+                                         const ScopeTilePlan &plan,
                                          int eff_threads,
                                          std::set<std::string> &used_vars) {
     if (!ps.xi_var.empty()) {
@@ -712,7 +712,7 @@ void order_and_parallelize_cpu_reduction(StageScheduleSpec &st,
 
     const DimBound &dx = dims.pure_dims[ax.vec_dim_idx];
     if (is_root && eff_threads > 1) {
-        if (outer_pures.size() >= 2 && cpu_cfg.fuse_outer_parallel) {
+        if (outer_pures.size() >= 2 && plan.fuse_outer_parallel) {
             std::string par_var = make_unique_var("pg_par", used_vars);
             st.fuses.push_back({outer_pures[outer_pures.size() - 2], outer_pures.back(), par_var});
             st.bindings.push_back({par_var, LoopAnnotation::Parallel, false});
@@ -733,7 +733,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
                                            const StageDimsInfo &dims,
                                            const StageAnalysis *sa,
                                            const AssocCheckInfo &assoc,
-                                           const CPUCandidateConfig &cpu_cfg,
+                                           const ScopeTilePlan &plan,
                                            const Target &target,
                                            const HardwareModel &hw_model,
                                            const GrammarConfig &gtune,
@@ -744,7 +744,7 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     const bool is_root = (spec.placement == PlacementKind::ComputeRoot);
 
     if (try_schedule_cpu_rfactor_reduction(
-            st, dims, assoc, cpu_cfg, is_root, natural_v, eff_threads, has_parallelism_deficit, used_vars)) {
+            st, dims, assoc, plan, is_root, natural_v, eff_threads, has_parallelism_deficit, used_vars)) {
         return;
     }
     if (dims.pure_dims.empty()) {
@@ -752,33 +752,33 @@ void apply_cpu_associative_reduction_stage(StageScheduleSpec &st,
     }
 
     // `TensorTiler` 3D channel-first CPU micro-kernel on an associative reduction:
-    if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+    if (plan.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         (!node.is_output || (sa && sa->reuse_lane_dim == 0)) &&
         apply_cpu_nd_channel_first_tiling(
-            spec, st, node, dims, /*is_update_stage=*/true, target, hw_model, cpu_cfg, gtune, used_vars)) {
+            spec, st, node, dims, /*is_update_stage=*/true, target, hw_model, plan, gtune, used_vars)) {
         return;
     }
 
     // Bound 2D/3D FMA register accumulator product `ux * uy * uc <= floor(register_accum_utilization_cap * R_vec)`.
     const int max_acc_regs = stage_register_accumulator_cap(hw_model, gtune);
     const bool expose_outer_rvar =
-        should_expose_outer_rvar_staging(sa, dims, cpu_cfg.rvar_chunk);
-    const int rvar_chunk = cpu_cfg.rvar_chunk > 0 ? cpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
+        should_expose_outer_rvar_staging(sa, dims, plan.rvar_chunk);
+    const int rvar_chunk = plan.rvar_chunk > 0 ? plan.rvar_chunk : gtune.rvar_stage_chunk_size;
 
-    const CPUReductionAxes ax = select_cpu_reduction_pure_axes(node, dims, sa, cpu_cfg, gtune, natural_v);
+    const CPUReductionAxes ax = select_cpu_reduction_pure_axes(node, dims, sa, plan, gtune, natural_v);
     const CPUReductionPureSplits ps = split_cpu_reduction_pure_axes(
-        st, node, dims, sa, ax, is_root, expose_outer_rvar, natural_v, max_acc_regs, cpu_cfg, gtune, used_vars);
+        st, node, dims, sa, ax, is_root, expose_outer_rvar, natural_v, max_acc_regs, plan, gtune, used_vars);
 
     bool commute_x_inside_rvars = false;
     std::vector<std::string> inner_rvar_loops;
     std::vector<std::string> outer_rvar_loops;
     partition_cpu_reduction_rvars(
         st, dims, sa, ax, ps, expose_outer_rvar, rvar_chunk, hw_model.raw_profile,
-        cpu_cfg, gtune, used_vars, commute_x_inside_rvars, inner_rvar_loops, outer_rvar_loops);
+        plan, gtune, used_vars, commute_x_inside_rvars, inner_rvar_loops, outer_rvar_loops);
 
     order_and_parallelize_cpu_reduction(
         st, dims, ax, ps, is_root, commute_x_inside_rvars, inner_rvar_loops, outer_rvar_loops,
-        cpu_cfg, eff_threads, used_vars);
+        plan, eff_threads, used_vars);
 }
 
 }  // namespace
@@ -792,7 +792,7 @@ void apply_cpu_update_stage(StageScheduleSpec &st,
                             const AssocCheckInfo &assoc,
                             bool is_seq_recurrence,
                             bool is_scatter,
-                            const CPUCandidateConfig &cpu_cfg,
+                            const ScopeTilePlan &plan,
                             const Target &target,
                             const HardwareModel &hw_model,
                             const GrammarConfig &gtune,
@@ -814,17 +814,17 @@ void apply_cpu_update_stage(StageScheduleSpec &st,
         apply_cpu_pure_update_stage(st, spec, node, dims, sa, gtune, natural_v, eff_threads, used_vars);
     } else if (is_seq_recurrence) {
         apply_cpu_sequential_recurrence_stage(
-            st, spec, node, dims, cpu_cfg, hw_model.raw_profile, natural_v, eff_threads, used_vars);
+            st, spec, node, dims, plan, hw_model.raw_profile, natural_v, eff_threads, used_vars);
     } else {
         const int reg_unroll_cap = max_live_ssa_unroll(
             node, stage_index, hw_model, gtune.register_accum_utilization_cap);
         const bool deficit = has_cpu_parallelism_deficit(dims, is_scatter, natural_v, eff_threads);
         if (is_scatter) {
             apply_cpu_scatter_update_stage(
-                st, spec, node, dims, assoc, cpu_cfg, eff_threads, reg_unroll_cap, deficit, used_vars);
+                st, spec, node, dims, assoc, plan, eff_threads, reg_unroll_cap, deficit, used_vars);
         } else {
             apply_cpu_associative_reduction_stage(
-                st, spec, node, dims, sa, assoc, cpu_cfg, target, hw_model, gtune, natural_v, eff_threads, deficit, used_vars);
+                st, spec, node, dims, sa, assoc, plan, target, hw_model, gtune, natural_v, eff_threads, deficit, used_vars);
         }
     }
 }

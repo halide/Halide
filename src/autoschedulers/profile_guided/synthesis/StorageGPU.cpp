@@ -43,9 +43,9 @@ bool is_gpu_parallel_annotation(LoopAnnotation ann) {
 // Extracts the effective `(bx, by)` `GPUThread`/`GPULane` extents actually emitted on `cspec`'s
 // Stage 0 (accounting for small-grid occupancy shrinking in `apply_gpu_root_tiling`).
 std::pair<int, int> extract_effective_gpu_threads(const FuncScheduleSpec &cspec,
-                                                  const GPUCandidateConfig &fallback_cfg) {
-    int eff_bx = (std::max)(2, fallback_cfg.bx);
-    int eff_by = (std::max)(2, fallback_cfg.by);
+                                                  const ScopeTilePlan &fallback_plan) {
+    int eff_bx = (std::max)(2, fallback_plan.workgroup_x);
+    int eff_by = (std::max)(2, fallback_plan.workgroup_y);
     if (cspec.stages.empty()) {
         return {eff_bx, eff_by};
     }
@@ -157,12 +157,12 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      PlacementKind node_placement,
                                      const std::vector<int64_t> &box_extents,
                                      const Target &target,
-                                     const GPUCandidateConfig &gpu_cfg,
+                                     const ScopeTilePlan &plan,
                                      const GrammarConfig &gtune,
                                      StagingSpec &ss) {
     const std::vector<AsyncCopySpec> async_units =
         HardwareCapabilities::async_copy_units_for(target, gtune.enable_gpu_shared_async);
-    if (!gpu_cfg.use_async_shared_copy || async_units.empty() ||
+    if (!plan.use_async_copy_engine || async_units.empty() ||
         node.num_tuple_elements != 1 || node.has_boundary_clamp_select || is_extern_func(node)) {
         return;
     }
@@ -206,7 +206,7 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
 void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
                                          const FuncScheduleSpec &cspec,
                                          const std::vector<int64_t> &outer_box,
-                                         const GPUCandidateConfig &eff_gpu_cfg,
+                                         const ScopeTilePlan &eff_plan,
                                          std::vector<int64_t> &c_tbox_out,
                                          std::vector<bool> &c_dim_const_out) {
     c_tbox_out = outer_box;
@@ -217,11 +217,11 @@ void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
     }
     if (cspec.stages.empty()) {
         if (!c_tbox_out.empty()) {
-            c_tbox_out[0] = (std::max)(1, eff_gpu_cfg.coarsen_x);
+            c_tbox_out[0] = (std::max)(1, eff_plan.micro_x);
             c_dim_const_out[0] = true;
         }
         if (c_tbox_out.size() >= 2) {
-            c_tbox_out[1] = (std::max)(1, eff_gpu_cfg.coarsen_y);
+            c_tbox_out[1] = (std::max)(1, eff_plan.micro_y);
             c_dim_const_out[1] = true;
         }
         return;
@@ -390,7 +390,7 @@ bool try_attach_rvar_register_load_stage_in(const FuncGraphInfo &dag,
                                             const FuncNode &cnode,
                                             const FuncScheduleSpec &cspec,
                                             const std::vector<int64_t> &c_outer_box,
-                                            const GPUCandidateConfig &gpu_cfg,
+                                            const ScopeTilePlan &plan,
                                             const GrammarConfig &gtune,
                                             bool is_gpu_sh,
                                             const std::string &eff_anchor_fn,
@@ -414,7 +414,7 @@ bool try_attach_rvar_register_load_stage_in(const FuncGraphInfo &dag,
                 std::vector<int64_t> c_tbox;
                 std::vector<bool> c_dim_const;
                 compute_gpu_per_thread_consumer_box(
-                    cnode, cspec, c_outer_box, gpu_cfg, c_tbox, c_dim_const);
+                    cnode, cspec, c_outer_box, plan, c_tbox, c_dim_const);
                 std::map<std::string, int64_t> fixed_rv = {{sp.old_var, static_cast<int64_t>(sp.factor)}};
                 const std::vector<int64_t> reg_box =
                     compute_exact_producer_box_extents(dag, node, cnode, c_tbox, &fixed_rv);
@@ -450,7 +450,7 @@ void try_attach_stencil_register_load_stage_in(const FuncGraphInfo &dag,
                                                const FuncNode &cnode,
                                                const FuncScheduleSpec &cspec,
                                                const std::vector<int64_t> &c_outer_box,
-                                               const GPUCandidateConfig &gpu_cfg,
+                                               const ScopeTilePlan &plan,
                                                const GrammarConfig &gtune,
                                                const std::string &eff_anchor_fn,
                                                StagingSpec &ss) {
@@ -487,7 +487,7 @@ void try_attach_stencil_register_load_stage_in(const FuncGraphInfo &dag,
 
     std::vector<int64_t> c_tbox;
     std::vector<bool> c_dim_const;
-    compute_gpu_per_thread_consumer_box(cnode, cspec, c_outer_box, gpu_cfg, c_tbox, c_dim_const);
+    compute_gpu_per_thread_consumer_box(cnode, cspec, c_outer_box, plan, c_tbox, c_dim_const);
     // Propagate `c_tbox` backward across any inlined intermediate stages between `cnode` and `node`
     // so multi-hop stencils (e.g. `gray -> Ix/Iy -> Sxx/Syy -> output`) get their exact halo box.
     std::vector<int64_t> reg_box;
@@ -563,7 +563,7 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
                                        const FuncNode &cnode,
                                        const FuncScheduleSpec &cspec,
                                        const std::vector<int64_t> &c_outer_box,
-                                       const GPUCandidateConfig &gpu_cfg,
+                                       const ScopeTilePlan &plan,
                                        const GrammarConfig &gtune,
                                        StagingSpec &ss) {
     if (!gtune.enable_two_level_in_staging || ss.kind != StagingKind::WrapEdge ||
@@ -579,7 +579,7 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
 
     if (traits.rvar_indexes_dim0 &&
         try_attach_rvar_register_load_stage_in(
-            dag, node, cnode, cspec, c_outer_box, gpu_cfg, gtune, is_gpu_sh, eff_anchor_fn, ss)) {
+            dag, node, cnode, cspec, c_outer_box, plan, gtune, is_gpu_sh, eff_anchor_fn, ss)) {
         return;
     }
     const bool has_stencil =
@@ -589,7 +589,7 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
           max_outgoing_stencil_span(dag, node, 1) > 1));
     if (is_gpu_sh && has_stencil) {
         try_attach_stencil_register_load_stage_in(
-            dag, node, cnode, cspec, c_outer_box, gpu_cfg, gtune, eff_anchor_fn, ss);
+            dag, node, cnode, cspec, c_outer_box, plan, gtune, eff_anchor_fn, ss);
     }
 }
 
@@ -608,7 +608,7 @@ StagingSpec synthesize_edge_staging_spec(const HardwareModel &hw_model,
                                          bool adapt_gpu_threads,
                                          int override_gpu_bx,
                                          int override_gpu_by) {
-    const bool is_gpu = hw_model.caps.is_gpu;
+    const bool is_gpu = hw_model.hierarchy.has_simt_workgroups();
     StagingSpec wrap;
     wrap.kind = StagingKind::WrapEdge;
     wrap.consumer_funcs = std::move(consumer_funcs);
@@ -618,9 +618,9 @@ StagingSpec synthesize_edge_staging_spec(const HardwareModel &hw_model,
     wrap.hoist_storage = false;
     wrap.vec_lanes = is_gpu ? 1 : natural_vector_lanes(pnode, hw_model.raw_profile);
     if (is_gpu && adapt_gpu_threads) {
-        GPUCandidateConfig fb;
-        fb.bx = tuning.tactics.shared_merge_block_x;
-        fb.by = tuning.tactics.shared_merge_block_y;
+        ScopeTilePlan fb = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+        fb.workgroup_x = tuning.tactics.shared_merge_block_x;
+        fb.workgroup_y = tuning.tactics.shared_merge_block_y;
         const auto [raw_hbx, raw_hby] = extract_effective_gpu_threads(anchor_spec, fb);
         const int hbx = (override_gpu_bx > 0) ? override_gpu_bx : raw_hbx;
         const int hby = (override_gpu_by > 0) ? override_gpu_by : raw_hby;
@@ -635,8 +635,8 @@ StagingSpec synthesize_edge_staging_spec(const HardwareModel &hw_model,
                 raw_align :
                 0;
         if (tuning.grammar.enable_gpu_shared_async && !hw_model.caps.async_copy_units.empty()) {
-            GPUCandidateConfig ag;
-            ag.use_async_shared_copy = true;
+            ScopeTilePlan ag = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+            ag.use_async_copy_engine = true;
             try_upgrade_to_gpu_shared_async(
                 pnode, anchor_node, prod_placement, pbox, target, ag, tuning.grammar, wrap);
         }

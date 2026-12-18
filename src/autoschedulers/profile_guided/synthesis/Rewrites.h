@@ -141,10 +141,8 @@ bool apply_staging_spec(ScheduleTree &tree,
 // Attaches or replaces `.specialize(...)` specs and guards on `func_idx` (honoring `ScheduleLock::Stages`).
 bool specialize_func(ScheduleTree &tree,
                      int func_idx,
-                     const std::vector<DimSpecializationSpec> &dim_specs,
-                     const std::vector<ParamGuardSpec> &param_guards,
                      const std::vector<StageSpecialization> &stage_specs,
-                     bool replace = true);
+                     bool replace_existing = true);
 
 // Replaces `func_idx`'s `FuncScheduleSpec` when none of `required_unlocked_mask` is locked.
 bool replace_func_spec(ScheduleTree &tree,

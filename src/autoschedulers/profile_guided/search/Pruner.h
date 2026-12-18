@@ -41,9 +41,16 @@ struct PruneDecision {
     bool feasible = true;
     bool repaired_tlb = false;
     double roofline_lower_bound_ns = 0.0;
+    double onchip_traffic_ns = 0.0;
     RejectKind reject_kind = RejectKind::None;
     std::string reject_reason;
 };
+
+// Deterministic 64-bit hash of `cand` over `sg->func_indices` (or all `dag.nodes` when `sg` is
+// null), mixing only topological Func indices, loop ordinals, and structural numeric/enum fields.
+uint64_t compute_name_free_schedule_hash(const ScheduleTree &cand,
+                                         const FuncGraphInfo &dag,
+                                         const Subgraph *sg = nullptr);
 
 struct SubgraphPruneStats {
     int unique_count = 0;

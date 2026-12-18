@@ -20,7 +20,7 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 std::pair<int, int> extract_effective_gpu_threads(const FuncScheduleSpec &cspec,
-                                                  const GPUCandidateConfig &fallback_cfg);
+                                                  const ScopeTilePlan &fallback_plan);
 
 void adapt_gpu_shared_in_threads(const FuncNode &node,
                                  const Target &target,
@@ -37,14 +37,14 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      PlacementKind node_placement,
                                      const std::vector<int64_t> &box_extents,
                                      const Target &target,
-                                     const GPUCandidateConfig &gpu_cfg,
+                                     const ScopeTilePlan &plan,
                                      const GrammarConfig &gtune,
                                      StagingSpec &ss);
 
 void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
                                          const FuncScheduleSpec &cspec,
                                          const std::vector<int64_t> &outer_box,
-                                         const GPUCandidateConfig &eff_gpu_cfg,
+                                         const ScopeTilePlan &eff_plan,
                                          std::vector<int64_t> &c_tbox_out,
                                          std::vector<bool> &c_dim_const_out);
 
@@ -53,7 +53,7 @@ void try_attach_register_load_stage_in(const FuncGraphInfo &dag,
                                        const FuncNode &cnode,
                                        const FuncScheduleSpec &cspec,
                                        const std::vector<int64_t> &c_outer_box,
-                                       const GPUCandidateConfig &gpu_cfg,
+                                       const ScopeTilePlan &plan,
                                        const GrammarConfig &gtune,
                                        StagingSpec &ss);
 

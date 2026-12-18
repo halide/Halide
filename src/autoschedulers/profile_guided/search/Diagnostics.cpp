@@ -90,7 +90,7 @@ void DecisionLog::record_winner_tree(const FuncGraphInfo &dag,
                 e.clone_in_targets.push_back(cons_name + "->" + anchor_name + "." + vn.compute_at_var);
             }
         }
-        e.specializations_count = static_cast<int>(fs.specializations.size());
+        e.specializations_count = static_cast<int>(fs.stage_specializations.size());
         for (const StageScheduleSpec &st : fs.stages) {
             e.prefetches_count += static_cast<int>(st.prefetches.size());
         }

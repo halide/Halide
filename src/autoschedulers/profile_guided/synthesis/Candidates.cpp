@@ -253,6 +253,7 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
     ScheduleTree tree;
     const int n_funcs = static_cast<int>(dag.nodes.size());
     tree.funcs.resize(n_funcs);
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, tuning);
 
     for (int i = 0; i < n_funcs; ++i) {
         const FuncNode &node = dag.nodes[i];
@@ -272,15 +273,12 @@ ScheduleTree generate_baseline_schedule(const FuncGraphInfo &dag,
             spec.func_index = i;
             spec.func_name = node.name;
             if (!spec.has_lock(ScheduleLock::Stages) && spec.placement != PlacementKind::ComputeInline) {
-                CPUCandidateConfig cpu_base;
-                cpu_base.lattice_level = FusionDepth::AllRoot;
-                cpu_base.allow_inline = false;
-                cpu_base.tile_y = 32;
-                cpu_base.fuse_outer_parallel = true;
-                GPUCandidateConfig gpu_base;
-                gpu_base.lattice_level = FusionDepth::AllRoot;
-                gpu_base.allow_inline = false;
-                apply_stage_schedules(spec, node, nullptr, target, hw, cpu_base, gpu_base, tuning.grammar);
+                ScopeTilePlan base_plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+                base_plan.lattice_level = FusionDepth::AllRoot;
+                base_plan.allow_inline = false;
+                base_plan.tile_y = 32;
+                base_plan.fuse_outer_parallel = true;
+                apply_stage_schedules(spec, node, nullptr, target, hw_model, base_plan, tuning.grammar);
             }
             continue;
         }
@@ -351,7 +349,7 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
     const HardwareProfile &hw = hw_model.raw_profile;
     const FuncNode &rep_node = dag.nodes[static_cast<size_t>(ch.rep_func_idx)];
 
-    if (!hw_model.caps.is_gpu) {
+    if (!hw_model.hierarchy.has_simt_workgroups()) {
         const int natural_v = (std::max)(2, natural_vector_lanes(rep_node, hw));
         const int64_t row_stride_bytes = ch.rep_ext_x * (std::max)(1, rep_node.bytes_per_point);
         std::vector<int> all_ty = synthesize_outer_tile_factors(
@@ -404,13 +402,13 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
         }
         auto make_cpu_root = [&](int tx, int ty, bool perm, int phase_y = 1) {
             ScheduleTree cand = tiled_seed_base;
-            CPUCandidateConfig ccfg;
-            ccfg.lattice_level = FusionDepth::AllRoot;
-            ccfg.tile_x = tx;
-            ccfg.tile_y = ty;
-            ccfg.phase_y = phase_y;
-            ccfg.inner_permute_non_stride1 = perm;
-            ccfg.fuse_outer_parallel = true;
+            ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+            plan.lattice_level = FusionDepth::AllRoot;
+            plan.tile_x = tx;
+            plan.tile_y = ty;
+            plan.phase_y = phase_y;
+            plan.inner_permute_non_stride1 = perm;
+            plan.fuse_outer_parallel = true;
             for (int ri : root_indices) {
                 if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                     continue;
@@ -420,8 +418,8 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                     fs.has_lock(ScheduleLock::Stages)) {
                     continue;
                 }
-                apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
-                                      ccfg, GPUCandidateConfig{}, gtune);
+                apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw_model,
+                                      plan, gtune);
             }
             push_seed(std::move(cand));
         };
@@ -492,12 +490,12 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                 continue;
             }
             ScheduleTree cand = tiled_seed_base;
-            GPUCandidateConfig gcfg;
-            gcfg.bx = sh.bx;
-            gcfg.by = sh.by;
-            gcfg.coarsen_y = sh.cy;
-            gcfg.use_gpu_lanes = sh.lanes;
-            gcfg.lattice_level = FusionDepth::AllRoot;
+            ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+            plan.workgroup_x = sh.bx;
+            plan.workgroup_y = sh.by;
+            plan.micro_y = sh.cy;
+            plan.use_subgroup_lanes = sh.lanes;
+            plan.lattice_level = FusionDepth::AllRoot;
             for (int ri : root_indices) {
                 if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                     continue;
@@ -507,8 +505,8 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                     fs.has_lock(ScheduleLock::Stages)) {
                     continue;
                 }
-                apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
-                                      CPUCandidateConfig{}, gcfg, gtune);
+                apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw_model,
+                                      plan, gtune);
             }
             push_seed(std::move(cand));
         }
@@ -546,11 +544,11 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
             const int pby = (std::min)(target_by, (std::max)(2, max_wg / pbx));
             if (pbx >= 8 && pbx * pby <= max_wg) {
                 ScheduleTree cand = tiled_seed_base;
-                GPUCandidateConfig gcfg;
-                gcfg.bx = pbx;
-                gcfg.by = pby;
-                gcfg.coarsen_x = phase_x;
-                gcfg.lattice_level = FusionDepth::AllRoot;
+                ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+                plan.workgroup_x = pbx;
+                plan.workgroup_y = pby;
+                plan.micro_x = phase_x;
+                plan.lattice_level = FusionDepth::AllRoot;
                 for (int ri : root_indices) {
                     if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                         continue;
@@ -560,8 +558,8 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                         fs.has_lock(ScheduleLock::Stages)) {
                         continue;
                     }
-                    apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
-                                          CPUCandidateConfig{}, gcfg, gtune);
+                    apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw_model,
+                                          plan, gtune);
                 }
                 push_seed(std::move(cand));
             }
@@ -586,14 +584,14 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                     continue;
                 }
                 ScheduleTree cand = tiled_seed_base;
-                GPUCandidateConfig gcfg;
-                gcfg.bx = rbx;
-                gcfg.by = rby;
-                gcfg.coarsen_x = 2;
-                gcfg.coarsen_y = 2;
-                gcfg.use_gpu_lanes = lanes_ok;
-                gcfg.prefer_reuse_axis = true;
-                gcfg.lattice_level = FusionDepth::AllRoot;
+                ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+                plan.workgroup_x = rbx;
+                plan.workgroup_y = rby;
+                plan.micro_x = 2;
+                plan.micro_y = 2;
+                plan.use_subgroup_lanes = lanes_ok;
+                plan.prefer_reuse_axis = true;
+                plan.lattice_level = FusionDepth::AllRoot;
                 for (int ri : root_indices) {
                     if (ri < 0 || static_cast<size_t>(ri) >= dag.nodes.size()) {
                         continue;
@@ -603,8 +601,8 @@ std::vector<ScheduleTree> build_canonical_tactical_seeds(const FuncGraphInfo &da
                         fs.has_lock(ScheduleLock::Stages)) {
                         continue;
                     }
-                    apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw,
-                                          CPUCandidateConfig{}, gcfg, gtune);
+                    apply_stage_schedules(fs, dag.nodes[static_cast<size_t>(ri)], trace_ptr, target, hw_model,
+                                          plan, gtune);
                 }
                 push_seed(std::move(cand));
             }

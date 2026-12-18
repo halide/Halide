@@ -142,12 +142,24 @@ inline const std::vector<Feature> &features() {
                                     });
              });
          }},
-        {"stage_specializations", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return !f.stage_specializations.empty(); }); }},
+        {"stage_specializations", [](const ScheduleTree &t, const Target &) {
+             return any_func(t, [](const FuncScheduleSpec &f) {
+                 return std::any_of(f.stage_specializations.begin(), f.stage_specializations.end(),
+                                    [](const StageSpecialization &sp) { return sp.stage_override.has_value(); });
+             });
+         }},
         {"compute_with", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return !f.compute_with_func.empty(); }); }},
         {"hoist_storage", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return f.hoist_storage; }); }},
         {"async", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return f.async_producer; }); }},
         {"prefetch", [](const ScheduleTree &t, const Target &) { return any_stage(t, [](const StageScheduleSpec &s) { return !s.prefetches.empty(); }); }},
-        {"param_guards", [](const ScheduleTree &t, const Target &) { return any_func(t, [](const FuncScheduleSpec &f) { return !f.param_guards.empty() || !f.specializations.empty(); }); }},
+        {"param_guards", [](const ScheduleTree &t, const Target &) {
+             return any_func(t, [](const FuncScheduleSpec &f) {
+                 return std::any_of(f.stage_specializations.begin(), f.stage_specializations.end(),
+                                    [](const StageSpecialization &sp) {
+                                        return !sp.stage_override.has_value() && !sp.guards.empty();
+                                    });
+             });
+         }},
     };
     return f;
 }

@@ -89,7 +89,7 @@ node[4] sib_mag
       dim[0] kind=1 ord=0 dep_rvar=0 mask=1 scale=1/1 off=[0,0] phase=1 distinct=1
       dim[1] kind=1 ord=1 dep_rvar=0 mask=2 scale=1/1 off=[0,0] phase=1 distinct=1
 subgraph[0] funcs=[0,1,2,3,4] root_cuts=[4] ext_producers=[]
-== baseline hash=0xaf33fcbc489250a5 {block=2 inline=4 root=1 thread=2} ==
+== baseline hash=0xac79d208373a8145 {block=2 inline=4 root=1 thread=2} ==
 (void)target;
 Func sib_mag = pipeline.get_func(4);
 Var x(sib_mag.get_schedule().dims()[0].var);
@@ -111,7 +111,7 @@ sib_mag
     .compute_root();
 
 analytical_seed_score_ns=7587
-== analytical_seed hash=0xaf33fcbc489250a5 {block=2 inline=4 root=1 thread=2} ==
+== analytical_seed hash=0xac79d208373a8145 {block=2 inline=4 root=1 thread=2} ==
 (void)target;
 Func sib_mag = pipeline.get_func(4);
 Var x(sib_mag.get_schedule().dims()[0].var);
@@ -133,28 +133,28 @@ sib_mag
     .compute_root();
 
 == phase2 subgraph 0 raw=9 ==
-raw[0] hash=0xaf33fcbc489250a5 {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9841
-raw[1] hash=0x2f49e5a3b7f3aefd {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9841
-raw[2] hash=0x84f31fde7336714e {block=2 inline=4 lane=1 root=1 thread=1} feasible=1 tlb_repair=0 roofline_ns=9841
-raw[3] hash=0x104a6b46d47d67b2 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} feasible=1 tlb_repair=0 roofline_ns=9841
-raw[4] hash=0x4985ccf2f4270c00 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} feasible=1 tlb_repair=0 roofline_ns=9841
-raw[5] hash=0x2b4b894ec254ae4d {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9841
-raw[6] hash=0x4a403eb70a8ff3c1 {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9794
-raw[7] hash=0x766331abe2e5ace0 {block=2 inline=4 lane=1 root=1 thread=1} feasible=1 tlb_repair=0 roofline_ns=9794
-raw[8] hash=0xc4324a6b70091644 {block=2 inline=4 root=1 thread=2 unroll=2} feasible=1 tlb_repair=0 roofline_ns=1.021e+04
+raw[0] hash=0xac79d208373a8145 {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9841
+raw[1] hash=0x446974e8b834d45d {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9841
+raw[2] hash=0xf8f535fa71e5a0ae {block=2 inline=4 lane=1 root=1 thread=1} feasible=1 tlb_repair=0 roofline_ns=9841
+raw[3] hash=0x8b8de9ac387a6a52 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} feasible=1 tlb_repair=0 roofline_ns=9841
+raw[4] hash=0xf023990cb7953ba0 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} feasible=1 tlb_repair=0 roofline_ns=9841
+raw[5] hash=0x0ff478e08da42d6d {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9841
+raw[6] hash=0x8b52631b8044cde1 {block=2 inline=4 root=1 thread=2} feasible=1 tlb_repair=0 roofline_ns=9794
+raw[7] hash=0x3ecb538cca1c06c0 {block=2 inline=4 lane=1 root=1 thread=1} feasible=1 tlb_repair=0 roofline_ns=9794
+raw[8] hash=0x2c18b0537e354b64 {block=2 inline=4 root=1 thread=2 unroll=2} feasible=1 tlb_repair=0 roofline_ns=1.021e+04
 ranked=9 unique=9 feasible=9 soft_fallback=0
-archetypes=[gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused+reg8+lanes,gpu_inline_fused+lanes,gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused+reg2d]
-ranked[0] hash=0x766331abe2e5ace0 {block=2 inline=4 lane=1 root=1 thread=1} roofline_ns=9794
-ranked[1] hash=0x4a403eb70a8ff3c1 {block=2 inline=4 root=1 thread=2} roofline_ns=9794
-ranked[2] hash=0x2f49e5a3b7f3aefd {block=2 inline=4 root=1 thread=2} roofline_ns=9841
-ranked[3] hash=0x4985ccf2f4270c00 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} roofline_ns=9841
-ranked[4] hash=0x104a6b46d47d67b2 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} roofline_ns=9841
-ranked[5] hash=0x84f31fde7336714e {block=2 inline=4 lane=1 root=1 thread=1} roofline_ns=9841
-ranked[6] hash=0xaf33fcbc489250a5 {block=2 inline=4 root=1 thread=2} roofline_ns=9841
-ranked[7] hash=0x2b4b894ec254ae4d {block=2 inline=4 root=1 thread=2} roofline_ns=9841
-ranked[8] hash=0xc4324a6b70091644 {block=2 inline=4 root=1 thread=2 unroll=2} roofline_ns=1.021e+04
+archetypes=[gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused+reg8+lanes,gpu_inline_fused,gpu_inline_fused+lanes,gpu_inline_fused+lanes,gpu_inline_fused,gpu_inline_fused,gpu_inline_fused+reg2d]
+ranked[0] hash=0x3ecb538cca1c06c0 {block=2 inline=4 lane=1 root=1 thread=1} roofline_ns=9794
+ranked[1] hash=0x8b52631b8044cde1 {block=2 inline=4 root=1 thread=2} roofline_ns=9794
+ranked[2] hash=0xf023990cb7953ba0 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} roofline_ns=9841
+ranked[3] hash=0x446974e8b834d45d {block=2 inline=4 root=1 thread=2} roofline_ns=9841
+ranked[4] hash=0x8b8de9ac387a6a52 {block=2 inline=4 lane=1 root=1 thread=1 unroll=1} roofline_ns=9841
+ranked[5] hash=0xf8f535fa71e5a0ae {block=2 inline=4 lane=1 root=1 thread=1} roofline_ns=9841
+ranked[6] hash=0xac79d208373a8145 {block=2 inline=4 root=1 thread=2} roofline_ns=9841
+ranked[7] hash=0x0ff478e08da42d6d {block=2 inline=4 root=1 thread=2} roofline_ns=9841
+ranked[8] hash=0x2c18b0537e354b64 {block=2 inline=4 root=1 thread=2 unroll=2} roofline_ns=1.021e+04
 roofline_winner_ns=9794
-== roofline_winner hash=0x766331abe2e5ace0 {block=2 inline=4 lane=1 root=1 thread=1} ==
+== roofline_winner hash=0x3ecb538cca1c06c0 {block=2 inline=4 lane=1 root=1 thread=1} ==
 (void)target;
 Func sib_mag = pipeline.get_func(4);
 Var x(sib_mag.get_schedule().dims()[0].var);
@@ -176,9 +176,9 @@ sib_mag
     .compute_root();
 
 == default_registry(analytical_seed) moves=1 ==
-TuneLoops:GpuThreadCoarsening func=sib_mag hash=0xc4324a6b70091644 delta=-357.5 {block=2 inline=4 root=1 thread=2 unroll=2}
+TuneLoops:GpuThreadCoarsening func=sib_mag hash=0x2c18b0537e354b64 delta=-357.5 {block=2 inline=4 root=1 thread=2 unroll=2}
 synthetic_bottlenecks=[4]
 == cegar_registry_raw(roofline_winner) moves=3 ==
-TuneLoops:TileAndUnroll func=sib_mag hash=0x84f31fde7336714e delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
-TuneLoops:TileAndUnroll func=sib_mag hash=0xb24a47ab9d3c25b7 delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
-TuneLoops:TileAndUnroll func=sib_mag hash=0xbecc0ad31d3310f0 delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x5e8a46fc9e74e210 delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0x95cf86ff45538597 delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}
+TuneLoops:TileAndUnroll func=sib_mag hash=0xf8f535fa71e5a0ae delta=-1.049e+04 {block=2 inline=4 lane=1 root=1 thread=1}

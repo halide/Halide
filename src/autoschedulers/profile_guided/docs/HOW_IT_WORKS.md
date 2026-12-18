@@ -62,7 +62,9 @@ ______________________________________________________________________
      pre-resolved `FuncId` `producer_indices` / `consumer_indices` queried via
      stack-inline `FuncBitSet` `GraphWalk` combinators and
      `for_each_effective_read_edge`.
-   - `root_bounds` & pyramid octaves from estimates and Halide `box_required`.
+   - `root_bounds`, `RDom` bounds, `BoundedGather` intervals, & pyramid octaves
+     from scalar (`int`/`uint`/`float`/`bool`) and buffer `ArgumentEstimates`
+     (`substitute_argument_estimates_safe`) plus Halide `box_required`.
      Downstream passes never re-walk Halide IR ASTs.
 2. **Hardware-aware partitioning (`partition_for_hardware`)**:
    - Marks `Fusion` cuts (`CutReason`: pipeline outputs, externs, multiscale
@@ -82,8 +84,9 @@ ______________________________________________________________________
 For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
 
 1. **Builds canonical root seeds**: Synthesizes a compact set of valid
-   hardware-parametric root schedules using `synthesis/Tiling{CPU,GPU}` and
-   `synthesis/Reduction{CPU,GPU}` (respecting any locked Funcs in `partial` /
+   hardware-parametric root schedules via unified `ScopeTilePlan` descriptors
+   over `ExecutionHierarchy` (`synthesis/Tiling{CPU,GPU}` and
+   `synthesis/Reduction{CPU,GPU}`, respecting any locked Funcs in `partial` /
    `refine` / `retarget` modes).
 2. **Expands top-down via `tactics/BeamSearch`**: Applies
    `TacticRegistry::default_registry()`
@@ -97,21 +100,24 @@ For each subgraph, `synthesis/Candidates::enumerate_subgraph_candidates`:
    during `Propose`, plus automatic `DecisionLog` skip diagnostics for
    `Explainer`), materialized through `synthesis/Rewrites` with
    `<Domain>:<Variant>` `TacticAttribution` provenance:
-   - `TopologyTree` (`TopologyProposals`) — L1/L2 sliding rings, per-thread
+   - `TopologyTree` (`TopologyProposals`) — L1/L2 sliding rings, co-tiled
+     whole-cone fast-tile fusion (`WholeConeFastTile`), per-thread
      `ThreadFastHeap` scratch subtiling, $k$-hop capacity-horizon chains,
      `GPUShared` liveness packing, sibling and multi-output root `compute_with`
      (`tactics.max_output_compute_with_peers`), LCA placement (`PlaceFunc`),
      `.clone_in()` cone splitting (`SplitConsumers`), and 4D/octave pyramids
      (`SchedulePyramid`).
-   - `ResidencyTree` (`ResidencyProposals`) — memory-tier promotion, `.in()` /
-     `.in().in()` / `cp.async` / `reuse_ratio >= 2` subspace-table / `T x T`
-     crossed-stride transpose-tile / coupled RVar-cone operand staging
-     (`StageOperand`), and layout alignment + `.bound_storage`
+   - `ResidencyTree` (`ResidencyProposals`) — memory-tier promotion, first-class
+     `StagingSpec::wrapper_stages` and recursive $N$-hop `nested_stagings`
+     (`.in()` / `.in().in()` / `cp.async` / `reuse_ratio >= 2` subspace-table /
+     `T x T` crossed-stride transpose-tile / coupled RVar-cone operand staging
+     in `StageOperand`), and layout alignment + `.bound_storage`
      (`ReorderStorage`).
    - `MappingTree` (`MappingProposals`) — `Pure | Scan | Contraction | Scatter`
      stage mapping: loop tiling, TLB-aware strip splitting (`TlbStripSplit`),
      decoupled `(c, x)` fusion vs. coupled `c` unroll, & transpose-scan
-     co-tiling (`TuneLoops`), `WMMA`/`AMX`/`SME2`/`simdgroup_matrix`, 3D+
+     co-tiling (`TuneLoops`), `1×1` and multi-tile `2×2`/`4×2`
+     `MemoryType::Tile` `WMMA`/`AMX`/`SME2`/`simdgroup_matrix` blocking, 3D+
      channel-innermost GPU register contractions (`ChannelInnerRegTile`), &
      2-level register-chunked column contractions (`TileReduction`), and
      `.rfactor()`, unified-memory split-host `rfactor`, `.atomic()`,
@@ -136,16 +142,20 @@ Before a single candidate is compiled, `search/Search` passes each subgraph's
 raw pool into `search/Pruner::filter_and_rank_candidates`:
 
 1. **Deduplicates** by `ScheduleTree::structural_hash()`.
-2. **Checks hard constraints (`Footprint` + `Capacity`)**: Runs loop-name-free
-   `origin_dim_mask` footprint propagation (`Footprint`) and pure read-only
+2. **Checks hard constraints (`RealizationTree` + `Capacity`)**: Runs
+   loop-name-free `origin_dim_mask` sliding-ring footprint propagation
+   (`RealizationTree::compute_footprints` / `Footprint`) and pure read-only
    `check_subgraph_capacities` (`Capacity`, returning structured
    `CapacityViolation`s across GPU shared-memory, kernel-wide workgroup threads,
    register/RDom unroll bounds, L2/`memory_limit_bytes`, and CPU TLB active
    pages, with isolated working-copy TLB repair on `TlbThrashing`). Falls back
    to soft-bounded ranking if hard rules reject everything.
-3. **Scores with `CostAlgebra` / `Roofline`**: Evaluates single-source
-   `StageCostTerms` lower-bound latency accounting for recomputation,
-   contraction operand reloads, and consumer fanout.
+3. **Scores with `CostAlgebra` / `Roofline` & Name-Free Tie-Breaking**:
+   Evaluates single-source `StageCostTerms` lower-bound latency accounting for
+   recomputation, contraction operand reloads, and consumer fanout, breaking
+   Roofline ties via GPU coalescing/occupancy, quantized physical on-chip
+   L1/L2/scalar traffic (`onchip_traffic_ns`), and a name-free topological
+   schedule hash (`compute_name_free_schedule_hash`).
 4. **Selects top-$K$ diverse seeds** (`options.num_candidates`, default 24):
    Picks the best-scoring schedule from each structural archetype first (e.g.,
    shared-fused, inline-fused, register-tiled, multi-kernel) before filling
@@ -160,17 +170,20 @@ ______________________________________________________________________
    scratch.
 2. **Parallel worker screening (`screen_subgraph_groups`)**: Compiles candidates
    in parallel across persistent `halide_profile_guided_worker --serve`
-   processes and benchmarks each one sequentially (suspending other workers
-   during timing to avoid CPU/GPU contention) with `Halide::Tools::benchmark`
-   RunGen-equivalent timing. Multi-subgraph pipelines screen subgraphs in
-   isolation, then graft per-subgraph winners into full-pipeline seeds, while
-   `SurrogateModel::record_subgraph_wall_observation` records every measured
-   subgraph/group `(StageCostTerms, wall_time_ns)` pair.
+   processes (or AOT remote bundles via `exec_hook`, sharing
+   `prepare_schedule_for_measurement` and `resolve_measurement_target` with the
+   worker/in-process runner) and benchmarks each one sequentially (suspending
+   other workers during timing to avoid CPU/GPU contention) with
+   `Halide::Tools::benchmark` RunGen-equivalent timing. Multi-subgraph pipelines
+   screen subgraphs in isolation, then graft per-subgraph winners into
+   full-pipeline seeds, while `SurrogateModel::record_subgraph_wall_observation`
+   records every measured subgraph/group `(StageCostTerms, wall_time_ns)` pair.
 3. **Cross-cut group merges (`merge_tactical_groups`)**: Runs
    `default_registry()` with `TacticTrigger::GroupMerge` to inline or fuse
    producers across soft subgraph cuts, caching unchanged fusion-group timings
-   in `GroupEvaluator` (and feeding new group timings into `SurrogateModel`) and
-   accepting only measured full-pipeline improvements.
+   in `GroupEvaluator` (with dedicated confirmation headroom for measured group
+   winners and new group timings fed into `SurrogateModel`) and accepting only
+   measured full-pipeline improvements.
 
 ______________________________________________________________________
 

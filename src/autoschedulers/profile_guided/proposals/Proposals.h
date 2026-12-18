@@ -121,8 +121,6 @@ struct AddPrefetchOp {
 
 struct SpecializeFuncOp {
     int func_idx = -1;
-    std::vector<DimSpecializationSpec> dim_specs{};
-    std::vector<ParamGuardSpec> param_guards{};
     std::vector<StageSpecialization> stage_specs{};
     bool replace = true;
 };

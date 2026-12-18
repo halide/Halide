@@ -190,8 +190,7 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
                               const TraceReport *trace,
                               const Target &target,
                               const HardwareModel &hw_model,
-                              const CPUCandidateConfig &cpu_cfg,
-                              const GPUCandidateConfig &gpu_cfg,
+                              const ScopeTilePlan &plan,
                               const GrammarConfig &gtune,
                               const std::vector<int64_t> *compute_box_extents) {
     if (is_extern_func(node) || spec.placement == PlacementKind::ComputeInline) {
@@ -245,13 +244,13 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
         // and tile freely across independent pure coordinates while keeping `RVar` order intact.
         const bool is_seq_recurrence = sa && sa->has_sequential_self_dep;
 
-        if (hw_model.caps.is_gpu) {
+        if (hw_model.hierarchy.has_simt_workgroups()) {
             apply_gpu_update_stage(st, spec, node, dims, compute_box_extents, sa, assoc,
-                                   is_seq_recurrence, is_scatter, hw_model, gpu_cfg, gtune, used_vars);
+                                   is_seq_recurrence, is_scatter, hw_model, plan, gtune, used_vars);
         } else {
             apply_cpu_update_stage(
                 st, spec, node, s_idx, dims, sa, assoc, is_seq_recurrence, is_scatter,
-                cpu_cfg, target, hw_model, gtune, natural_v, eff_threads, used_vars);
+                plan, target, hw_model, gtune, natural_v, eff_threads, used_vars);
         }
 
         if (has_stage_directives(st)) {
@@ -265,14 +264,13 @@ void apply_rdom_decomposition(FuncScheduleSpec &spec,
                               const TraceReport *trace,
                               const Target &target,
                               const HardwareProfile &hw,
-                              const CPUCandidateConfig &cpu_cfg,
-                              const GPUCandidateConfig &gpu_cfg,
+                              const ScopeTilePlan &plan,
                               const GrammarConfig &gtune,
                               const std::vector<int64_t> *compute_box_extents) {
     TuningConfig model_tuning;
     model_tuning.grammar = gtune;
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
-    apply_rdom_decomposition(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    apply_rdom_decomposition(spec, node, trace, target, hw_model, plan, gtune, compute_box_extents);
 }
 
 std::vector<int> synthesize_rfactor_splits(int64_t rvar_extent,

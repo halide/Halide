@@ -40,7 +40,7 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
                                                    const StageDimsInfo &dims,
                                                    const TraceReport *trace,
                                                    const HardwareModel &hw_model,
-                                                   const CPUCandidateConfig &cpu_cfg,
+                                                   const ScopeTilePlan &plan,
                                                    const GrammarConfig &gtune,
                                                    const std::vector<int64_t> *compute_box_extents) {
     CPUVectorDims sel;
@@ -57,7 +57,7 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
                    sa0->preferred_stride1_dim < static_cast<int>(dims.pure_dims.size())) ?
                       sa0->preferred_stride1_dim :
                       0;
-    if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis && !node.is_output &&
+    if (plan.prefer_reuse_axis && gtune.enable_reuse_matrix_axis && !node.is_output &&
         node.preferred_reuse_lane_dim >= 0 &&
         node.preferred_reuse_lane_dim < static_cast<int>(dims.pure_dims.size()) &&
         dims.pure_dims[node.preferred_reuse_lane_dim].extent_est >= natural_v) {
@@ -83,7 +83,7 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
         for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
             const bool is_trailing_small_chan =
                 (i == static_cast<int>(dims.pure_dims.size()) - 1 && !node.producers.empty() &&
-                 cpu_cfg.inner_permute_non_stride1);
+                 plan.inner_permute_non_stride1);
             if (i != vec_idx && dims.pure_dims[i].extent_est >= 2 &&
                 dims.pure_dims[i].extent_est <= (std::max)(4, sel.reg_unroll_cap * 2) &&
                 (dims.pure_dims[i].extent_est * 4 <= dims.pure_dims[vec_idx].extent_est ||
@@ -105,7 +105,7 @@ CPUVectorDims select_cpu_vector_and_secondary_dims(const FuncScheduleSpec &spec,
          node.min_ast_elem_bytes < elem_bytes) ?
             clamp_int(elem_bytes / node.min_ast_elem_bytes, 1, (std::min)(4, sel.reg_unroll_cap)) :
             1;
-    const int mult = clamp_int((std::max)(cpu_cfg.vec_width_mult, narrow_mult), 1, gtune.max_vector_multiple);
+    const int mult = clamp_int((std::max)(plan.vec_width_mult, narrow_mult), 1, gtune.max_vector_multiple);
     const int requested_v = ((spec.placement == PlacementKind::ComputeRoot &&
                               vec_dim.extent_est >= static_cast<int64_t>(natural_v) * mult * 2) ||
                              (sel.comp_vec_ext >= static_cast<int64_t>(natural_v) * mult * 2 &&
@@ -137,7 +137,7 @@ int select_cpu_tile_y_dim(const StageDimsInfo &dims, const CPUVectorDims &sel) {
     return y_idx;
 }
 
-// Requested rows per CPU tile along `y_idx`: `cpu_cfg.tile_y`, widened to absorb a small boundary
+// Requested rows per CPU tile along `y_idx`: `plan.tile_y`, widened to absorb a small boundary
 // sliver on large internal tiles and narrowed when too few outer tasks would remain to balance
 // work across cores.
 int choose_cpu_tile_rows(const FuncNode &node,
@@ -148,11 +148,11 @@ int choose_cpu_tile_rows(const FuncNode &node,
                          bool want_transpose_l1,
                          bool do_inner_sec,
                          const HardwareModel &hw_model,
-                         const CPUCandidateConfig &cpu_cfg,
+                         const ScopeTilePlan &plan,
                          const GrammarConfig &gtune) {
     const DimBound &dy = dims.pure_dims[y_idx];
     const DimBound &vec_dim = dims.pure_dims[sel.vec_idx];
-    int req_ty = absorb_halo_sliver_tile((std::max)(1, cpu_cfg.tile_y), dy.extent_est,
+    int req_ty = absorb_halo_sliver_tile((std::max)(1, plan.tile_y), dy.extent_est,
                                          node.is_output, /*require_two_tiles=*/true);
     // Ensure enough outer parallel tasks for work-stealing and multi-CCD L3 balance whenever
     // splitting `dy` finer leaves >= `min_parallel_work_ops` per task; preserve exact 1-wave
@@ -162,7 +162,7 @@ int choose_cpu_tile_rows(const FuncNode &node,
     const int64_t x_tile_trips = (tx_outer_used > 0) ?
                                      ((vec_dim.extent_est + tx_outer_used - 1) / tx_outer_used) :
                                      int64_t{1};
-    if (req_ty >= 16 && eff_threads_y >= 4 && cpu_cfg.unroll_y <= 1 && !want_transpose_l1 &&
+    if (req_ty >= 16 && eff_threads_y >= 4 && plan.micro_y <= 1 && !want_transpose_l1 &&
         dims.pure_dims[y_idx].extent_est > req_ty) {
         int64_t outer_extra_trips = x_tile_trips;
         for (int i = 0; i < static_cast<int>(dims.pure_dims.size()); ++i) {
@@ -174,7 +174,7 @@ int choose_cpu_tile_rows(const FuncNode &node,
         }
         const int64_t cur_tasks = ((dy.extent_est + req_ty - 1) / req_ty) * outer_extra_trips;
         const bool exact_2d_wave =
-            (cpu_cfg.lattice_level == FusionDepth::SlidingRing || !hetero_cores) &&
+            (plan.lattice_level == FusionDepth::SlidingRing || !hetero_cores) &&
             (tx_outer_used > 0 && cur_tasks >= eff_threads_y && (cur_tasks % eff_threads_y) == 0);
         const int64_t slack_mult = hetero_cores ? int64_t{4} : int64_t{2};
         const int64_t target_tasks = exact_2d_wave ?
@@ -241,7 +241,7 @@ struct CPURootVecSplit {
 // Splits the primary SIMD axis (`sel.vec_idx`) into one of four shapes:
 //   1. 2D L1 cache-line transpose block (`want_transpose_l1`)
 //   2. Register-unrolled SIMD micro-strip (`ux > 1`)
-//   3. L2-tiled outer block + inner SIMD vector (`cpu_cfg.tile_x > v_lanes`)
+//   3. L2-tiled outer block + inner SIMD vector (`plan.tile_x > v_lanes`)
 //   4. Simple outer loop + SIMD vector strip
 CPURootVecSplit split_cpu_root_vector_axis(StageScheduleSpec &st,
                                            const FuncNode &node,
@@ -252,7 +252,7 @@ CPURootVecSplit split_cpu_root_vector_axis(StageScheduleSpec &st,
                                            int ux,
                                            int qx,
                                            const Target &target,
-                                           const CPUCandidateConfig &cpu_cfg,
+                                           const ScopeTilePlan &plan,
                                            std::set<std::string> &used_vars) {
     CPURootVecSplit res;
     if (sel.v_lanes < 2) {
@@ -289,10 +289,10 @@ CPURootVecSplit split_cpu_root_vector_axis(StageScheduleSpec &st,
         st.splits.push_back({xvec, res.xoi_var, res.xi_var, sel.v_lanes, TailStrategy::GuardWithIf, false});
         st.bindings.push_back({res.xi_var, LoopAnnotation::Vectorize, false});
         st.bindings.push_back({res.xoi_var, LoopAnnotation::Unroll, false});
-    } else if (cpu_cfg.tile_x > sel.v_lanes &&
-               vec_dim.extent_est >= static_cast<int64_t>(cpu_cfg.tile_x) * 2) {
+    } else if (plan.tile_x > sel.v_lanes &&
+               vec_dim.extent_est >= static_cast<int64_t>(plan.tile_x) * 2) {
         const int align_x = std::lcm(sel.v_lanes, qx);
-        const int eff_tile_x = absorb_halo_sliver_tile(cpu_cfg.tile_x, vec_dim.extent_est, node.is_output);
+        const int eff_tile_x = absorb_halo_sliver_tile(plan.tile_x, vec_dim.extent_est, node.is_output);
         const int tx_l2 = align_up_quantum(eff_tile_x, align_x);
         res.tx_outer_used = tx_l2;
         std::string xtile = make_unique_var("pg_xtile", used_vars);
@@ -328,7 +328,7 @@ CPURootSecSplit split_cpu_root_secondary_channel(StageScheduleSpec &st,
                                                  const StageDimsInfo &dims,
                                                  const CPUVectorDims &sel,
                                                  int y_idx,
-                                                 const CPUCandidateConfig &cpu_cfg,
+                                                 const ScopeTilePlan &plan,
                                                  const GrammarConfig &gtune,
                                                  std::set<std::string> &used_vars) {
     CPURootSecSplit res;
@@ -340,7 +340,7 @@ CPURootSecSplit split_cpu_root_secondary_channel(StageScheduleSpec &st,
     const bool force_inner_sec =
         (sel.sec_idx == 0 || node.has_interleaved_output_stride);
     res.do_inner_sec = (sel.sec_idx >= 0 && sel.sec_idx != y_idx &&
-                        (force_inner_sec || cpu_cfg.inner_permute_non_stride1));
+                        (force_inner_sec || plan.inner_permute_non_stride1));
     if (!res.do_inner_sec) {
         return res;
     }
@@ -383,7 +383,7 @@ CPURootYSplit split_cpu_root_y_axis(StageScheduleSpec &st,
                                     int eff_unroll_cap,
                                     const Target &target,
                                     const HardwareModel &hw_model,
-                                    const CPUCandidateConfig &cpu_cfg,
+                                    const ScopeTilePlan &plan,
                                     const GrammarConfig &gtune,
                                     std::set<std::string> &used_vars) {
     CPURootYSplit res;
@@ -395,9 +395,9 @@ CPURootYSplit split_cpu_root_y_axis(StageScheduleSpec &st,
     const int node_py = (y_idx < static_cast<int>(node.phase_period_per_dim.size())) ?
                             node.phase_period_per_dim[y_idx] :
                             1;
-    const int eff_py = (std::max)(node_py, cpu_cfg.phase_y);
+    const int eff_py = (std::max)(node_py, plan.phase_y);
     int req_ty = choose_cpu_tile_rows(node, dims, sel, y_idx, tx_outer_used, want_transpose_l1, do_inner_sec,
-                                      hw_model, cpu_cfg, gtune);
+                                      hw_model, plan, gtune);
     if (req_ty > 1) {
         req_ty = align_up_quantum(req_ty, qy);
     }
@@ -413,7 +413,7 @@ CPURootYSplit split_cpu_root_y_axis(StageScheduleSpec &st,
     res.yo_var = make_unique_var("pg_yo", used_vars);
     res.yi_var = make_unique_var("pg_yi", used_vars);
     const TailStrategy ty_tail =
-        (cpu_cfg.unroll_y > 1 && dy.extent_est >= static_cast<int64_t>(res.ty_used) * 2) ?
+        (plan.micro_y > 1 && dy.extent_est >= static_cast<int64_t>(res.ty_used) * 2) ?
             select_tail_strategy(0, false, dy.extent_est, res.ty_used, target, false) :
             TailStrategy::GuardWithIf;
     st.splits.push_back({dy.var, res.yo_var, res.yi_var, res.ty_used, ty_tail, false});
@@ -429,7 +429,7 @@ CPURootYSplit split_cpu_root_y_axis(StageScheduleSpec &st,
         } else {
             st.bindings.push_back({res.yi_var, LoopAnnotation::Vectorize, false});
         }
-    } else if (!want_transpose_l1 && cpu_cfg.unroll_y > 1 &&
+    } else if (!want_transpose_l1 && plan.micro_y > 1 &&
                res.ty_used <= (std::max)(1, eff_unroll_cap / ux)) {
         st.bindings.push_back({res.yi_var, LoopAnnotation::Unroll, false});
         res.yi_unrolled = true;
@@ -454,7 +454,7 @@ struct CPURootZSplit {
     int uz_used = 1;
 };
 
-// Optionally unrolls a third pure axis (`unroll_c`) within the remaining register budget.
+// Optionally unrolls a third pure axis (`micro_c`) within the remaining register budget.
 CPURootZSplit split_cpu_root_z_unroll(StageScheduleSpec &st,
                                       const StageDimsInfo &dims,
                                       const CPUVectorDims &sel,
@@ -464,10 +464,10 @@ CPURootZSplit split_cpu_root_z_unroll(StageScheduleSpec &st,
                                       int ux,
                                       const CPURootYSplit &ys,
                                       int eff_unroll_cap,
-                                      const CPUCandidateConfig &cpu_cfg,
+                                      const ScopeTilePlan &plan,
                                       std::set<std::string> &used_vars) {
     CPURootZSplit res;
-    if (want_transpose_l1 || cpu_cfg.unroll_c <= 1 || dims.pure_dims.size() < 3) {
+    if (want_transpose_l1 || plan.micro_c <= 1 || dims.pure_dims.size() < 3) {
         return res;
     }
     const int rem_z = (std::max)(1, eff_unroll_cap / (ux * (ys.yi_unrolled ? ys.ty_used : 1)));
@@ -478,8 +478,8 @@ CPURootZSplit split_cpu_root_z_unroll(StageScheduleSpec &st,
         if (i == sel.vec_idx || i == y_idx || (do_inner_sec && i == sel.sec_idx)) {
             continue;
         }
-        if (dims.pure_dims[i].extent_est >= static_cast<int64_t>(cpu_cfg.unroll_c) * 2) {
-            const int uz = (std::min)(cpu_cfg.unroll_c, rem_z);
+        if (dims.pure_dims[i].extent_est >= static_cast<int64_t>(plan.micro_c) * 2) {
+            const int uz = (std::min)(plan.micro_c, rem_z);
             if (uz >= 2) {
                 res.z_unroll_idx = i;
                 res.uz_used = uz;
@@ -507,7 +507,7 @@ void reorder_and_parallelize_cpu_root(FuncScheduleSpec &spec,
                                       const CPURootYSplit &ys,
                                       const CPURootZSplit &zs,
                                       const HardwareModel &hw_model,
-                                      const CPUCandidateConfig &cpu_cfg,
+                                      const ScopeTilePlan &plan,
                                       const GrammarConfig &gtune,
                                       std::set<std::string> &used_vars) {
     const DimBound &vec_dim = dims.pure_dims[sel.vec_idx];
@@ -648,7 +648,7 @@ void reorder_and_parallelize_cpu_root(FuncScheduleSpec &spec,
     const int64_t outermost_tasks = estimate_outer_var_tasks(outer_dims.back());
 
     if ((fuse_xo_yo ||
-         (cpu_cfg.fuse_outer_parallel &&
+         (plan.fuse_outer_parallel &&
           static_cast<double>(outermost_tasks) < gtune.parallel_deficit_core_mult * eff_threads)) &&
         outer_dims.size() >= 2) {
         const std::string &v_inner_par = outer_dims[outer_dims.size() - 2];
@@ -686,43 +686,43 @@ void apply_cpu_root_tiling(FuncScheduleSpec &spec,
                            const CPUVectorDims &sel,
                            const Target &target,
                            const HardwareModel &hw_model,
-                           const CPUCandidateConfig &cpu_cfg,
+                           const ScopeTilePlan &plan,
                            const GrammarConfig &gtune,
                            std::set<std::string> &used_vars) {
     const int y_idx = select_cpu_tile_y_dim(dims, sel);
     const StageAnalysis *sa0 = find_stage_analysis(node, 0);
     const DimBound &vec_dim = dims.pure_dims[sel.vec_idx];
-    const bool want_transpose_l1 = (cpu_cfg.transpose_tile_l1 || (sa0 && sa0->has_transposed_access)) &&
+    const bool want_transpose_l1 = (plan.transpose_tile_l1 || (sa0 && sa0->has_transposed_access)) &&
                                    y_idx >= 0 && sel.v_lanes >= 2;
     const int acc_reg_cap = stage_register_accumulator_cap(hw_model, gtune);
-    const int eff_unroll_cap = (cpu_cfg.lattice_level == FusionDepth::InnerSubtileComputeAt &&
+    const int eff_unroll_cap = (plan.lattice_level == FusionDepth::InnerSubtileComputeAt &&
                                 !node.producers.empty()) ?
                                    acc_reg_cap :
                                    sel.reg_unroll_cap;
-    const int64_t req_vec_span = static_cast<int64_t>(sel.v_lanes) * cpu_cfg.unroll_x;
+    const int64_t req_vec_span = static_cast<int64_t>(sel.v_lanes) * plan.micro_x;
     const bool exact_or_double_vec_span =
         (vec_dim.extent_est >= req_vec_span * 2) ||
         (vec_dim.extent_est >= req_vec_span && (vec_dim.extent_est % req_vec_span) == 0);
-    const int ux = (!want_transpose_l1 && cpu_cfg.unroll_x > 1 && sel.v_lanes >= 2 &&
+    const int ux = (!want_transpose_l1 && plan.micro_x > 1 && sel.v_lanes >= 2 &&
                     exact_or_double_vec_span) ?
-                       (std::min)(cpu_cfg.unroll_x, eff_unroll_cap) :
+                       (std::min)(plan.micro_x, eff_unroll_cap) :
                        1;
     const int qx = (sel.vec_idx == 0) ? (std::max)(1, node.align_quantum_x) : 1;
     const int qy = (y_idx == 1) ? (std::max)(1, node.align_quantum_y) : 1;
 
     const CPURootVecSplit vs = split_cpu_root_vector_axis(
-        st, node, vec_dim, sel, y_idx, want_transpose_l1, ux, qx, target, cpu_cfg, used_vars);
+        st, node, vec_dim, sel, y_idx, want_transpose_l1, ux, qx, target, plan, used_vars);
     const CPURootSecSplit ss = split_cpu_root_secondary_channel(
-        st, node, dims, sel, y_idx, cpu_cfg, gtune, used_vars);
+        st, node, dims, sel, y_idx, plan, gtune, used_vars);
     const CPURootYSplit ys = split_cpu_root_y_axis(
         st, node, dims, sel, y_idx, vs.tx_outer_used, want_transpose_l1, ss.do_inner_sec,
-        ux, qy, eff_unroll_cap, target, hw_model, cpu_cfg, gtune, used_vars);
+        ux, qy, eff_unroll_cap, target, hw_model, plan, gtune, used_vars);
     const CPURootZSplit zs = split_cpu_root_z_unroll(
-        st, dims, sel, y_idx, want_transpose_l1, ss.do_inner_sec, ux, ys, eff_unroll_cap, cpu_cfg, used_vars);
+        st, dims, sel, y_idx, want_transpose_l1, ss.do_inner_sec, ux, ys, eff_unroll_cap, plan, used_vars);
 
     reorder_and_parallelize_cpu_root(
         spec, st, node, dims, sel, y_idx, want_transpose_l1, ux, vs, ss, ys, zs,
-        hw_model, cpu_cfg, gtune, used_vars);
+        hw_model, plan, gtune, used_vars);
 
     if (y_idx >= 0 && !spec.never_partition_all &&
         is_directive_allowed(gtune, ScheduleDirective::Partition) &&
@@ -762,7 +762,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
                              const StageDimsInfo &dims,
                              const CPUVectorDims &sel,
                              const HardwareModel &hw_model,
-                             const CPUCandidateConfig &cpu_cfg,
+                             const ScopeTilePlan &plan,
                              const GrammarConfig &gtune,
                              const std::vector<int64_t> *compute_box_extents,
                              std::set<std::string> &used_vars) {
@@ -795,7 +795,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
              comp_sec_ext >= 2 && comp_sec_ext == sec_dim.extent_est &&
              sec_dim.extent_est <= gtune.specialize_max_const_extent);
         if ((sel.sec_idx == 0 || small_channel_unroll ||
-             (cpu_cfg.inner_permute_non_stride1 && sec_dim.is_constant && comp_sec_ext >= 2)) &&
+             (plan.inner_permute_non_stride1 && sec_dim.is_constant && comp_sec_ext >= 2)) &&
             sec_dim.extent_est <= sel.reg_unroll_cap) {
             const int c_ext = static_cast<int>(sec_dim.extent_est);
             std::tie(co_var, ci_var) =
@@ -874,7 +874,7 @@ void apply_cpu_nested_tiling(FuncScheduleSpec &spec,
     }
 
     spec.tile_x = sel.v_lanes;
-    spec.tile_y = (spec.placement == PlacementKind::StoreAtComputeAt) ? 1 : (std::max)(1, cpu_cfg.tile_y);
+    spec.tile_y = (spec.placement == PlacementKind::StoreAtComputeAt) ? 1 : (std::max)(1, plan.tile_y);
     spec.unroll_factor = 1;
 }
 
@@ -887,32 +887,32 @@ void apply_cpu_canonical_tiling(FuncScheduleSpec &spec,
                                 const TraceReport *trace,
                                 const Target &target,
                                 const HardwareModel &hw_model,
-                                const CPUCandidateConfig &cpu_cfg,
+                                const ScopeTilePlan &plan,
                                 const GrammarConfig &gtune,
                                 const std::vector<int64_t> *compute_box_extents,
                                 std::set<std::string> &used_vars) {
     // `TensorTiler` 3D channel-first CPU micro-kernel:
-    if (cpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+    if (plan.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         apply_cpu_nd_channel_first_tiling(
             spec, st, node, dims, /*is_update_stage=*/false,
-            target, hw_model, cpu_cfg, gtune, used_vars, compute_box_extents)) {
+            target, hw_model, plan, gtune, used_vars, compute_box_extents)) {
         return;
     }
-    CPUCandidateConfig eff_cpu_cfg = cpu_cfg;
+    ScopeTilePlan eff_plan = plan;
     if (node.has_slice_independent_pyramid && spec.placement == PlacementKind::ComputeRoot) {
         // Keep spatial `(x, y)` unsplit inside outer `(z, c)` slice-parallel pyramid cones
         // so clamped downsampling/upsampling octaves fuse in L2 without `TrimNoOps` blowup.
-        eff_cpu_cfg.tile_x = 0;
-        eff_cpu_cfg.tile_y = static_cast<int>((std::min)(int64_t{4096}, dims.pure_dims.size() >= 2 ? dims.pure_dims[1].extent_est : int64_t{1}));
-        eff_cpu_cfg.fuse_outer_parallel = true;
+        eff_plan.tile_x = 0;
+        eff_plan.tile_y = static_cast<int>((std::min)(int64_t{4096}, dims.pure_dims.size() >= 2 ? dims.pure_dims[1].extent_est : int64_t{1}));
+        eff_plan.fuse_outer_parallel = true;
     }
     const CPUVectorDims sel = select_cpu_vector_and_secondary_dims(
-        spec, node, dims, trace, hw_model, eff_cpu_cfg, gtune, compute_box_extents);
+        spec, node, dims, trace, hw_model, eff_plan, gtune, compute_box_extents);
     if (spec.placement == PlacementKind::ComputeRoot) {
-        apply_cpu_root_tiling(spec, st, node, dims, sel, target, hw_model, eff_cpu_cfg, gtune, used_vars);
+        apply_cpu_root_tiling(spec, st, node, dims, sel, target, hw_model, eff_plan, gtune, used_vars);
     } else {
         apply_cpu_nested_tiling(
-            spec, st, node, dims, sel, hw_model, eff_cpu_cfg, gtune, compute_box_extents, used_vars);
+            spec, st, node, dims, sel, hw_model, eff_plan, gtune, compute_box_extents, used_vars);
     }
 }
 

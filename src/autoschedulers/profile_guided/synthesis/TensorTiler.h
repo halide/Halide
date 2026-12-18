@@ -72,7 +72,7 @@ struct TensorTilePlan {
 TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                                              const StageDimsInfo &dims,
                                              const HardwareModel &hw_model,
-                                             const GPUCandidateConfig &gpu_cfg,
+                                             const ScopeTilePlan &plan,
                                              const GrammarConfig &gtune);
 
 // Emits Stage 0 (`is_update = false`) or Stage `s >= 1` (`is_update = true`) loop splits, fuses,
@@ -90,7 +90,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
                                        bool is_update_stage,
                                        const std::vector<int64_t> *compute_box_extents,
                                        const HardwareModel &hw_model,
-                                       const GPUCandidateConfig &gpu_cfg,
+                                       const ScopeTilePlan &plan,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars);
 
@@ -116,7 +116,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        bool is_update_stage,
                                        const Target &target,
                                        const HardwareModel &hw_model,
-                                       const CPUCandidateConfig &cpu_cfg,
+                                       const ScopeTilePlan &plan,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars,
                                        const std::vector<int64_t> *compute_box_extents = nullptr);
@@ -131,7 +131,9 @@ std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(
     int tile_k,
     const std::vector<std::string> &extra_pure_dims = {},
     const std::vector<std::string> &extra_rvars = {},
-    bool unroll_subtiles = false);
+    bool unroll_subtiles = false,
+    int tiles_n = 2,
+    int tiles_m = 2);
 
 // Attaches `prod_node` as a `MemoryType::Tile` MMA accumulator inside `epilogue.anchor_var`.
 bool attach_mma_accumulator(ScheduleTree &cand,
@@ -141,7 +143,9 @@ bool attach_mma_accumulator(ScheduleTree &cand,
                             const FuncNode &epilogue,
                             const std::string &anchor_var,
                             const ComputeUnitSpec &unit,
-                            int tile_k);
+                            int tile_k,
+                            int tiles_n = 1,
+                            int tiles_m = 1);
 
 }  // namespace ProfileGuided
 }  // namespace Autoscheduler

@@ -1120,9 +1120,10 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
 
         std::vector<ScheduleMove> finalist_moves = merge_moves;
         std::vector<ScheduleTree> finalists_to_confirm = merge_batch;
+        bool has_group_ranked_winner = false;
         if (num_subgraphs >= 3 && merge_batch.size() > 2) {
             const auto group_scores = memo_group_eval.evaluate_batch(
-                merge_batch, st.timer, phase4_reserve + 0.8, st.total_evaluations);
+                merge_batch, st.timer, phase4_reserve + 2.0, st.total_evaluations);
             std::vector<std::pair<double, size_t>> ranked;
             for (size_t i = 0; i < merge_batch.size() && i < group_scores.size(); ++i) {
                 if (group_scores[i].succeeded && std::isfinite(group_scores[i].estimated_ns)) {
@@ -1130,19 +1131,26 @@ void merge_tactical_groups(const SearchInputs &in, SearchState &st) {
                 }
             }
             if (!ranked.empty()) {
+                has_group_ranked_winner = true;
                 std::sort(ranked.begin(), ranked.end());
                 finalist_moves.clear();
                 finalists_to_confirm.clear();
                 for (size_t k = 0; k < std::min<size_t>(2, ranked.size()); ++k) {
                     finalists_to_confirm.push_back(merge_batch[ranked[k].second]);
-                    finalist_moves.push_back(merge_moves[ranked[k].second]);
+                    finalist_moves.push_back(std::move(merge_moves[ranked[k].second]));
                 }
             }
         }
-        if (finalists_to_confirm.empty() || st.timer.expired(phase4_reserve + 0.5)) {
+        const double confirm_reserve = has_group_ranked_winner ? 1.5 : (phase4_reserve + 0.5);
+        if (finalists_to_confirm.empty() || st.timer.expired(confirm_reserve)) {
             break;
         }
-        const double m_sec = slice_budget(st.timer, phase4_reserve, kMergeSlice);
+        const double m_sec =
+            has_group_ranked_winner ?
+                (std::max)(2.0, slice_budget(st.timer,
+                                             (std::min)(phase4_reserve, st.timer.remaining_sec() * 0.45),
+                                             kMergeSlice)) :
+                slice_budget(st.timer, phase4_reserve, kMergeSlice);
         ++merge_rounds;
         const double before_ns = st.best_score_ns;
         const std::vector<CandidateRunResult> merge_results =

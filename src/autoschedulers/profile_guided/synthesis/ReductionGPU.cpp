@@ -27,7 +27,7 @@ struct GPUUpdateContext {
     const AssocCheckInfo &assoc;
     bool is_scatter;
     const HardwareModel &hw_model;
-    const GPUCandidateConfig &gpu_cfg;
+    const ScopeTilePlan &plan;
     const GrammarConfig &gtune;
     int max_threads;
     int warp;
@@ -43,9 +43,9 @@ void schedule_gpu_scalar_root_update(StageScheduleSpec &st,
                                      const GPUUpdateContext &u,
                                      std::set<std::string> &used_vars) {
     const DimBound &rv0 = dims.rvars.back();
-    if (u.gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel && u.gpu_atomic_ok && rv0.extent_est >= 32) {
+    if (u.plan.rdom_strategy == RDomStrategy::AtomicParallel && u.gpu_atomic_ok && rv0.extent_est >= 32) {
         st.use_atomic = true;
-        const bool use_lanes = u.gpu_cfg.use_gpu_lanes && u.hw_model.caps.supports_gpu_lanes;
+        const bool use_lanes = u.plan.use_subgroup_lanes && u.hw_model.caps.supports_gpu_lanes;
         const int b1 = use_lanes ?
                            u.warp :
                            clamp_int(u.warp * 4, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
@@ -59,9 +59,9 @@ void schedule_gpu_scalar_root_update(StageScheduleSpec &st,
         st.reorder_vars.push_back(ro);
         st.bindings.push_back({ri, use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread, true});
         st.bindings.push_back({ro, LoopAnnotation::GPUBlock, true});
-    } else if (u.gpu_cfg.rdom_strategy == RDomStrategy::RFactorParallel &&
+    } else if (u.plan.rdom_strategy == RDomStrategy::RFactorParallel &&
                u.assoc.associative && u.assoc.all_binary_self_update && rv0.extent_est >= 32) {
-        enable_rfactor(st, rv0.var, clamp_int(u.gpu_cfg.rfactor_split, 2, 32), /*vectorize_intermediate=*/false, used_vars);
+        enable_rfactor(st, rv0.var, clamp_int(u.plan.rfactor_split, 2, 32), /*vectorize_intermediate=*/false, used_vars);
     }
     return;
 }
@@ -73,13 +73,13 @@ void schedule_gpu_1d_root_update(StageScheduleSpec &st,
                                  const GPUUpdateContext &u,
                                  std::set<std::string> &used_vars) {
     if (u.is_scatter && !dims.rvars.empty() && u.gpu_atomic_ok &&
-        u.gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel &&
+        u.plan.rdom_strategy == RDomStrategy::AtomicParallel &&
         dims.rvars.back().extent_est >= u.warp) {
         // Law 4: Coalesce 1D row-histogram scatters (`hist_rows(bin(rx, y), y) += 1`) across
         // `GPULane`/`GPUThread` along `rx` with hardware atomics and bind `y` to `GPUBlock`.
         st.use_atomic = true;
         const DimBound &rv0 = dims.rvars.back();
-        const bool use_lanes = u.gpu_cfg.use_gpu_lanes && u.hw_model.caps.supports_gpu_lanes;
+        const bool use_lanes = u.plan.use_subgroup_lanes && u.hw_model.caps.supports_gpu_lanes;
         const int b1 = use_lanes ?
                            u.warp :
                            clamp_int(u.warp * 2, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
@@ -96,7 +96,7 @@ void schedule_gpu_1d_root_update(StageScheduleSpec &st,
         st.bindings.push_back({dims.pure_dims[0].var, LoopAnnotation::GPUBlock, false});
         return;
     }
-    const int b1 = clamp_int(u.gpu_cfg.bx * u.gpu_cfg.by, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
+    const int b1 = clamp_int(u.plan.workgroup_x * u.plan.workgroup_y, u.warp, (std::min)(u.max_threads, u.gtune.portable_gpu_max_workgroup));
     std::string bx_var = make_unique_var("pg_bx", used_vars);
     std::string tx_var = make_unique_var("pg_tx", used_vars);
     st.splits.push_back({dims.pure_dims[0].var, bx_var, tx_var, b1, TailStrategy::GuardWithIf, false});
@@ -107,7 +107,7 @@ void schedule_gpu_1d_root_update(StageScheduleSpec &st,
         (est_blocks_1d * 2 < min_sm_blocks && u.assoc.associative &&
          dims.rvars.size() == 1 && dims.rvars[0].extent_est >= 256);
     if (!u.is_scatter &&
-        (u.gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel || severe_sm_underfill) &&
+        (u.plan.rdom_strategy == RDomStrategy::AtomicParallel || severe_sm_underfill) &&
         u.gpu_atomic_ok && dims.rvars.size() == 1 &&
         dims.rvars[0].extent_est >= 32 && est_blocks_1d < min_sm_blocks) {
         // Parallelize outer `RVar` across `GPUBlock`s via hardware atomics when the 1D
@@ -148,13 +148,13 @@ bool try_schedule_gpu_atomic_scatter_update(StageScheduleSpec &st,
                                             const GPUUpdateContext &u,
                                             std::set<std::string> &used_vars) {
     const int64_t est_blocks_xy =
-        ((dims.pure_dims[0].extent_est + u.gpu_cfg.bx - 1) / (std::max)(1, u.gpu_cfg.bx)) *
-        ((dims.pure_dims[1].extent_est + u.gpu_cfg.by - 1) / (std::max)(1, u.gpu_cfg.by));
+        ((dims.pure_dims[0].extent_est + u.plan.workgroup_x - 1) / (std::max)(1, u.plan.workgroup_x)) *
+        ((dims.pure_dims[1].extent_est + u.plan.workgroup_y - 1) / (std::max)(1, u.plan.workgroup_y));
     const int64_t min_sm_blocks = static_cast<int64_t>(
         std::ceil(u.gtune.gpu_min_blocks_per_sm * (std::max)(1, u.hw_model.hierarchy.parallel_units)));
     if (dims.rvars.size() >= 2 && dims.pure_dims.size() >= 2 &&
         dims.rvars[0].extent_est >= 4 && dims.pure_dims[0].extent_est >= 8 &&
-        u.gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel) {
+        u.plan.rdom_strategy == RDomStrategy::AtomicParallel) {
         st.use_atomic = true;
         const int r0_thr = (dims.rvars[0].extent_est <= 16) ?
                                static_cast<int>(dims.rvars[0].extent_est) :
@@ -229,7 +229,7 @@ bool try_schedule_gpu_atomic_scatter_update(StageScheduleSpec &st,
         return true;
     }
     if (est_blocks_xy < min_sm_blocks &&
-        (u.gpu_cfg.rdom_strategy == RDomStrategy::AtomicParallel || dims.pure_dims.size() >= 3)) {
+        (u.plan.rdom_strategy == RDomStrategy::AtomicParallel || dims.pure_dims.size() >= 3)) {
         st.use_atomic = true;
         const int b1 = clamp_int(u.warp, 8, u.max_threads);
         std::string bx_var = make_unique_var("pg_bx", used_vars);
@@ -280,10 +280,10 @@ void schedule_gpu_sequential_recurrence_update(StageScheduleSpec &st,
                                                const StageDimsInfo &dims,
                                                const GPUUpdateContext &u,
                                                std::set<std::string> &used_vars) {
-    const bool use_lanes = u.gpu_cfg.use_gpu_lanes && u.hw_model.caps.supports_gpu_lanes;
-    const int b1 = use_lanes ? u.warp : clamp_int(u.gpu_cfg.bx, u.warp, (std::min)(u.max_threads, 128));
-    const int cx = (u.gpu_cfg.coarsen_x > 1 && dims.pure_dims[0].extent_est >= b1 * u.gpu_cfg.coarsen_x * 2) ?
-                       (std::min)(u.gpu_cfg.coarsen_x, 4) :
+    const bool use_lanes = u.plan.use_subgroup_lanes && u.hw_model.caps.supports_gpu_lanes;
+    const int b1 = use_lanes ? u.warp : clamp_int(u.plan.workgroup_x, u.warp, (std::min)(u.max_threads, 128));
+    const int cx = (u.plan.micro_x > 1 && dims.pure_dims[0].extent_est >= b1 * u.plan.micro_x * 2) ?
+                       (std::min)(u.plan.micro_x, 4) :
                        1;
     std::string bx_var = make_unique_var("pg_bx", used_vars);
     std::string tx_var = make_unique_var("pg_tx", used_vars);
@@ -339,18 +339,18 @@ void schedule_gpu_root_update_tiles(StageScheduleSpec &st,
         std::tie(co_var, ci_var) = split_and_unroll(st, dims.pure_dims.back().var, c_ext, "pg_co", "pg_ci", used_vars);
     }
 
-    const auto [bx, by] = clamp_2d_workgroup_shape(u.gpu_cfg.bx, u.gpu_cfg.by, u.max_threads);
+    const auto [bx, by] = clamp_2d_workgroup_shape(u.plan.workgroup_x, u.plan.workgroup_y, u.max_threads);
 
     const int gpu_acc_cap = stage_register_accumulator_cap(
         u.hw_model, u.gtune, /*reg_utilization_cap=*/-1.0, /*max_gpu_regs=*/64, /*min_acc=*/1, /*max_acc=*/16);
     const bool allow_coarsen = !u.is_scatter && u.assoc.associative;
-    const int cx = (allow_coarsen && u.gpu_cfg.coarsen_x > 1 &&
-                    dims.pure_dims[s0].extent_est >= bx * u.gpu_cfg.coarsen_x * 2) ?
-                       (std::min)(u.gpu_cfg.coarsen_x, (std::min)(u.gtune.max_register_tile_dim, gpu_acc_cap)) :
+    const int cx = (allow_coarsen && u.plan.micro_x > 1 &&
+                    dims.pure_dims[s0].extent_est >= bx * u.plan.micro_x * 2) ?
+                       (std::min)(u.plan.micro_x, (std::min)(u.gtune.max_register_tile_dim, gpu_acc_cap)) :
                        1;
-    const int cy = (allow_coarsen && u.gpu_cfg.coarsen_y > 1 &&
-                    dims.pure_dims[s0 + 1].extent_est >= by * u.gpu_cfg.coarsen_y * 2) ?
-                       (std::min)(u.gpu_cfg.coarsen_y, (std::min)(u.gtune.max_register_tile_dim, (std::max)(1, gpu_acc_cap / cx))) :
+    const int cy = (allow_coarsen && u.plan.micro_y > 1 &&
+                    dims.pure_dims[s0 + 1].extent_est >= by * u.plan.micro_y * 2) ?
+                       (std::min)(u.plan.micro_y, (std::min)(u.gtune.max_register_tile_dim, (std::max)(1, gpu_acc_cap / cx))) :
                        1;
 
     std::string bx_var = make_unique_var("pg_bx", used_vars);
@@ -400,7 +400,7 @@ void schedule_gpu_root_update_tiles(StageScheduleSpec &st,
     }
 
     const LoopAnnotation tx_ann =
-        (u.gpu_cfg.use_gpu_lanes && bx == u.warp && u.hw_model.caps.supports_gpu_lanes) ?
+        (u.plan.use_subgroup_lanes && bx == u.warp && u.hw_model.caps.supports_gpu_lanes) ?
             LoopAnnotation::GPULane :
             LoopAnnotation::GPUThread;
     st.bindings.push_back({tx_var, tx_ann, false});
@@ -426,13 +426,13 @@ bool try_schedule_gpu_block_register_update(StageScheduleSpec &st,
                                   (dims.pure_dims.size() >= 2 ? dims.pure_dims[1].extent_est : int64_t{1});
     const bool is_block_register =
         (spec.memory_type == MemoryType::Register &&
-         u.gpu_cfg.bx >= 2 && u.gpu_cfg.by >= 2 &&
+         u.plan.workgroup_x >= 2 && u.plan.workgroup_y >= 2 &&
          dims.pure_dims.size() >= 2 &&
-         blk_box_x >= u.gpu_cfg.bx &&
-         blk_box_y >= u.gpu_cfg.by);
+         blk_box_x >= u.plan.workgroup_x &&
+         blk_box_y >= u.plan.workgroup_y);
     if (is_block_register) {
-        const int bx = (std::max)(2, u.gpu_cfg.bx);
-        const int by = (std::max)(2, u.gpu_cfg.by);
+        const int bx = (std::max)(2, u.plan.workgroup_x);
+        const int by = (std::max)(2, u.plan.workgroup_y);
         const int cx = static_cast<int>((std::max)(int64_t{1}, blk_box_x / bx));
         const int cy = static_cast<int>((std::max)(int64_t{1}, blk_box_y / by));
 
@@ -475,7 +475,7 @@ bool try_schedule_gpu_block_register_update(StageScheduleSpec &st,
         }
 
         const LoopAnnotation px_ann =
-            (u.gpu_cfg.use_gpu_lanes && bx == u.warp && u.hw_model.caps.supports_gpu_lanes) ?
+            (u.plan.use_subgroup_lanes && bx == u.warp && u.hw_model.caps.supports_gpu_lanes) ?
                 LoopAnnotation::GPULane :
                 LoopAnnotation::GPUThread;
         st.bindings.push_back({px_var, px_ann, false});
@@ -563,7 +563,7 @@ void schedule_gpu_shared_update(StageScheduleSpec &st,
                                 const StageDimsInfo &dims,
                                 const GPUUpdateContext &u,
                                 std::set<std::string> &used_vars) {
-    const auto [bx, by] = clamp_2d_workgroup_shape(u.gpu_cfg.bx, u.gpu_cfg.by, u.max_threads);
+    const auto [bx, by] = clamp_2d_workgroup_shape(u.plan.workgroup_x, u.plan.workgroup_y, u.max_threads);
 
     const auto [in_rv, out_rv] = partition_stage_rvars_for_staging(st, dims, u.expose_outer_rvar, u.rvar_chunk, false, u.gtune, used_vars);
 
@@ -643,7 +643,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                             bool is_seq_recurrence,
                             bool is_scatter,
                             const HardwareModel &hw_model,
-                            const GPUCandidateConfig &gpu_cfg,
+                            const ScopeTilePlan &plan,
                             const GrammarConfig &gtune,
                             std::set<std::string> &used_vars) {
     const int max_threads = effective_workgroup_thread_cap(hw_model, gtune);
@@ -654,10 +654,10 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
                                hw_model.caps.supports_atomic(out_t);
     const bool expose_outer_rvar =
         !is_seq_recurrence && !is_scatter &&
-        should_expose_outer_rvar_staging(sa, dims, gpu_cfg.rvar_chunk, gpu_cfg.stage_rvar_in_shared);
-    const int rvar_chunk = gpu_cfg.rvar_chunk > 0 ? gpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
+        should_expose_outer_rvar_staging(sa, dims, plan.rvar_chunk, plan.stage_rvar_in_fast_tile);
+    const int rvar_chunk = plan.rvar_chunk > 0 ? plan.rvar_chunk : gtune.rvar_stage_chunk_size;
 
-    const GPUUpdateContext u{sa, assoc, is_scatter, hw_model, gpu_cfg, gtune,
+    const GPUUpdateContext u{sa, assoc, is_scatter, hw_model, plan, gtune,
                              max_threads, warp, gpu_atomic_ok, expose_outer_rvar, rvar_chunk};
 
     if (spec.placement == PlacementKind::ComputeRoot) {
@@ -685,7 +685,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
             apply_gpu_multiwarp_tensor_tiling(
                 spec, st, node, dims,
                 /*is_root_stage=*/true, /*is_update_stage=*/true,
-                nullptr, hw_model, gpu_cfg, gtune, used_vars)) {
+                nullptr, hw_model, plan, gtune, used_vars)) {
             return;
         }
         schedule_gpu_root_update_tiles(st, dims, u, used_vars);
@@ -701,7 +701,7 @@ void apply_gpu_update_stage(StageScheduleSpec &st,
         apply_gpu_multiwarp_tensor_tiling(
             spec, st, node, dims,
             /*is_root_stage=*/false, /*is_update_stage=*/true,
-            compute_box_extents, hw_model, gpu_cfg, gtune, used_vars)) {
+            compute_box_extents, hw_model, plan, gtune, used_vars)) {
         return;
     }
 

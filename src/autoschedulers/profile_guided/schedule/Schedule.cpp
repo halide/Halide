@@ -362,23 +362,6 @@ void visit_fields(V &v, BoundExtentSpec &b) {
 }
 
 template<typename V>
-void visit_fields(V &v, DimSpecializationSpec &d) {
-    v.field("dim_index", d.dim_index);
-    v.field("min_val", d.min_val);
-    v.field("extent_val", d.extent_val);
-    v.field("modulus_val", d.modulus_val);
-}
-
-template<typename V>
-void visit_fields(V &v, ParamGuardSpec &g) {
-    v.field("kind", g.kind);
-    v.field("param_name", g.param_name);
-    v.field("dim_index", g.dim_index);
-    v.field("min_val", g.min_val);
-    v.field("value", g.value);
-}
-
-template<typename V>
 void visit_fields(V &v, GuardAtom &g) {
     v.field("kind", g.kind);
     v.field("param_name", g.param_name);
@@ -425,6 +408,8 @@ void visit_fields(V &v, StagingSpec &vn) {
         v.field("scatter_x_tile", vn.scatter_x_tile);
     }
     v.field("bound_extents", vn.bound_extents);
+    v.field("wrapper_stages", vn.wrapper_stages);
+    v.field("nested_stagings", vn.nested_stagings);
 }
 
 template<typename V>
@@ -461,10 +446,9 @@ void visit_fields(V &v, FuncScheduleSpec &f) {
     v.field("bound_extents", f.bound_extents);
     v.field("fold_storage", f.fold_storage);
     v.field("stagings", f.stagings);
-    v.field("specializations", f.specializations);
-    v.field("param_guards", f.param_guards);
-    if (!V::kIsHasher || !f.stage_specializations.empty()) {
-        v.field("stage_specializations", f.stage_specializations);
+    v.field("stage_specializations", f.stage_specializations);
+    if constexpr (V::kIsReader) {
+        v.upgrade_legacy_guards(f);
     }
     v.field("compute_with_func", f.compute_with_func);
     v.field("compute_with_var", f.compute_with_var);
@@ -517,9 +501,6 @@ const char *enum_to_name(TargetDirectiveKind e) {
 const char *enum_to_name(StagingKind e) {
     return staging_kind_name(e);
 }
-const char *enum_to_name(ParamGuardKind e) {
-    return param_guard_kind_name(e);
-}
 const char *enum_to_name(SymbolicSplitKind e) {
     return symbolic_split_kind_name(e);
 }
@@ -550,9 +531,6 @@ std::optional<TargetDirectiveKind> enum_from_name(const std::string &s, TargetDi
 }
 std::optional<StagingKind> enum_from_name(const std::string &s, StagingKind) {
     return parse_enum_name(kStagingKindNames, s, true);
-}
-std::optional<ParamGuardKind> enum_from_name(const std::string &s, ParamGuardKind) {
-    return parse_enum_name(kParamGuardKindNames, s, true);
 }
 std::optional<SymbolicSplitKind> enum_from_name(const std::string &s, SymbolicSplitKind) {
     return parse_enum_name(kSymbolicSplitKindNames, s, true);
@@ -830,6 +808,103 @@ public:
         x = std::move(v);
     }
 
+    // Upgrades legacy v2-v4 `"specializations"` and `"param_guards"` arrays onto `f.stage_specializations`.
+    void upgrade_legacy_guards(FuncScheduleSpec &f) const {
+        if (auto it = obj_.find("specializations"); it != obj_.end()) {
+            expect(it->second.type == JsonType::Array, "specializations", "an array");
+            for (const JsonValue &el : it->second.array_val) {
+                expect(el.type == JsonType::Object, "specializations", "an object");
+                JsonFieldReader sub(el.object_val);
+                int dim_index = 0;
+                int64_t min_val = 0;
+                int64_t extent_val = 1;
+                int modulus_val = 0;
+                sub.field("dim_index", dim_index);
+                sub.field("min_val", min_val);
+                sub.field("extent_val", extent_val);
+                sub.field("modulus_val", modulus_val);
+                if (dim_index < 0) {
+                    continue;
+                }
+                if (modulus_val >= 2) {
+                    f.add_baseline_guard(
+                        GuardAtom{GuardKind::DimModulus, {}, dim_index, min_val, modulus_val, true});
+                } else if (extent_val > 0) {
+                    f.add_baseline_guard(GuardAtom::output_dim_eq(dim_index, min_val, extent_val));
+                }
+            }
+        }
+        if (auto it = obj_.find("param_guards"); it != obj_.end()) {
+            expect(it->second.type == JsonType::Array, "param_guards", "an array");
+            for (const JsonValue &el : it->second.array_val) {
+                expect(el.type == JsonType::Object, "param_guards", "an object");
+                JsonFieldReader sub(el.object_val);
+                int legacy_kind = 0;
+                if (auto kit = el.object_val.find("kind"); kit != el.object_val.end()) {
+                    const JsonValue &kj = kit->second;
+                    if (kj.type == JsonType::Number && kj.has_int) {
+                        user_assert(kj.int_val >= 0 && kj.int_val <= 3)
+                            << "ProfileGuided: " << kScheduleJsonLabel
+                            << " field 'kind' has unknown value " << kj.int_val << "\n";
+                        legacy_kind = static_cast<int>(kj.int_val);
+                    } else if (kj.type == JsonType::String) {
+                        const std::string &ks = kj.str_val;
+                        if (ks.empty() || ks == "0" || ks == "ScalarEq" || ks == "scalar_eq") {
+                            legacy_kind = 0;
+                        } else if (ks == "1" || ks == "BufferDimEq" || ks == "buffer_dim_eq") {
+                            legacy_kind = 1;
+                        } else if (ks == "2" || ks == "BufferStrideEq" || ks == "buffer_stride_eq") {
+                            legacy_kind = 2;
+                        } else if (ks == "3" || ks == "BufferModulus" || ks == "buffer_modulus") {
+                            legacy_kind = 3;
+                        } else {
+                            user_error << "ProfileGuided: " << kScheduleJsonLabel
+                                       << " field 'kind' has unknown value '" << ks << "'\n";
+                        }
+                    } else {
+                        expect(false, "kind", "a string or integer");
+                    }
+                }
+                std::string param_name;
+                int dim_index = 0;
+                int64_t min_val = 0;
+                int64_t value = 1;
+                sub.field("param_name", param_name);
+                sub.field("dim_index", dim_index);
+                sub.field("min_val", min_val);
+                sub.field("value", value);
+                if (param_name.empty()) {
+                    continue;
+                }
+                switch (legacy_kind) {
+                case 0:
+                    f.add_baseline_guard(GuardAtom{GuardKind::ScalarEq, param_name, 0, 0, value, false});
+                    break;
+                case 1:
+                    if (dim_index >= 0 && value >= 1) {
+                        f.add_baseline_guard(
+                            GuardAtom{GuardKind::DimEq, param_name, dim_index, min_val, value, false});
+                    }
+                    break;
+                case 2:
+                    if (dim_index >= 0) {
+                        f.add_baseline_guard(
+                            GuardAtom{GuardKind::StrideEq, param_name, dim_index, 0, value, false});
+                    }
+                    break;
+                case 3:
+                    if (dim_index >= 0 && value >= 2) {
+                        f.add_baseline_guard(
+                            GuardAtom{GuardKind::DimModulus, param_name, dim_index, 0, value, false});
+                    }
+                    break;
+                default:
+                    break;
+                }
+            }
+        }
+    }
+
 private:
     static void expect(bool ok, const char *name, const char *what) {
         user_assert(ok) << "ProfileGuided: " << kScheduleJsonLabel << " field '" << name << "' must be " << what
@@ -840,7 +915,7 @@ private:
 };
 
 // Drops list entries that cannot be applied, as earlier JSON readers did: bound extents without
-// a dim or a positive extent, empty consumer names, incomplete prefetches, and unnamed param guards.
+// a dim or a positive extent, empty consumer names, incomplete prefetches, and malformed guard atoms.
 void drop_incomplete_entries(FuncScheduleSpec &f) {
     auto drop_bad_extents = [](std::vector<BoundExtentSpec> &bes) {
         bes.erase(std::remove_if(bes.begin(), bes.end(),
@@ -855,25 +930,41 @@ void drop_incomplete_entries(FuncScheduleSpec &f) {
                                  }),
                   pfs.end());
     };
-    drop_bad_extents(f.bound_extents);
-    for (StagingSpec &vn : f.stagings) {
+    std::function<void(StagingSpec &)> clean_staging = [&](StagingSpec &vn) {
         drop_bad_extents(vn.bound_extents);
         vn.consumer_funcs.erase(std::remove(vn.consumer_funcs.begin(), vn.consumer_funcs.end(), std::string{}),
                                 vn.consumer_funcs.end());
+        for (StageScheduleSpec &wst : vn.wrapper_stages) {
+            drop_bad_prefetches(wst.prefetches);
+        }
+        for (StagingSpec &child : vn.nested_stagings) {
+            clean_staging(child);
+        }
+    };
+    auto is_malformed_guard = [](const GuardAtom &ga) {
+        switch (ga.kind) {
+        case GuardKind::ScalarEq:
+        case GuardKind::ScalarLe:
+            return ga.param_name.empty();
+        case GuardKind::DimEq:
+        case GuardKind::DimAtLeast:
+            return ga.dim_index < 0 || ga.value < 1;
+        case GuardKind::DimModulus:
+            return ga.dim_index < 0 || ga.value < 2;
+        case GuardKind::StrideEq:
+            return ga.dim_index < 0;
+        }
+        return true;
+    };
+    drop_bad_extents(f.bound_extents);
+    for (StagingSpec &vn : f.stagings) {
+        clean_staging(vn);
     }
     for (StageScheduleSpec &st : f.stages) {
         drop_bad_prefetches(st.prefetches);
     }
-    f.param_guards.erase(std::remove_if(f.param_guards.begin(), f.param_guards.end(),
-                                        [](const ParamGuardSpec &pg) { return pg.param_name.empty(); }),
-                         f.param_guards.end());
     for (StageSpecialization &sp : f.stage_specializations) {
-        sp.guards.erase(std::remove_if(sp.guards.begin(), sp.guards.end(),
-                                       [](const GuardAtom &ga) {
-                                           return (ga.kind == GuardKind::ScalarEq ||
-                                                   ga.kind == GuardKind::ScalarLe) &&
-                                                  ga.param_name.empty();
-                                       }),
+        sp.guards.erase(std::remove_if(sp.guards.begin(), sp.guards.end(), is_malformed_guard),
                         sp.guards.end());
         if (sp.stage_override.has_value()) {
             drop_bad_prefetches(sp.stage_override->prefetches);

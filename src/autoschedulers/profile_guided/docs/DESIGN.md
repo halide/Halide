@@ -516,18 +516,18 @@ capabilities:
   self-contained, heuristic-free compiler modules:
   1. **`Staging` *(Recursive Staging IR)***: Promotes `.in(v)` (`WrapEdge` and
      explicit-consumer `SelfWrapRoot` `f.in(consumers)` compatible with
-     `deep_copy`-cloned pipelines, plus multi-hop `.in().in()` chains),
-     `.clone_in(v)` (`SplitCone`, including vectorized L1 scanline clones for
-     pure conversions shared with scalar scatter stages), and `.rfactor(rv, u)`
-     (`FactorReduction`) into recursive first-class virtual stage specifications
-     (`StagingSpec`) scheduled by the exact same placement, storage, and loop
-     grammar—unlocking privatized L1 `Stack` / `GPUShared` `.rfactor()` and
-     `f.in()` histograms (`hist`, `bilateral_grid`, `bgu`), multi-consumer
-     shared tile staging (`lens_blur`, `harris`, `nl_means`), N-D flattened
-     cooperative `GPUShared` loads (`w_args.size() >= 3` fused across all block
-     threads so narrow dim0/dim1 conv weights utilize 100% of threads), and
-     fused `SelfWrapRoot` (`MemoryType::Tile` → `GPUShared` bridge)
-     single-kernel cooperative matrix epilogues (`resnet_50`).
+     `deep_copy`-cloned pipelines), `.clone_in(v)` (`SplitCone`), and
+     `.rfactor(rv, u)` (`FactorReduction`) into first-class `StagingSpec` nodes
+     carrying explicit `StageScheduleSpec` `wrapper_stages` (`"$d"` / `"$rN"`
+     stage plans replayed via `WrapperDriver` + `replay_wrapper_stage_plan`) and
+     recursive $N$-hop `nested_stagings` (`.in().in()` chains such as
+     `DRAM → Stack → Register` or `DRAM → GPUShared → Register`), unlocking
+     privatized L1 `Stack` / `GPUShared` `.rfactor()` and `f.in()` histograms
+     (`hist`, `bilateral_grid`, `bgu`), multi-consumer shared tile staging
+     (`lens_blur`, `harris`, `nl_means`), N-D flattened cooperative `GPUShared`
+     loads, and fused `SelfWrapRoot` (`MemoryType::Tile` → `GPUShared` bridge)
+     single-kernel cooperative matrix epilogues (`cuda_mat_mul`, `conv_layer`,
+     `resnet_50`).
   2. **`Fusion` *(Rule-Based Structural Cuts)***: `solve_fusion_cuts` makes one
      reverse-topological pass of named cut rules over the DAG: semantic
      boundaries Halide requires (pipeline outputs, `extern` stages, global
@@ -748,35 +748,36 @@ capabilities:
      `VNNISplitStorage`).
   3. **Layer 3 (`schedule/RealizationTree` + `estimates/CostAlgebra` +
      `proposals/` + `synthesis/` + `tactics/`)**: `schedule/RealizationTree`
-     unifies group-sink resolution (`resolve_canonical_group_sinks`, shared by
-     `FusionGroups` and `Tactics`), `origin_dim_mask`-provenance `LoopLevelNode`
-     trees, real and virtual `StagingSpec` `StageInstanceNode`s, composed
-     `ResolvedEdgeNode`s, Halide `visit_with`-style overload-lambda traversal
-     (`visit_realization_tree`), and demand-driven `ScheduleQuery` caching;
-     `estimates/CostAlgebra` provides single-source `StageCostTerms` shared
-     across `Roofline`, `Estimates`, `Recompute`, `Fusion`, and
-     `SurrogateModel`, alongside loop-name-free `Footprint` propagation;
-     `proposals/` owns `DecisionCursor` (with precomputed $O(1)$ `FuncBitSet`
-     anchor/host masks) and transactional `EditOp` scripts; `synthesis/` owns
-     `ExecutionHierarchy`-driven tiling/contraction/staging solvers (including
-     3D channel-innermost GPU register contractions and CPU TLB strip splits)
-     and 5-pass modular `Legalize`; and `tactics/` exposes the 4 stratified
-     decision trees (`TopologyTree`, `ResidencyTree`, `MappingTree`,
-     `EnvelopeTree`).
+     unifies group-sink resolution (`resolve_canonical_group_sinks`),
+     `origin_dim_mask`-provenance `LoopLevelNode` trees, sliding-ring footprint
+     propagation (`RealizationTree::compute_footprints`, delegated to by
+     `Footprint`), real and recursive `nested_stagings` `StageInstanceNode`s,
+     composed `ResolvedEdgeNode`s, `visit_realization_tree`, and `ScheduleQuery`
+     caching; `estimates/CostAlgebra` provides single-source `StageCostTerms`
+     shared across `Roofline`, `Estimates`, `Recompute`, `Fusion`, `Pruner`
+     on-chip traffic tie-breaking, and `SurrogateModel`; `proposals/` owns
+     `DecisionCursor` and transactional `EditOp` scripts; `synthesis/` owns
+     unified `ScopeTilePlan` solvers over `ExecutionHierarchy` (including 2D/3D
+     multi-tile `2×2`/`4×2` `MemoryType::Tile` MMA blocking, 3D
+     channel-innermost GPU register contractions, and CPU TLB strip splits) and
+     5-pass modular `Legalize`; and `tactics/` exposes the 4 stratified decision
+     trees (`TopologyTree`, `ResidencyTree`, `MappingTree`, `EnvelopeTree`).
   4. **Layer 4 (`search/`)**: `search/Capacity` runs pure, non-mutating
      `check_subgraph_capacities` returning structured `CapacityViolation`s (with
      TLB strip/channel repair isolated in `try_repair_subgraph_tlb_pages` and
-     kernel-wide `WrapEdge`/`SplitCone` + 3D `GPUThread` caps enforced in both
-     `Legalize` and `Capacity`), while `search/Search` feeds Phase 3 isolated
-     subgraph, single-subgraph, and `GroupEvaluator` wall-time measurements into
-     `SurrogateModel` via `StageCostTerms::to_surrogate_features()` so Phase 4
-     CEGAR starts warm with `MaternGP4D` active.
-- **Status**: group-sink resolution (`group_sinks` == `root_host_indices`),
-  loop-name-free `origin_dim_mask` provenance across `Footprint` and `Capacity`,
-  single-source `CostAlgebra` (`StageCostTerms`), `HardwareModel`-driven
-  register/coprime overloads (no raw `bool is_gpu`), and Phase 3 group-telemetry
-  surrogate warming are all unified and verified across 9/9 CTest suites and
-  34/34 CPU + Metal corpus apps.
+     kernel-wide `WrapEdge`/`SplitCone` `wrapper_stages`/`nested_stagings` + 3D
+     `GPUThread` caps enforced in both `Legalize` and `Capacity`), `Pruner`
+     ranks ties by quantized `onchip_traffic_ns` and name-free topological
+     hashes, and `search/Search` feeds Phase 3 group-telemetry observations into
+     `SurrogateModel` so Phase 4 CEGAR starts warm with `MaternGP4D` active.
+- **Status**: `ScopeTilePlan` over `ExecutionHierarchy`, unified
+  `StageSpecialization` guards (with automatic legacy JSON upgrade), first-class
+  `StagingSpec::{wrapper_stages, nested_stagings}`, `RealizationTree`
+  sliding-ring footprints, scalar/buffer `ArgumentEstimates` substitution,
+  name-free `Pruner` tie-breaking, and shared `prepare_schedule_for_measurement`
+  across worker and `exec_hook` are all unified and verified across 9/9 CTest
+  suites (137 unit tests, 70 goldens, 240 round-trips) and 34/34 CPU + Metal
+  corpus apps.
 
 ______________________________________________________________________
 
@@ -1388,11 +1389,15 @@ per-loop behavior without parallel sidecar arrays: `SplitDirective` carries
 `Function::define_update` defaults to `Partition::Never`),
 `BoundExtentSpec::storage_only` selects `.bound_storage` vs. `.bound_extent` so
 dynamic-extent tile buffers promote to `MemoryType::Stack` without
-over-computing, and `FuncScheduleSpec::stage_specializations` stores flat
-1-level `StageSpecialization` (`GuardAtom` conjunction + optional
-`StageScheduleSpec` override). Missing fields keep their defaults. Version 2 and
-3 files still load (their `sme_streaming_var` / `gpu_max_registers` fields
-become `target_directives`), and version 1 files (`shared_stage_in` /
+over-computing, `StagingSpec` carries optional first-class `wrapper_stages`
+(`StageScheduleSpec` plans using `"$d"` / `"$rN"` wrapper variables) and
+recursive `nested_stagings` (`.in().in()` chains), and
+`FuncScheduleSpec::stage_specializations` is the single specialization
+representation (`GuardAtom` conjunction + optional `StageScheduleSpec`
+override). Missing fields keep their defaults. Version 2–4 files with legacy
+`sme_streaming_var`, `gpu_max_registers`, `specializations`, or `param_guards`
+fields still load seamlessly (upgrading automatically into `target_directives`
+and `stage_specializations`), and version 1 files (`shared_stage_in` /
 `clone_in`) are rejected with an error. Abridged example:
 
 ```json
@@ -1421,11 +1426,19 @@ become `target_directives`), and version 1 files (`shared_stage_in` /
           "anchor_func": "out",
           "compute_at_var": "pg_yi",
           "memory_type": "Auto",
-          "vec_lanes": 8
+          "vec_lanes": 8,
+          "wrapper_stages": [],
+          "nested_stagings": []
         }
       ],
-      "specializations": [
-        { "dim_index": 2, "min_val": 0, "extent_val": 4 }
+      "stage_specializations": [
+        {
+          "stage_index": 0,
+          "guards": [
+            { "kind": "DimEq", "param_name": "", "dim_index": 2, "min_val": 0, "value": 4, "check_min_modulus": false }
+          ],
+          "stage_override": null
+        }
       ],
       "target_directives": [
         { "kind": "StoreInTile", "var_name": "", "int_value": 0 }
@@ -1485,13 +1498,13 @@ flowchart LR
     RN -- "8. Group/subgraph wall times<br/>&amp; bottleneck telemetry" --> S
 ```
 
-| Layer                                                   | Question Answered                                                            | Owns                                                                                                                                                                                                                                                                                                                                                                                          | Does **Not** Own                                                                                    |
-| :------------------------------------------------------ | :--------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- |
-| **`schedule/RealizationTree` + `estimates/`** *(Model)* | *How fast, occupied, efficient, and cache-resident is a candidate tree?*     | Canonical `RealizationTree` (`visit_realization_tree` overload-lambda visitor, lazy `ScheduleQuery`, `resolve_canonical_group_sinks`), single-source `CostAlgebra` (`StageCostTerms`), `ScheduleEstimate` (`Estimates`), loop-name-free `origin_dim_mask` `Footprint` propagation, and `Roofline` lower bounds.                                                                               | Mutating schedules, hard search rejections, or compiling/timing.                                    |
-| **`synthesis/`** *(Mechanics)*                          | *How do we construct and legalize a valid schedule transformation?*          | Lock-aware atomic rewrites & $O(V)$ `FuncBitSet` anchor masks (`Rewrites`), canonical root seed builders (`Candidates`), `ExecutionHierarchy`-driven loop/reduction/3D-contraction/MMA/GPU-staging builders (`Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`), and 5-pass dirty-subgraph `Legalize`.                                                                                     | Search budgets, hardware benchmarking, telemetry, or choosing *which* high-level strategy to apply. |
-| **`proposals/`** *(Intent & Pipeline)*                  | *What concrete schedule proposals should be emitted and materialized?*       | Plain-data `Proposal` holding transactional `EditOp` variant scripts, $O(1)$-indexed `DecisionCursor` (zero `ScheduleTree` copies during `Propose`), reusable `Builders`, `run_tactic_pipeline` (`Estimate → Propose → Synthesize → Constrain`), and the 4 stage-aligned proposal modules (`TopologyProposals`, `ResidencyProposals`, `MappingProposals`, `EnvelopeProposals`).               | Search orchestration, benchmarking, or direct IR lowering.                                          |
-| **`tactics/`** *(Declarative Strategy)*                 | *Which strategy triggers apply, and how are applied/missed moves explained?* | The 4 stratified `TacticDef` decision trees (`TopologyTree`, `ResidencyTree`, `MappingTree`, `EnvelopeTree` across `DecisionStage::{Topology, Residency, Mapping, Envelope}`), `TacticRegistry::default_registry()`, top-down round-robin `BeamSearch`, and `explain_applied` / `diagnose_missed`.                                                                                            | Low-level synthesis mechanics, compiling, timing, or budget management.                             |
-| **`search/`** *(Pruning & Closed-Loop Policy)*          | *Which candidates are feasible, measured, accepted, and iterated on?*        | Phase 2 analytical gate (`Pruner::filter_and_rank_candidates`, pure read-only `check_subgraph_capacities` -> `CapacityViolation` + isolated working-copy TLB repair), end-to-end phase orchestration (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), `IsoSearch`, `FusionGroups`, group-fed `SurrogateModel`, and `EquivalenceVerifier`. | Low-level loop splitting rules, hardware MMA layouts, or ad-hoc schedule mutations.                 |
+| Layer                                                   | Question Answered                                                            | Owns                                                                                                                                                                                                                                                                                                                                                                                                                           | Does **Not** Own                                                                                    |
+| :------------------------------------------------------ | :--------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------------- |
+| **`schedule/RealizationTree` + `estimates/`** *(Model)* | *How fast, occupied, efficient, and cache-resident is a candidate tree?*     | Canonical `RealizationTree` (`visit_realization_tree` overload-lambda visitor, sliding-ring `compute_footprints`, lazy `ScheduleQuery`, `resolve_canonical_group_sinks`, recursive `nested_stagings` tiers), single-source `CostAlgebra` (`StageCostTerms`), `ScheduleEstimate` (`Estimates`), `Footprint` façade, and `Roofline` lower bounds.                                                                                | Mutating schedules, hard search rejections, or compiling/timing.                                    |
+| **`synthesis/`** *(Mechanics)*                          | *How do we construct and legalize a valid schedule transformation?*          | Unified `ScopeTilePlan` over `ExecutionHierarchy`, lock-aware atomic rewrites & $O(V)$ `FuncBitSet` anchor masks (`Rewrites`), canonical root seed builders (`Candidates`), loop/reduction/3D-contraction/multi-tile MMA/GPU-staging builders (`Tiling*`, `Reduction*`, `TensorTiler`, `StorageGPU`), and 5-pass dirty-subgraph `Legalize`.                                                                                    | Search budgets, hardware benchmarking, telemetry, or choosing *which* high-level strategy to apply. |
+| **`proposals/`** *(Intent & Pipeline)*                  | *What concrete schedule proposals should be emitted and materialized?*       | Plain-data `Proposal` holding transactional `EditOp` variant scripts, $O(1)$-indexed `DecisionCursor` (zero `ScheduleTree` copies during `Propose`), reusable `Builders`, `run_tactic_pipeline` (`Estimate → Propose → Synthesize → Constrain`), and the 4 `ExecutionHierarchy`-driven proposal modules (`TopologyProposals`, `ResidencyProposals`, `MappingProposals`, `EnvelopeProposals`).                                  | Search orchestration, benchmarking, or direct IR lowering.                                          |
+| **`tactics/`** *(Declarative Strategy)*                 | *Which strategy triggers apply, and how are applied/missed moves explained?* | The 4 stratified `TacticDef` decision trees (`TopologyTree`, `ResidencyTree`, `MappingTree`, `EnvelopeTree` across `DecisionStage::{Topology, Residency, Mapping, Envelope}`), `TacticRegistry::default_registry()`, top-down round-robin `BeamSearch`, and `explain_applied` / `diagnose_missed`.                                                                                                                             | Low-level synthesis mechanics, compiling, timing, or budget management.                             |
+| **`search/`** *(Pruning & Closed-Loop Policy)*          | *Which candidates are feasible, measured, accepted, and iterated on?*        | Phase 2 analytical gate (`Pruner::filter_and_rank_candidates`, pure read-only `check_subgraph_capacities`, quantized `onchip_traffic_ns` + name-free schedule hash tie-breaking, isolated TLB repair), end-to-end phase orchestration (`screen_subgraph_groups` → `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`), `IsoSearch`, `FusionGroups`, group-fed `SurrogateModel`, and `EquivalenceVerifier`. | Low-level loop splitting rules, hardware MMA layouts, or ad-hoc schedule mutations.                 |
 
 **Concrete lifecycle of a schedule (and where `estimates/` and `search/Pruner`
 run):**

@@ -19,18 +19,23 @@
 namespace {
 
 PGAS_TEST(specialization_bounds_survive_json) {
-    // `DimSpecializationSpec` bounds are int64 estimates; every emitted value must parse back.
+    // `GuardAtom` bounds are int64 estimates; every emitted value must parse back.
     ScheduleTree tree;
     FuncScheduleSpec fs;
     fs.func_name = "f";
-    fs.specializations.push_back(DimSpecializationSpec{0, -(int64_t{1} << 40), int64_t{3} << 33, 0});
-    fs.specializations.push_back(DimSpecializationSpec{1, -2000000, 7, 0});
+    fs.add_baseline_guard(GuardAtom::output_dim_eq(0, -(int64_t{1} << 40), int64_t{3} << 33));
+    fs.add_baseline_guard(GuardAtom::output_dim_eq(1, -2000000, 7));
     tree.funcs.push_back(fs);
-    ScheduleTree rt = ScheduleTree::parse_json(tree.to_json());
-    PGAS_CHECK(rt.funcs.size() == 1 && rt.funcs[0].specializations.size() == 2);
-    PGAS_CHECK(rt.funcs[0].specializations[0].min_val == -(int64_t{1} << 40));
-    PGAS_CHECK(rt.funcs[0].specializations[0].extent_val == (int64_t{3} << 33));
-    PGAS_CHECK(rt.funcs[0].specializations[1].min_val == -2000000);
+    const std::string json_text = tree.to_json();
+    PGAS_CHECK(json_text.find("\"specializations\":") == std::string::npos);
+    PGAS_CHECK(json_text.find("\"param_guards\":") == std::string::npos);
+    ScheduleTree rt = ScheduleTree::parse_json(json_text);
+    PGAS_CHECK(rt.funcs.size() == 1 && rt.funcs[0].stage_specializations.size() == 1);
+    const auto &guards = rt.funcs[0].stage_specializations[0].guards;
+    PGAS_CHECK(guards.size() == 2);
+    PGAS_CHECK(guards[0].min_val == -(int64_t{1} << 40));
+    PGAS_CHECK(guards[0].value == (int64_t{3} << 33));
+    PGAS_CHECK(guards[1].min_val == -2000000);
     PGAS_CHECK(rt.structural_hash() == tree.structural_hash());
     return true;
 }
@@ -183,22 +188,24 @@ PGAS_TEST(self_wrap_scatter_histogram_virtual_node_roundtrip) {
     guard_cfg.specialize_estimate_equality = true;
     synthesize_fast_path_guards(tree, dag, guard_cfg);
     const FuncScheduleSpec *out_sp = tree.find_func(p.outputs()[0].name());
-    PGAS_CHECK(out_sp != nullptr && !out_sp->param_guards.empty());
+    PGAS_CHECK(out_sp != nullptr && out_sp->total_guard_atoms() > 0);
 
     bool saw_scalar_eq = false;
     bool saw_stride_eq = false;
-    for (const ParamGuardSpec &pg : out_sp->param_guards) {
-        if (pg.kind == ParamGuardKind::ScalarEq && pg.param_name == "gs_krad" && pg.value == 4) {
-            saw_scalar_eq = true;
-        }
-        if (pg.kind == ParamGuardKind::BufferStrideEq && pg.param_name == "gs_dw" &&
-            pg.dim_index == 1 && pg.value == 1) {
-            saw_stride_eq = true;
+    for (const StageSpecialization &ss : out_sp->stage_specializations) {
+        for (const GuardAtom &ga : ss.guards) {
+            if (ga.kind == GuardKind::ScalarEq && ga.param_name == "gs_krad" && ga.value == 4) {
+                saw_scalar_eq = true;
+            }
+            if (ga.kind == GuardKind::StrideEq && ga.param_name == "gs_dw" &&
+                ga.dim_index == 1 && ga.value == 1) {
+                saw_stride_eq = true;
+            }
         }
     }
     PGAS_CHECK(saw_scalar_eq && saw_stride_eq);
 
-    // Verify JSON serialization + deserialization preserves `param_guards` and `stagings`.
+    // Verify JSON serialization + deserialization preserves `stage_specializations` and `stagings`.
     ScheduleTree roundtrip = ScheduleTree::parse_json(tree.to_json());
     PGAS_CHECK(roundtrip.structural_hash() == tree.structural_hash());
     std::string cpp_code = emit_schedule_source(roundtrip, dag, host_t, "guard_test");
@@ -603,12 +610,15 @@ PGAS_TEST(specialize_policy_opt_in_and_user_branches_preserved) {
         PGAS_CHECK(os_def != nullptr);
         bool def_has_mod = false;
         bool def_has_eq = false;
-        for (const ParamGuardSpec &pg : os_def->param_guards) {
-            if (pg.kind == ParamGuardKind::BufferModulus) {
-                def_has_mod = true;
-            }
-            if (pg.kind == ParamGuardKind::ScalarEq || pg.kind == ParamGuardKind::BufferDimEq) {
-                def_has_eq = true;
+        for (const StageSpecialization &ss : os_def->stage_specializations) {
+            for (const GuardAtom &ga : ss.guards) {
+                if (ga.kind == GuardKind::DimModulus) {
+                    def_has_mod = true;
+                }
+                if (ga.kind == GuardKind::ScalarEq || ga.kind == GuardKind::ScalarLe ||
+                    ga.kind == GuardKind::DimEq) {
+                    def_has_eq = true;
+                }
             }
         }
         PGAS_CHECK(def_has_mod);
@@ -623,12 +633,14 @@ PGAS_TEST(specialize_policy_opt_in_and_user_branches_preserved) {
         PGAS_CHECK(os_opt != nullptr);
         bool opt_has_scalar_eq = false;
         bool opt_has_buf_dim_eq = false;
-        for (const ParamGuardSpec &pg : os_opt->param_guards) {
-            if (pg.kind == ParamGuardKind::ScalarEq) {
-                opt_has_scalar_eq = true;
-            }
-            if (pg.kind == ParamGuardKind::BufferDimEq) {
-                opt_has_buf_dim_eq = true;
+        for (const StageSpecialization &ss : os_opt->stage_specializations) {
+            for (const GuardAtom &ga : ss.guards) {
+                if (ga.kind == GuardKind::ScalarEq) {
+                    opt_has_scalar_eq = true;
+                }
+                if (ga.kind == GuardKind::DimEq && !ga.param_name.empty()) {
+                    opt_has_buf_dim_eq = true;
+                }
             }
         }
         PGAS_CHECK(opt_has_scalar_eq && opt_has_buf_dim_eq);
@@ -665,11 +677,11 @@ PGAS_TEST(specialize_policy_opt_in_and_user_branches_preserved) {
 
         ScheduleTree tree = safe_root_schedule(dag, host_t, hw);
         FuncScheduleSpec *os = tree.find_func(out.name());
-        PGAS_CHECK(os != nullptr && os->specializations.empty());
+        PGAS_CHECK(os != nullptr && os->stage_specializations.empty());
         GrammarConfig opt_cfg;
         opt_cfg.specialize_estimate_equality = true;
         synthesize_fast_path_guards(tree, dag, opt_cfg);
-        PGAS_CHECK(os->param_guards.empty());
+        PGAS_CHECK(os->stage_specializations.empty());
 
         StageScheduleSpec planar_st;
         planar_st.stage_index = 0;
@@ -924,6 +936,248 @@ PGAS_TEST(polymorphic_envelope_ir_json_and_multiregime_execution) {
         PGAS_CHECK(check_regime(Buffer<float>(17, 19, 3), Buffer<float>(17, 19, 3)));
         PGAS_CHECK(check_regime(Buffer<float>(1, 7, 3), Buffer<float>(1, 7, 3)));
     }
+    return true;
+}
+
+// Legacy v4 JSON containing `"specializations"` and `"param_guards"` upgrades cleanly into
+// baseline `stage_specializations` (`GuardAtom`s), drops malformed guard entries, and
+// `synthesize_fast_path_guards` emits `ScalarLe` for estimated `clamp` scalar bounds on opt-in.
+PGAS_TEST(v4_schedule_json_upgrades_legacy_guards_to_stage_specializations) {
+    const std::string v4_json = R"({
+  "format": "halide_pgas_schedule_tree",
+  "version": 4,
+  "funcs": [
+    {
+      "func_index": 0,
+      "func_name": "out",
+      "placement": "ComputeRoot",
+      "specializations": [
+        { "dim_index": 0, "min_val": -4, "extent_val": 128, "modulus_val": 0 },
+        { "dim_index": 1, "min_val": 0, "extent_val": 0, "modulus_val": 16 },
+        { "dim_index": -1, "min_val": 0, "extent_val": 32, "modulus_val": 0 }
+      ],
+      "param_guards": [
+        { "kind": "scalar_eq", "param_name": "k_rad", "dim_index": 0, "min_val": 0, "value": 5 },
+        { "kind": 1, "param_name": "inp", "dim_index": 2, "min_val": 0, "value": 3 },
+        { "kind": "BufferStrideEq", "param_name": "inp", "dim_index": 0, "min_val": 0, "value": 1 },
+        { "kind": "buffer_modulus", "param_name": "inp", "dim_index": 1, "min_val": 0, "value": 16 },
+        { "kind": "ScalarEq", "param_name": "", "dim_index": 0, "min_val": 0, "value": 3 }
+      ],
+      "stage_specializations": [
+        {
+          "stage_index": 0,
+          "guards": [
+            { "kind": "ScalarEq", "param_name": "", "dim_index": 0, "min_val": 0, "value": 1 },
+            { "kind": "DimModulus", "param_name": "", "dim_index": 0, "min_val": 0, "value": 1, "check_min_modulus": false }
+          ],
+          "stage_override": null
+        }
+      ]
+    }
+  ]
+})";
+    const ScheduleTree parsed = ScheduleTree::parse_json(v4_json);
+    PGAS_CHECK(parsed.funcs.size() == 1);
+    const FuncScheduleSpec &fs = parsed.funcs[0];
+    PGAS_CHECK(fs.stage_specializations.size() == 1);
+    PGAS_CHECK(!fs.stage_specializations[0].stage_override.has_value());
+    const std::vector<GuardAtom> &gs = fs.stage_specializations[0].guards;
+    PGAS_CHECK(gs.size() == 6);
+    PGAS_CHECK(gs[0] == GuardAtom::output_dim_eq(0, -4, 128));
+    PGAS_CHECK(gs[1] == (GuardAtom{GuardKind::DimModulus, "", 1, 0, 16, true}));
+    PGAS_CHECK(gs[2] == (GuardAtom{GuardKind::ScalarEq, "k_rad", 0, 0, 5, false}));
+    PGAS_CHECK(gs[3] == (GuardAtom{GuardKind::DimEq, "inp", 2, 0, 3, false}));
+    PGAS_CHECK(gs[4] == (GuardAtom{GuardKind::StrideEq, "inp", 0, 0, 1, false}));
+    PGAS_CHECK(gs[5] == (GuardAtom{GuardKind::DimModulus, "inp", 1, 0, 16, false}));
+
+    const std::string upgraded_json = parsed.to_json();
+    PGAS_CHECK(upgraded_json.find("\"specializations\":") == std::string::npos);
+    PGAS_CHECK(upgraded_json.find("\"param_guards\":") == std::string::npos);
+    PGAS_CHECK(contains(upgraded_json, "\"stage_specializations\":"));
+    const ScheduleTree rt = ScheduleTree::parse_json(upgraded_json);
+    PGAS_CHECK(rt.structural_hash() == parsed.structural_hash());
+    PGAS_CHECK(rt.to_json() == upgraded_json);
+
+    // Verify `ScalarLe` guard synthesis from `dag.estimated_int_scalar_bounds` on `clamp` intervals.
+    const Target host_t = get_host_target();
+    const HardwareProfile hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/false);
+    Var x("x"), y("y");
+    ImageParam c_in(Float(32), 2, "clamp_in");
+    Param<int> max_x("clamp_max_x");
+    c_in.set_estimates({{0, 64}, {0, 64}});
+    max_x.set_estimate(63);
+    Func c_out("clamp_out");
+    c_out(x, y) = c_in(clamp(x, 0, max_x), clamp(y, 0, 63)) * 2.0f;
+    c_out.set_estimates({{0, 64}, {0, 64}});
+    Pipeline c_pipe(c_out);
+    FuncGraphInfo c_dag = analyze_func_graph(c_pipe, host_t, hw);
+    PGAS_CHECK(c_dag.estimated_int_scalar_bounds.count("clamp_max_x") == 1);
+
+    ScheduleTree c_def = safe_root_schedule(c_dag, host_t, hw);
+    synthesize_fast_path_guards(c_def, c_dag, GrammarConfig{});
+    PGAS_CHECK(c_def.find_func(c_out.name())->stage_specializations.empty());
+
+    GrammarConfig opt_in_cfg;
+    opt_in_cfg.specialize_estimate_equality = true;
+    ScheduleTree c_opt = safe_root_schedule(c_dag, host_t, hw);
+    synthesize_fast_path_guards(c_opt, c_dag, opt_in_cfg);
+    bool saw_scalar_le = false;
+    for (const StageSpecialization &ss : c_opt.find_func(c_out.name())->stage_specializations) {
+        for (const GuardAtom &ga : ss.guards) {
+            if (ga.kind == GuardKind::ScalarLe && ga.param_name == "clamp_max_x" && ga.value == 63) {
+                saw_scalar_le = true;
+            }
+        }
+    }
+    PGAS_CHECK(saw_scalar_le);
+    return true;
+}
+
+// First-class `StagingSpec::wrapper_stages` (`"$0"` / `"$1"` split + vectorize + unroll) and
+// recursive `nested_stagings` (`DRAM -> Stack` outer tile -> `Stack -> Register` inner micro-tile
+// `.in().in()` chain): live Halide lowering, JSON round-trip, and `ScheduleExecutionLog` C++ emission.
+PGAS_TEST(first_class_staging_wrapper_stages_and_recursive_nested_stagings_roundtrip) {
+    const Target host_t = get_host_target();
+    const HardwareProfile hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/false);
+
+    Var x("x"), y("y");
+    ImageParam in(Float(32), 2, "nhop_in");
+    in.set_estimates({{0, 64}, {0, 64}});
+    auto make_nhop_pipe = [&]() {
+        Func prod("nhop_prod"), out("nhop_out");
+        prod(x, y) = in(clamp(x, 0, 63), clamp(y, 0, 63)) * 1.5f + 0.5f;
+        out(x, y) = prod(x, y) + prod(x + 1, y) + prod(x, y + 1);
+        out.set_estimates({{0, 64}, {0, 64}});
+        return Pipeline(out);
+    };
+
+    Pipeline analysis_pipe = make_nhop_pipe();
+    FuncGraphInfo dag = analyze_func_graph(analysis_pipe, host_t, hw);
+    const FuncNode *prod_node = pgas_test::find_node_named(dag, "nhop_prod");
+    const FuncNode *out_node = pgas_test::find_node_named(dag, "nhop_out");
+    PGAS_CHECK(prod_node != nullptr && out_node != nullptr);
+    const std::string prod_name = prod_node->name;
+    const std::string out_name = out_node->name;
+
+    ScheduleTree tree = safe_root_schedule(dag, host_t, hw);
+    for (size_t i = 0; i < dag.nodes.size(); ++i) {
+        if (dag.nodes[i].is_wrapper) {
+            tree.funcs[i].placement = PlacementKind::ComputeInline;
+            tree.funcs[i].stages.clear();
+            tree.funcs[i].clear_anchors();
+        }
+    }
+    FuncScheduleSpec *ps = tree.find_func(prod_name);
+    FuncScheduleSpec *os = tree.find_func(out_name);
+    PGAS_CHECK(ps != nullptr && os != nullptr);
+
+    ps->placement = PlacementKind::ComputeRoot;
+    StageScheduleSpec pst;
+    pst.stage_index = 0;
+    pst.splits.push_back({"x", "p_xo", "p_xi", 8, TailStrategy::ShiftInwards, false});
+    pst.reorder_vars = {"p_xi", "p_xo", "y"};
+    pst.bindings = {{"p_xi", LoopAnnotation::Vectorize, false}};
+    ps->stages = {pst};
+
+    StageScheduleSpec ost;
+    ost.stage_index = 0;
+    ost.splits = {
+        {"x", "c_xo", "c_xt", 16, TailStrategy::ShiftInwards, false},
+        {"c_xt", "c_xr", "c_xi", 4, TailStrategy::RoundUp, false},
+        {"y", "c_yo", "c_yt", 8, TailStrategy::ShiftInwards, false},
+        {"c_yt", "c_yr", "c_yi", 2, TailStrategy::RoundUp, false},
+    };
+    ost.reorder_vars = {"c_xi", "c_yi", "c_xr", "c_yr", "c_xo", "c_yo"};
+    ost.bindings = {
+        {"c_xi", LoopAnnotation::Vectorize, false},
+        {"c_yi", LoopAnnotation::Unroll, false},
+        {"c_yo", LoopAnnotation::Parallel, false},
+    };
+    os->stages = {ost};
+
+    StagingSpec outer_st;
+    outer_st.kind = StagingKind::WrapEdge;
+    outer_st.consumer_funcs = {out_name};
+    outer_st.anchor_func = out_name;
+    outer_st.compute_at_var = "c_xo";
+    outer_st.memory_type = MemoryType::Stack;
+    StageScheduleSpec outer_wst;
+    outer_wst.stage_index = 0;
+    outer_wst.splits = {
+        {"$0", "w_xo", "w_xi", 4, TailStrategy::GuardWithIf, false},
+        {"$1", "w_yo", "w_yi", 2, TailStrategy::GuardWithIf, false},
+    };
+    outer_wst.reorder_vars = {"w_xi", "w_yi", "w_xo", "w_yo"};
+    outer_wst.bindings = {
+        {"w_xi", LoopAnnotation::Vectorize, false},
+        {"w_yi", LoopAnnotation::Unroll, false},
+    };
+    outer_st.wrapper_stages = {outer_wst};
+
+    StagingSpec inner_st;
+    inner_st.kind = StagingKind::WrapEdge;
+    inner_st.consumer_funcs = {out_name};
+    inner_st.anchor_func = out_name;
+    inner_st.compute_at_var = "c_xr";
+    inner_st.memory_type = MemoryType::Register;
+    inner_st.bound_extents = {{"$0", 5, false}, {"$1", 3, false}};
+    StageScheduleSpec inner_wst;
+    inner_wst.stage_index = 0;
+    inner_wst.splits = {{"$0", "r_xo", "r_xi", 4, TailStrategy::ShiftInwards, false}};
+    inner_wst.reorder_vars = {"r_xi", "r_xo", "$1"};
+    inner_wst.bindings = {
+        {"r_xi", LoopAnnotation::Vectorize, false},
+        {"r_xo", LoopAnnotation::Unroll, false},
+        {"$1", LoopAnnotation::Unroll, false},
+    };
+    inner_st.wrapper_stages = {inner_wst};
+    outer_st.nested_stagings = {inner_st};
+    ps->stagings = {outer_st};
+
+    // 1. JSON round-trip preserves `wrapper_stages`, recursive `nested_stagings`, and `structural_hash`.
+    const std::string json_text = tree.to_json();
+    PGAS_CHECK(contains(json_text, "\"wrapper_stages\":"));
+    PGAS_CHECK(contains(json_text, "\"nested_stagings\":"));
+    const ScheduleTree rt = ScheduleTree::parse_json(json_text);
+    PGAS_CHECK(rt.structural_hash() == tree.structural_hash());
+    PGAS_CHECK(rt.to_json() == json_text);
+    const FuncScheduleSpec *rt_ps = rt.find_func(prod_name);
+    PGAS_CHECK(rt_ps != nullptr && rt_ps->stagings.size() == 1);
+    PGAS_CHECK(rt_ps->stagings[0].wrapper_stages.size() == 1);
+    PGAS_CHECK(rt_ps->stagings[0].nested_stagings.size() == 1);
+    PGAS_CHECK(rt_ps->stagings[0].nested_stagings[0].memory_type == MemoryType::Register);
+    PGAS_CHECK(rt_ps->stagings[0].nested_stagings[0].wrapper_stages.size() == 1);
+
+    // 2. Live Halide lowering + numerical realization equivalence on `DRAM -> Stack -> Register` `.in().in()`.
+    Buffer<float> in_buf(64, 64);
+    in_buf.for_each_element([&](int i, int j) { in_buf(i, j) = 0.25f * static_cast<float>((i * 5 + j * 3) % 29); });
+    in.set(in_buf);
+
+    Pipeline ref_pipe = make_nhop_pipe();
+    Buffer<float> expected = ref_pipe.realize({64, 64}, host_t);
+
+    ScheduleExecutionLog exec_log;
+    rt.apply_to_pipeline(analysis_pipe, host_t, &exec_log);
+    Buffer<float> got = analysis_pipe.realize({64, 64}, host_t);
+    bool match = true;
+    got.for_each_element([&](int i, int j) {
+        match = match && (std::abs(got(i, j) - expected(i, j)) <= 1e-5f);
+    });
+    PGAS_CHECK(match);
+
+    // 3. `ScheduleExecutionLog` + `emit_schedule_source` emits valid `.in().in()` C++ schedule code.
+    const std::string cpp_src = emit_schedule_source(rt, dag, host_t, "// nhop_staging", &exec_log);
+    PGAS_CHECK(contains(cpp_src, "Func pg_vw = "));
+    PGAS_CHECK(contains(cpp_src, "Func pg_vgr = pg_vw.in("));
+    PGAS_CHECK(contains(cpp_src, "MemoryType::Stack"));
+    PGAS_CHECK(contains(cpp_src, "MemoryType::Register"));
+    PGAS_CHECK(contains(cpp_src, ".bound_extent(pg_rva[0], 5)"));
+    PGAS_CHECK(contains(cpp_src, ".split(pg_va[0], w_xo, w_xi, 4, TailStrategy::GuardWithIf)"));
+    PGAS_CHECK(contains(cpp_src, ".split(pg_va[1], w_yo, w_yi, 2, TailStrategy::GuardWithIf)"));
+    PGAS_CHECK(contains(cpp_src, ".vectorize(w_xi)"));
+    PGAS_CHECK(contains(cpp_src, ".unroll(w_yi)"));
+    PGAS_CHECK(contains(cpp_src, ".split(pg_rva[0], r_xo, r_xi, 4, TailStrategy::ShiftInwards)"));
+    PGAS_CHECK(contains(cpp_src, ".unroll(pg_rva[1])"));
     return true;
 }
 

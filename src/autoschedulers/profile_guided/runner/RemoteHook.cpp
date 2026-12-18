@@ -378,21 +378,29 @@ bool compile_remote_candidate_bundle(const Pipeline &pipeline,
                                      const Options &options,
                                      double timeout_sec,
                                      const std::string &bundle_dir,
-                                     std::string *err_out) {
-    const Target base_target = target.has_unknowns() ? get_target_from_environment() : target;
-    const Target compile_target = collect_profile_counters ?
-                                      base_target.with_feature(Target::Profile) :
-                                      base_target.without_feature(Target::Profile)
-                                          .without_feature(Target::ProfileByTimer);
+                                     std::string *err_out,
+                                     const FuncGraphInfo *dag_hint = nullptr) {
+    const Target compile_target =
+        resolve_measurement_target(candidate, target, collect_profile_counters);
+    const Target base_target = compile_target.without_feature(Target::Profile);
+
+    FuncGraphInfo local_dag;
+    if (dag_hint == nullptr) {
+        local_dag = analyze_program_graph(pipeline, options.tuning.func_graph);
+        dag_hint = &local_dag;
+    }
+    const ScheduleTree run_tree = prepare_schedule_for_measurement(
+        candidate, *dag_hint, base_target, options.compile_specializations);
 
     Pipeline cloned = clone_unscheduled_pipeline(pipeline);
-    candidate.apply_to_pipeline(cloned, compile_target);
+    run_tree.apply_to_pipeline(cloned, compile_target);
 
     const std::vector<Argument> args = cloned.infer_arguments();
     const std::string fn_name = "pgas_candidate";
     const std::string lib_prefix = (fs::path(bundle_dir) / fn_name).string();
     cloned.compile_to_static_library(lib_prefix, args, fn_name, compile_target);
 
+    const bool profile_enabled = compile_target.has_feature(Target::Profile);
     std::ostringstream meta;
     meta.imbue(std::locale::classic());
     meta << std::setprecision(9);
@@ -400,7 +408,7 @@ bool compile_remote_candidate_bundle(const Pipeline &pipeline,
          << "  \"function_name\": \"" << json_escape(fn_name) << "\",\n"
          << "  \"library_prefix\": \"" << json_escape(fn_name) << "\",\n"
          << "  \"target\": \"" << json_escape(compile_target.to_string()) << "\",\n"
-         << "  \"collect_profile_counters\": " << (collect_profile_counters ? "true" : "false") << ",\n"
+         << "  \"collect_profile_counters\": " << (profile_enabled ? "true" : "false") << ",\n"
          << "  \"warmup_runs\": " << options.warmup_runs << ",\n"
          << "  \"profile_runs\": " << options.profile_runs << ",\n"
          << "  \"memory_limit_bytes\": " << options.memory_limit_bytes << ",\n"

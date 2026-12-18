@@ -100,6 +100,9 @@ const FuncNode *find_mma_epilogue_node(const FuncGraphInfo &dag,
                                        int min_tile_n,
                                        int min_tile_m);
 
+std::map<std::string, Expr> build_argument_estimate_substitutions(
+    const std::vector<Argument> &inferred_args);
+
 std::vector<int64_t> compute_direct_producer_box_extents(
     const FuncGraphInfo &dag,
     const FuncNode &producer,

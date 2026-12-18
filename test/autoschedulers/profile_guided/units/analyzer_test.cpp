@@ -1121,4 +1121,163 @@ PGAS_TEST(effective_read_edges_compose_inline_and_split_cone) {
     return true;
 }
 
+PGAS_TEST(scalar_float_and_int_param_estimates_bound_rdom_and_repeat_edge_boxes) {
+    Var x("x"), y("y");
+    const int w = 192;
+    const int h = 320;
+
+    Param<int> slices("lb_slices");
+    Param<int> focus_depth("lb_focus_depth");
+    Param<float> blur_radius_scale("lb_blur_radius_scale");
+    Param<bool> enable_blur("lb_enable_blur");
+    slices.set_estimate(32);
+    focus_depth.set_estimate(13);
+    blur_radius_scale.set_estimate(0.5f);
+    enable_blur.set_estimate(true);
+
+    ImageParam im(Float(32), 2, "lb_im");
+    ImageParam idx(Int(32), 2, "lb_idx");
+    im.set_estimates({{0, w}, {0, h}});
+    idx.set_estimates({{0, w}, {0, h}});
+
+    // `cast<int>(max(32 - 13, 13) * 0.5f)` == `cast<int>(9.5f)` == `9`.
+    Expr rad = cast<int>(max(slices - focus_depth, focus_depth) * blur_radius_scale);
+
+    Func clamped_in = BoundaryConditions::repeat_edge(im);
+
+    Func pyr("lb_pyr");
+    pyr(x, y) = 0.25f * (clamped_in(2 * x, 2 * y) + clamped_in(2 * x + 1, 2 * y) +
+                         clamped_in(2 * x, 2 * y + 1) + clamped_in(2 * x + 1, 2 * y + 1));
+    Func pyr_clamped =
+        BoundaryConditions::repeat_edge(pyr, {{0, im.dim(0).extent() / 2}, {0, im.dim(1).extent() / 2}});
+
+    RDom r(-rad, 2 * rad + 1, -rad, 2 * rad + 1, "lb_r");
+    Func bokeh_max("lb_bokeh_max");
+    bokeh_max(x, y) = 0.0f;
+    bokeh_max(x, y) = max(bokeh_max(x, y), clamped_in(x + r.x, y + r.y));
+
+    Func clamped_gather("lb_clamped_gather");
+    clamped_gather(x, y) = select(enable_blur, bokeh_max(x, y), clamped_in(x, y));
+
+    Func sample_loc("lb_sample_loc");
+    sample_loc(x, y) = clamp(idx(x, y), -rad, rad);
+
+    Func direct_gather_cons("lb_direct_gather_cons");
+    direct_gather_cons(x, y) = clamped_gather(x + clamp(idx(x, y), -rad, rad), y);
+
+    Func indirect_gather_cons("lb_indirect_gather_cons");
+    indirect_gather_cons(x, y) = clamped_gather(x + sample_loc(x, y), y);
+
+    Func decimated_gather_cons("lb_decimated_gather_cons");
+    decimated_gather_cons(x, y) = pyr_clamped(idx(x, y), idx(y, x));
+
+    Func upsample_cons("lb_upsample_cons");
+    upsample_cons(x, y) = pyr_clamped(x / 2, y / 2);
+
+    Func out("lb_out");
+    out(x, y) = direct_gather_cons(x, y) + indirect_gather_cons(x, y) +
+                decimated_gather_cons(x, y) + upsample_cons(x, y);
+    out.set_estimates({{0, w}, {0, h}});
+
+    Pipeline p(out);
+    FuncGraphInfo dag = analyze_func_graph(p, fixed_cpu_target(), fixed_cpu_hw());
+
+    // 1. Estimate-substitution map & integer scalar bound table.
+    PGAS_CHECK(dag.estimate_substitutions.count("lb_slices") == 1);
+    PGAS_CHECK(dag.estimate_substitutions.count("lb_focus_depth") == 1);
+    PGAS_CHECK(dag.estimate_substitutions.count("lb_blur_radius_scale") == 1);
+    PGAS_CHECK(dag.estimate_substitutions.count("lb_enable_blur") == 1);
+    PGAS_CHECK(dag.estimate_substitutions.count("lb_im.extent.0") == 1);
+    PGAS_CHECK(dag.estimate_substitutions.count("lb_im.extent.1") == 1);
+    PGAS_CHECK(dag.estimated_int_scalar_bounds.count("lb_slices") == 1 &&
+               dag.estimated_int_scalar_bounds.at("lb_slices") == 32);
+    PGAS_CHECK(dag.estimated_int_scalar_bounds.count("lb_focus_depth") == 1 &&
+               dag.estimated_int_scalar_bounds.at("lb_focus_depth") == 13);
+    PGAS_CHECK(dag.estimated_int_scalar_bounds.count("lb_blur_radius_scale") == 0);
+    PGAS_CHECK(dag.structural_scalar_params.count("lb_slices") == 1 &&
+               dag.structural_scalar_params.count("lb_focus_depth") == 1);
+
+    // 2. RDom `r(-rad, 2 * rad + 1)` gets `min_est == -9`, `extent_est == 19`, `is_constant == false`.
+    const FuncNode *bokeh_n = dag.find_node(bokeh_max.name());
+    PGAS_CHECK(bokeh_n != nullptr && bokeh_n->stages.size() == 2);
+    PGAS_CHECK(bokeh_n->stages[1].rvars.size() == 2);
+    for (const DimBound &rv : bokeh_n->stages[1].rvars) {
+        PGAS_CHECK(rv.is_rvar && !rv.is_constant);
+        PGAS_CHECK(rv.min_est == -9 && rv.extent_est == 19);
+    }
+
+    // 3. `BoundedGather` AccessRelation & exact `16 + 18 == 34` tile footprint (not full image `w == 192`).
+    const FuncNode *cg_n = dag.find_node(clamped_gather.name());
+    const FuncNode *dgc_n = dag.find_node(direct_gather_cons.name());
+    const FuncNode *igc_n = dag.find_node(indirect_gather_cons.name());
+    PGAS_CHECK(cg_n != nullptr && dgc_n != nullptr && igc_n != nullptr);
+    for (const FuncNode *cons_n : {dgc_n, igc_n}) {
+        bool found_edge = false;
+        for (const EdgeFootprint &ef : cons_n->incoming_edges) {
+            if (ef.producer_name == clamped_gather.name()) {
+                found_edge = true;
+                PGAS_CHECK(ef.relation.dims.size() == 2);
+                PGAS_CHECK(ef.relation.dims[0].kind == CoordKind::BoundedGather);
+                PGAS_CHECK(ef.relation.dims[0].min_offset == -9 && ef.relation.dims[0].max_offset == 9);
+                PGAS_CHECK(ef.relation.dims[0].stencil_span() == 19);
+            }
+        }
+        PGAS_CHECK(found_edge);
+        const std::vector<int64_t> g_box =
+            compute_exact_producer_box_extents(dag, *cg_n, *cons_n, {16, 16});
+        PGAS_CHECK(g_box.size() == 2 && g_box[0] == 34 && g_box[1] == 16);
+    }
+
+    // 4. Decimated `repeat_edge(pyr, {{0, w/2}, {0, h/2}})` root_bounds, octave, and exact boxes.
+    const FuncNode *pyr_n = dag.find_node(pyr.name());
+    const FuncNode *pyr_rep_n = dag.find_node(pyr_clamped.name());
+    const FuncNode *dec_g_n = dag.find_node(decimated_gather_cons.name());
+    const FuncNode *up_n = dag.find_node(upsample_cons.name());
+    PGAS_CHECK(pyr_n != nullptr && pyr_rep_n != nullptr && dec_g_n != nullptr && up_n != nullptr);
+    PGAS_CHECK(pyr_n->root_bounds.size() == 2);
+    PGAS_CHECK(pyr_n->root_bounds[0].extent_est == w / 2 && !pyr_n->root_bounds[0].is_constant);
+    PGAS_CHECK(pyr_n->root_bounds[1].extent_est == h / 2 && !pyr_n->root_bounds[1].is_constant);
+    PGAS_CHECK(pyr_n->pyramid_octave >= 1 && pyr_rep_n->pyramid_octave >= 1);
+
+    const std::vector<int64_t> dec_gather_box =
+        compute_exact_producer_box_extents(dag, *pyr_n, *dec_g_n, {16, 16});
+    PGAS_CHECK(dec_gather_box.size() == 2 && dec_gather_box[0] == w / 2 && dec_gather_box[1] == h / 2);
+
+    const std::vector<int64_t> up_tile_box =
+        compute_exact_producer_box_extents(dag, *pyr_n, *up_n, {16, 16});
+    PGAS_CHECK(up_tile_box.size() == 2 && up_tile_box[0] == 8 && up_tile_box[1] == 8);
+
+    const std::vector<int64_t> up_full_box =
+        compute_exact_producer_box_extents(dag, *pyr_n, *up_n, {w, h});
+    PGAS_CHECK(up_full_box.size() == 2 && up_full_box[0] == w / 2 && up_full_box[1] == h / 2);
+
+    // 5. Deserialized-style reused `Let` variable names (`t1` float32 + `t1` uint8) mixed with
+    //    scalar/buffer `ArgumentEstimates` must never trigger `Simplify_Exprs` type assertions.
+    {
+        Param<int> k_rad("lb_let_rad");
+        k_rad.set_estimate(4);
+        ImageParam src(UInt(8), 2, "lb_let_src");
+        src.set_estimates({{0, 64}, {0, 64}});
+        Func f_src("lb_let_prod"), f_out("lb_let_out");
+        f_src(x, y) = src(clamp(x, 0, 63), clamp(y, 0, 63));
+        Expr inner_u8 = Internal::Let::make(
+            "t1", f_src(clamp(x + k_rad, 0, 63), y),
+            Internal::Variable::make(UInt(8), "t1"));
+        Expr outer_mix = Internal::Let::make(
+            "t1", cast<float>(x) * 0.5f,
+            cast<uint8_t>(Internal::Variable::make(Float(32), "t1")) + inner_u8);
+        f_out(x, y) = outer_mix;
+        f_out.set_estimates({{0, 64}, {0, 64}});
+
+        FuncGraphInfo let_dag = analyze_func_graph(Pipeline(f_out), fixed_cpu_target(), fixed_cpu_hw());
+        const FuncNode *prod_ln = let_dag.find_node(f_src.name());
+        const FuncNode *out_ln = let_dag.find_node(f_out.name());
+        PGAS_CHECK(prod_ln != nullptr && out_ln != nullptr);
+        const std::vector<int64_t> lbox =
+            compute_exact_producer_box_extents(let_dag, *prod_ln, *out_ln, {16, 16});
+        PGAS_CHECK(lbox.size() == 2 && lbox[0] == 16 && lbox[1] == 16);
+    }
+    return true;
+}
+
 }  // namespace

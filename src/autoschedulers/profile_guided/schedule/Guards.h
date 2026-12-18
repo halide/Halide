@@ -17,17 +17,19 @@ namespace Autoscheduler {
 namespace ProfileGuided {
 
 // Synthesizes up to 6 fast-path parameter guards from the estimates of `dag.inferred_args` that
-// the algorithm uses structurally (`dag.structural_scalar_params` / `structural_buffer_dims`):
-//   1. small scalar integer parameters (`p == est`, for estimates in [1, 128]),
+// the algorithm uses structurally (`dag.structural_scalar_params`, `dag.estimated_int_scalar_bounds`,
+// and `dag.structural_buffer_dims`):
+//   1. small scalar integer parameters (`p == est` for structural scalars in [1, 128], or
+//      `p <= est` for estimated `RDom` / `clamp` interval scalar bounds when opted in),
 //   2. small input buffer dims (`buf.dim(d).min() == m && buf.dim(d).extent() == e`, extent <= 16;
 //      a 4-D buffer's dim 0 with extent <= 2 is guarded to extent 1),
 //   3. `buf.dim(1).stride() == 1` when dim 0 is guarded to extent 1,
 //   4. larger input dims that are multiples of 16 (`extent % 16 == 0`).
-// The guards are stored in `param_guards` of every non-extern output without `compute_with`, and
-// only when there are at most 2 subgraphs and no `.async()` producers. Applying them as one
-// `.specialize()` lets `Simplify` and LLVM constant-fold the guarded values on the hot path while
-// the unspecialized fallback still handles any input.
-// Side effects: Populates `param_guards` on eligible output `FuncScheduleSpec`s.
+// The guards are stored as baseline `GuardAtom`s on `stage_specializations` of every non-extern
+// output without `compute_with`, when there are at most 2 subgraphs and no `.async()` producers.
+// Applying them as one `.specialize()` lets `Simplify` and LLVM constant-fold the guarded values
+// on the hot path while the unspecialized fallback still handles any input.
+// Side effects: Populates baseline `stage_specializations` on eligible output `FuncScheduleSpec`s.
 void synthesize_fast_path_guards(ScheduleTree &tree,
                                  const FuncGraphInfo &dag,
                                  const GrammarConfig &gtune);
@@ -46,8 +48,8 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
                                      const HardwareModel &hw_model,
                                      const TuningConfig &tuning);
 
-// Converts legacy `spec.param_guards` and `spec.specializations` into a unified
-// `StageSpecialization` (`stage_override = std::nullopt`) alongside `spec.stage_specializations`.
+// Returns `spec.stage_specializations` when specialization is legal on `spec` (non-extern,
+// non-async, and not participating in `compute_with`).
 std::vector<StageSpecialization> collect_effective_stage_specializations(const FuncScheduleSpec &spec,
                                                                          bool is_output,
                                                                          bool is_extern);
@@ -61,9 +63,8 @@ Expr evaluate_guard_atoms(const Pipeline &pipeline,
                           bool has_override,
                           std::vector<GuardAtom> *resolved_atoms_out = nullptr);
 
-// Applies all `stage_override == std::nullopt` specializations (including legacy `param_guards`
-// and `specializations`) onto `f`, skipping stages in `stages_with_user_specs`, and records
-// executed `.specialize(cond)` operations into `exec_log`.
+// Applies all `stage_override == std::nullopt` specializations onto `f`, skipping stages in
+// `stages_with_user_specs`, and records executed `.specialize(cond)` operations into `exec_log`.
 void apply_synthesized_guards_to_func(Pipeline &pipeline,
                                       Func &f,
                                       const FuncScheduleSpec &spec,

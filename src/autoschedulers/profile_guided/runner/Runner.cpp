@@ -1287,6 +1287,69 @@ constexpr int kMinProfilerSleepUs = 10;
 // Intermediate screening of CPU pipelines with at least this many Funcs skips specializations.
 constexpr size_t kMinFuncsToStripSpecializations = 10;
 
+Target sanitize_measurement_base_target(const Target &target) {
+    const Target base = target.has_unknowns() ? get_target_from_environment() : target;
+    return base
+        .without_feature(Target::NoRuntime)
+        .without_feature(Target::NoBoundsQuery)
+        .without_feature(Target::Profile)
+        .without_feature(Target::ProfileByTimer)
+        .without_feature(Target::TraceLoads)
+        .without_feature(Target::TraceStores)
+        .without_feature(Target::TraceRealizations)
+        .without_feature(Target::TracePipeline)
+        .without_feature(Target::TraceBoundsRequired);
+}
+
+}  // namespace
+
+ScheduleTree prepare_schedule_for_measurement(const ScheduleTree &candidate,
+                                              const FuncGraphInfo &dag,
+                                              const Target &base_target,
+                                              bool compile_specializations) {
+    ScheduleTree run_tree = candidate;
+    promote_round_up_tails(run_tree, dag);
+    if (!compile_specializations &&
+        (base_target.has_gpu_feature() || dag.nodes.size() >= kMinFuncsToStripSpecializations)) {
+        // Strip `.specialize()` branches during intermediate screening on GPU (where they multiply
+        // `ptxas` time) and on large CPU pipelines; also disable CPU `PartitionLoops` splitting
+        // on deep pipelines during screening so boundary-case IR blowup does not stall search.
+        // Final confirmation (`compile_specializations = true`) compiles the real emitted schedule.
+        const bool strip_cpu_partition =
+            !base_target.has_gpu_feature() && dag.nodes.size() >= kMinFuncsToStripSpecializations;
+        for (FuncScheduleSpec &lfs : run_tree.funcs) {
+            lfs.stage_specializations.clear();
+            for (StageScheduleSpec &lst : lfs.stages) {
+                for (SplitDirective &sp : lst.splits) {
+                    sp.symbolic_kind = SymbolicSplitKind::Constant;
+                    sp.min_work_units = 0;
+                    sp.target_tasks = 0;
+                }
+            }
+            if (strip_cpu_partition && lfs.placement != PlacementKind::ComputeInline) {
+                lfs.never_partition_all = true;
+            }
+        }
+    }
+    return run_tree;
+}
+
+Target resolve_measurement_target(const ScheduleTree &candidate,
+                                  const Target &target,
+                                  bool collect_profile_counters) {
+    const Target base_target = sanitize_measurement_base_target(target);
+    if (!collect_profile_counters) {
+        return base_target;
+    }
+    const HardwareCapabilities run_caps = HardwareCapabilities::from_target(base_target);
+    if (schedule_uses_profiler_incompatible_feature(candidate, run_caps)) {
+        return base_target;
+    }
+    return base_target.with_feature(Target::Profile);
+}
+
+namespace {
+
 // Clones or isolates `pipeline`, applies `candidate`, binds IO buffers, and JIT-compiles into `*exec_out`; returns false on bounds/OOM error.
 bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
                                           const ScheduleTree &candidate,
@@ -1303,17 +1366,8 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
         exec_out->pipeline_param_guard = ScopedParameterBindings(pipeline);
     }
 
-    Target base_target = target.has_unknowns() ? get_host_target() : target;
-    base_target = base_target
-                      .without_feature(Target::NoRuntime)
-                      .without_feature(Target::NoBoundsQuery)
-                      .without_feature(Target::Profile)
-                      .without_feature(Target::ProfileByTimer)
-                      .without_feature(Target::TraceLoads)
-                      .without_feature(Target::TraceStores)
-                      .without_feature(Target::TraceRealizations)
-                      .without_feature(Target::TracePipeline)
-                      .without_feature(Target::TraceBoundsRequired);
+    const Target host_or_target = target.has_unknowns() ? get_host_target() : target;
+    const Target base_target = sanitize_measurement_base_target(host_or_target);
 
     Pipeline cloned = clone_unscheduled_pipeline(pipeline);
     Pipeline isolated_pipe;
@@ -1333,39 +1387,11 @@ bool prepare_candidate_execution_pipeline(const Pipeline &pipeline,
         exec_out->isolated_param_guard = ScopedParameterBindings(exec_out->active_pipe);
     }
 
-    const HardwareCapabilities run_caps = HardwareCapabilities::from_target(base_target);
-    const bool profiler_incompatible =
-        schedule_uses_profiler_incompatible_feature(active_tree, run_caps);
-    exec_out->run_target = (collect_profile_counters && !profiler_incompatible) ?
-                               base_target.with_feature(Target::Profile) :
-                               base_target;
+    exec_out->run_target =
+        resolve_measurement_target(active_tree, base_target, collect_profile_counters);
     // Compile exactly what would be emitted: codegen-time tail canonicalization applies here.
-    ScheduleTree run_tree = active_tree;
-    promote_round_up_tails(run_tree, active_dag);
-    if (!options.compile_specializations &&
-        (base_target.has_gpu_feature() || active_dag.nodes.size() >= kMinFuncsToStripSpecializations)) {
-        // Strip `.specialize()` branches during intermediate screening on GPU (where they multiply
-        // `ptxas` time) and on large CPU pipelines; also disable CPU `PartitionLoops` splitting
-        // on deep pipelines during screening so boundary-case IR blowup does not stall search.
-        // Final confirmation (`compile_specializations = true`) compiles the real emitted schedule.
-        const bool strip_cpu_partition =
-            !base_target.has_gpu_feature() && active_dag.nodes.size() >= kMinFuncsToStripSpecializations;
-        for (FuncScheduleSpec &lfs : run_tree.funcs) {
-            lfs.specializations.clear();
-            lfs.param_guards.clear();
-            lfs.stage_specializations.clear();
-            for (StageScheduleSpec &lst : lfs.stages) {
-                for (SplitDirective &sp : lst.splits) {
-                    sp.symbolic_kind = SymbolicSplitKind::Constant;
-                    sp.min_work_units = 0;
-                    sp.target_tasks = 0;
-                }
-            }
-            if (strip_cpu_partition && lfs.placement != PlacementKind::ComputeInline) {
-                lfs.never_partition_all = true;
-            }
-        }
-    }
+    ScheduleTree run_tree = prepare_schedule_for_measurement(
+        active_tree, active_dag, base_target, options.compile_specializations);
     run_tree.apply_to_pipeline(exec_out->active_pipe, exec_out->run_target);
     configure_runner_handlers(exec_out->active_pipe, exec_out->ctx, options.memory_limit_bytes);
 
@@ -1871,17 +1897,8 @@ bool confirm_polymorphic_schedule_regimes(const Pipeline &pipeline,
         return false;
     }
 
-    Target run_target = target.has_unknowns() ? get_host_target() : target;
-    run_target = run_target
-                     .without_feature(Target::NoRuntime)
-                     .without_feature(Target::NoBoundsQuery)
-                     .without_feature(Target::Profile)
-                     .without_feature(Target::ProfileByTimer)
-                     .without_feature(Target::TraceLoads)
-                     .without_feature(Target::TraceStores)
-                     .without_feature(Target::TraceRealizations)
-                     .without_feature(Target::TracePipeline)
-                     .without_feature(Target::TraceBoundsRequired);
+    const Target run_target = sanitize_measurement_base_target(
+        target.has_unknowns() ? get_host_target() : target);
 
     if (run_target.has_gpu_feature() || !can_host_jit_execute(run_target)) {
         return true;
@@ -1931,8 +1948,8 @@ bool confirm_polymorphic_schedule_regimes(const Pipeline &pipeline,
     try {
         ScopedParameterBindings param_guard(pipeline);
         Pipeline cloned = clone_unscheduled_pipeline(pipeline);
-        ScheduleTree run_tree = candidate;
-        promote_round_up_tails(run_tree, dag);
+        ScheduleTree run_tree = prepare_schedule_for_measurement(
+            candidate, dag, run_target, /*compile_specializations=*/true);
         run_tree.apply_to_pipeline(cloned, run_target);
 
         RunnerJITUserContext ctx;

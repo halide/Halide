@@ -725,4 +725,189 @@ PGAS_TEST(footprint_invariance_under_loop_variable_renaming) {
     return true;
 }
 
+PGAS_TEST(pruner_tiebreak_is_func_name_invariant_and_prefers_lower_onchip_traffic) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    Var x("x"), y("y");
+
+    Func mid_a("alpha_mid"), out_a("alpha_out");
+    mid_a(x, y) = cast<float>((x * 3 + y) & 255) * 0.333f;
+    out_a(x, y) = (mid_a(x, y - 1) + mid_a(x, y) + mid_a(x, y + 1)) * 0.333f;
+    out_a.set_estimates({{0, 512}, {0, 512}});
+    Pipeline pipe_a(out_a);
+
+    // Advance Halide's unique-name counters so `zzz_mid` / `zzz_out` receive `$99` suffixes.
+    for (int i = 0; i < 99; ++i) {
+        Func dummy_mid("zzz_mid"), dummy_out("zzz_out");
+        (void)dummy_mid;
+        (void)dummy_out;
+    }
+    Func mid_b("zzz_mid"), out_b("zzz_out");
+    PGAS_CHECK(mid_b.name().find('$') != std::string::npos);
+    PGAS_CHECK(out_b.name().find('$') != std::string::npos);
+    mid_b(x, y) = cast<float>((x * 3 + y) & 255) * 0.333f;
+    out_b(x, y) = (mid_b(x, y - 1) + mid_b(x, y) + mid_b(x, y + 1)) * 0.333f;
+    out_b.set_estimates({{0, 512}, {0, 512}});
+    Pipeline pipe_b(out_b);
+
+    const FuncGraphInfo dag_a = analyze_func_graph(pipe_a, cpu_t, cpu_hw);
+    const FuncGraphInfo dag_b = analyze_func_graph(pipe_b, cpu_t, cpu_hw);
+    PGAS_CHECK(!dag_a.subgraphs.empty() && dag_a.subgraphs.size() == dag_b.subgraphs.size());
+    const Subgraph &sg_a = dag_a.subgraphs[0];
+    const Subgraph &sg_b = dag_b.subgraphs[0];
+
+    // 1. Equal-Roofline tie broken by lower on-chip L1/L2 traffic (`StoreAtComputeAt` sliding
+    //    window `recompute_rho == 1` vs per-row `ComputeAt` `recompute_rho == 3` on a DRAM-bound
+    //    subgraph where `dram_transfer_ns > compute_side_ns`).
+    auto make_fused_schedule = [&](const FuncGraphInfo &dag,
+                                   const std::string &mid_name,
+                                   const std::string &out_name,
+                                   bool sliding_window) {
+        ScheduleTree t = safe_root_schedule(dag, cpu_t, cpu_hw);
+        const FuncNode *mn = dag.find_node(mid_name);
+        const FuncNode *on = dag.find_node(out_name);
+        FuncScheduleSpec *ms = t.find_func(mid_name);
+        FuncScheduleSpec *os = t.find_func(out_name);
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.splits = {
+            {on->root_bounds[0].var, "pg_xo", "pg_xi", 8, TailStrategy::ShiftInwards, false},
+            {on->root_bounds[1].var, "pg_yo", "pg_yi", 16, TailStrategy::ShiftInwards, false},
+        };
+        ost.reorder_vars = {"pg_xi", "pg_xo", "pg_yi", "pg_yo"};
+        ost.bindings = {
+            {"pg_xi", LoopAnnotation::Vectorize, false},
+            {"pg_yo", LoopAnnotation::Parallel, false},
+        };
+        os->tile_x = 512;
+        os->tile_y = 16;
+        os->stages = {ost};
+
+        StageScheduleSpec mst;
+        mst.stage_index = 0;
+        mst.splits = {
+            {mn->root_bounds[0].var, "pg_mxo", "pg_mxi", 8, TailStrategy::ShiftInwards, false},
+        };
+        mst.reorder_vars = {"pg_mxi", "pg_mxo", mn->root_bounds[1].var};
+        mst.bindings = {{"pg_mxi", LoopAnnotation::Vectorize, false}};
+        ms->stages = {mst};
+        ms->memory_type = MemoryType::Stack;
+        if (sliding_window) {
+            ms->placement = PlacementKind::StoreAtComputeAt;
+            ms->store_at_func = out_name;
+            ms->store_at_var = "__root";
+            ms->compute_at_func = out_name;
+            ms->compute_at_var = "pg_yi";
+            ms->fold_storage = {mn->root_bounds[1].var, 4, true};
+        } else {
+            ms->placement = PlacementKind::ComputeAt;
+            ms->compute_at_func = out_name;
+            ms->compute_at_var = "pg_yo";
+        }
+        os->stages[0].bindings = {
+            {"pg_xi", LoopAnnotation::Vectorize, false},
+            {"pg_yo", LoopAnnotation::Parallel, false},
+        };
+        return t;
+    };
+
+    ScheduleTree low_a = make_fused_schedule(dag_a, mid_a.name(), out_a.name(), /*sliding_window=*/true);
+    ScheduleTree high_a = make_fused_schedule(dag_a, mid_a.name(), out_a.name(), /*sliding_window=*/false);
+    ScheduleTree low_b = make_fused_schedule(dag_b, mid_b.name(), out_b.name(), /*sliding_window=*/true);
+    ScheduleTree high_b = make_fused_schedule(dag_b, mid_b.name(), out_b.name(), /*sliding_window=*/false);
+
+    PGAS_CHECK(low_a.structural_hash() != low_b.structural_hash());
+    PGAS_CHECK(compute_name_free_schedule_hash(low_a, dag_a, &sg_a) ==
+               compute_name_free_schedule_hash(low_b, dag_b, &sg_b));
+    PGAS_CHECK(compute_name_free_schedule_hash(high_a, dag_a, &sg_a) ==
+               compute_name_free_schedule_hash(high_b, dag_b, &sg_b));
+    PGAS_CHECK(compute_name_free_schedule_hash(low_a, dag_a, &sg_a) !=
+               compute_name_free_schedule_hash(high_a, dag_a, &sg_a));
+
+    ScheduleTree probe_low = low_a;
+    ScheduleTree probe_high = high_a;
+    const PruneDecision dec_low = evaluate_and_prune_subgraph(probe_low, dag_a, TraceReport{}, 0, cpu_t, cpu_hw);
+    const PruneDecision dec_high = evaluate_and_prune_subgraph(probe_high, dag_a, TraceReport{}, 0, cpu_t, cpu_hw);
+    PGAS_CHECK(dec_low.feasible && dec_high.feasible);
+    PGAS_CHECK(dec_low.roofline_lower_bound_ns == dec_high.roofline_lower_bound_ns);
+    PGAS_CHECK(dec_low.onchip_traffic_ns > 0.0 && dec_low.onchip_traffic_ns < dec_high.onchip_traffic_ns);
+
+    // Lower on-chip traffic wins on both pipelines even when the higher-traffic schedule comes first.
+    const auto pair_ranked_a = filter_and_rank_candidates(
+        {high_a, low_a}, dag_a, TraceReport{}, 0, cpu_t, cpu_hw, /*keep_top_k=*/2);
+    const auto pair_ranked_b = filter_and_rank_candidates(
+        {high_b, low_b}, dag_b, TraceReport{}, 0, cpu_t, cpu_hw, /*keep_top_k=*/2);
+    PGAS_CHECK(pair_ranked_a.size() == 2 && pair_ranked_b.size() == 2);
+    PGAS_CHECK(pair_ranked_a[0].find_func(mid_a.name())->placement == PlacementKind::StoreAtComputeAt);
+    PGAS_CHECK(pair_ranked_b[0].find_func(mid_b.name())->placement == PlacementKind::StoreAtComputeAt);
+
+    // 2. Exact `(roofline_ns, onchip_traffic_ns)` tie broken deterministically by `name_free_hash`
+    //    regardless of Func names or candidate input order.
+    auto make_order_variant = [&](const FuncGraphInfo &dag,
+                                  const std::string &mid_name,
+                                  const std::string &out_name,
+                                  bool swap_inner_outer) {
+        ScheduleTree t = safe_root_schedule(dag, cpu_t, cpu_hw);
+        const FuncNode *on = dag.find_node(out_name);
+        FuncScheduleSpec *ms = t.find_func(mid_name);
+        FuncScheduleSpec *os = t.find_func(out_name);
+        ms->placement = PlacementKind::ComputeInline;
+        ms->stages.clear();
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.splits = {
+            {on->root_bounds[0].var, "pg_xo", "pg_xi", 8, TailStrategy::ShiftInwards, false},
+            {on->root_bounds[1].var, "pg_yo", "pg_yi", 16, TailStrategy::ShiftInwards, false},
+        };
+        ost.reorder_vars = swap_inner_outer ?
+                               std::vector<std::string>{"pg_xi", "pg_yi", "pg_xo", "pg_yo"} :
+                               std::vector<std::string>{"pg_xi", "pg_xo", "pg_yi", "pg_yo"};
+        ost.bindings = {
+            {"pg_xi", LoopAnnotation::Vectorize, false},
+            {"pg_yo", LoopAnnotation::Parallel, false},
+        };
+        os->tile_x = 8;
+        os->tile_y = 16;
+        os->stages = {ost};
+        return t;
+    };
+
+    const ScheduleTree ord0_a = make_order_variant(dag_a, mid_a.name(), out_a.name(), false);
+    const ScheduleTree ord1_a = make_order_variant(dag_a, mid_a.name(), out_a.name(), true);
+    const ScheduleTree ord0_b = make_order_variant(dag_b, mid_b.name(), out_b.name(), false);
+    const ScheduleTree ord1_b = make_order_variant(dag_b, mid_b.name(), out_b.name(), true);
+    PGAS_CHECK(compute_name_free_schedule_hash(ord0_a, dag_a, &sg_a) !=
+               compute_name_free_schedule_hash(ord1_a, dag_a, &sg_a));
+    const auto tie_ranked_a = filter_and_rank_candidates(
+        {ord0_a, ord1_a}, dag_a, TraceReport{}, 0, cpu_t, cpu_hw, /*keep_top_k=*/2);
+    const auto tie_ranked_b = filter_and_rank_candidates(
+        {ord1_b, ord0_b}, dag_b, TraceReport{}, 0, cpu_t, cpu_hw, /*keep_top_k=*/2);
+    PGAS_CHECK(tie_ranked_a.size() == 2 && tie_ranked_b.size() == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        PGAS_CHECK(compute_name_free_schedule_hash(tie_ranked_a[i], dag_a, &sg_a) ==
+                   compute_name_free_schedule_hash(tie_ranked_b[i], dag_b, &sg_b));
+    }
+
+    // 3. Full candidate enumeration + pruning produces identical ranked order across both pipelines.
+    auto cands_a = enumerate_subgraph_candidates(dag_a, TraceReport{}, 0, cpu_t, cpu_hw, 16, 8);
+    auto cands_b = enumerate_subgraph_candidates(dag_b, TraceReport{}, 0, cpu_t, cpu_hw, 16, 8);
+    PGAS_CHECK(!cands_a.empty() && cands_a.size() == cands_b.size());
+    for (size_t i = 0; i < cands_a.size(); ++i) {
+        PGAS_CHECK(cands_a[i].structural_hash() != cands_b[i].structural_hash());
+        PGAS_CHECK(compute_name_free_schedule_hash(cands_a[i], dag_a, &sg_a) ==
+                   compute_name_free_schedule_hash(cands_b[i], dag_b, &sg_b));
+    }
+
+    const auto ranked_a = filter_and_rank_candidates(
+        std::move(cands_a), dag_a, TraceReport{}, 0, cpu_t, cpu_hw, /*keep_top_k=*/8);
+    const auto ranked_b = filter_and_rank_candidates(
+        std::move(cands_b), dag_b, TraceReport{}, 0, cpu_t, cpu_hw, /*keep_top_k=*/8);
+    PGAS_CHECK(!ranked_a.empty() && ranked_a.size() == ranked_b.size());
+    for (size_t i = 0; i < ranked_a.size(); ++i) {
+        PGAS_CHECK(compute_name_free_schedule_hash(ranked_a[i], dag_a, &sg_a) ==
+                   compute_name_free_schedule_hash(ranked_b[i], dag_b, &sg_b));
+    }
+    return true;
+}
+
 }  // namespace

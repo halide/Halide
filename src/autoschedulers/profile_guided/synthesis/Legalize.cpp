@@ -178,6 +178,39 @@ void stage_static_gpu_thread_dims(const StageScheduleSpec &st, uint64_t dims_out
     }
 }
 
+bool halve_stage_gpu_thread_axis(StageScheduleSpec &st, size_t target_axis) {
+    size_t ax = 0;
+    for (const LoopBinding &lb : st.bindings) {
+        if (lb.annotation != LoopAnnotation::GPUThread &&
+            lb.annotation != LoopAnnotation::GPULane) {
+            continue;
+        }
+        if (ax++ != target_axis) {
+            continue;
+        }
+        for (SplitDirective &sp : st.splits) {
+            if (sp.inner_var == lb.var && sp.factor >= 2) {
+                sp.factor = (std::max)(1, sp.factor / 2);
+                return true;
+            }
+        }
+        for (const SplitDirective &sp_in : st.splits) {
+            if (sp_in.outer_var == lb.var && sp_in.factor >= 1) {
+                for (SplitDirective &sp_out : st.splits) {
+                    if (sp_out.inner_var == sp_in.old_var &&
+                        sp_out.factor >= 2 * sp_in.factor) {
+                        const int next_thr = (std::max)(1, (sp_out.factor / sp_in.factor) / 2);
+                        sp_out.factor = next_thr * sp_in.factor;
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
 void sanitize_gpu_kernel_threadgroup_caps(ScheduleTree &tree, const FuncGraphInfo &dag,
                                           const TraceReport *trace, const Target &target,
                                           const HardwareProfile &hw, const HardwareModel &hw_model,
@@ -217,7 +250,15 @@ void sanitize_gpu_kernel_threadgroup_caps(ScheduleTree &tree, const FuncGraphInf
         for (const StagingSpec &vn : fs.stagings) {
             if (vn.kind == StagingKind::SelfWrapRoot && vn.anchor_func.empty()) {
                 has_sw = true;
-                if (vn.scatter_dim >= 1) {
+                if (!vn.wrapper_stages.empty()) {
+                    for (const StageScheduleSpec &wst : vn.wrapper_stages) {
+                        uint64_t sd[3];
+                        stage_static_gpu_thread_dims(wst, sd);
+                        for (int k = 0; k < 3; ++k) {
+                            mx[k] = (std::max)(mx[k], sd[k]);
+                        }
+                    }
+                } else if (vn.scatter_dim >= 1) {
                     mx[0] =
                         (std::max)(mx[0], static_cast<uint64_t>((std::max)(1, vn.scatter_x_tile)));
                     mx[1] = (std::max)(mx[1], static_cast<uint64_t>((std::max)(8, vn.bx)));
@@ -289,8 +330,72 @@ void sanitize_gpu_kernel_threadgroup_caps(ScheduleTree &tree, const FuncGraphInf
         }
     }
 
-    // Clamp or drop `WrapEdge` / `SplitCone` GPU staging wrappers whose `(bx, by)` threads
-    // widen their enclosing kernel's component-wise `FuseGPUThreadLoops` product past `max_wg`.
+    // Clamp or drop `WrapEdge` / `SplitCone` GPU staging wrappers (including explicit
+    // `wrapper_stages` and recursive `nested_stagings`) whose threads widen their enclosing
+    // kernel's component-wise `FuseGPUThreadLoops` product past `max_wg`.
+    std::function<bool(StagingSpec &, size_t, int)> clamp_staging_threads =
+        [&](StagingSpec &vn, size_t n_dims, int inherited_r_idx) -> bool {
+        int r_idx = inherited_r_idx;
+        if (const FuncNode *an = dag.find_node(vn.effective_anchor_func())) {
+            r_idx = resolve_root_idx(an->topo_index);
+        } else if (!vn.consumer_funcs.empty()) {
+            if (const FuncNode *cn = dag.find_node(vn.consumer_funcs[0])) {
+                r_idx = resolve_root_idx(cn->topo_index);
+            }
+        }
+
+        if ((vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) &&
+            r_idx >= 0 && static_cast<size_t>(r_idx) < kernel_mx.size()) {
+            auto &hmx = kernel_mx[static_cast<size_t>(r_idx)];
+            if (!vn.wrapper_stages.empty()) {
+                for (StageScheduleSpec &wst : vn.wrapper_stages) {
+                    uint64_t sd[3];
+                    stage_static_gpu_thread_dims(wst, sd);
+                    while ((std::max)(hmx[0], sd[0]) * (std::max)(hmx[1], sd[1]) *
+                               (std::max)(hmx[2], sd[2]) >
+                           max_wg) {
+                        bool halved = false;
+                        for (int k = 2; k >= 0; --k) {
+                            if (sd[k] > hmx[k] && sd[k] >= 2 &&
+                                halve_stage_gpu_thread_axis(wst, static_cast<size_t>(k))) {
+                                halved = true;
+                                break;
+                            }
+                        }
+                        if (!halved) {
+                            return true;
+                        }
+                        stage_static_gpu_thread_dims(wst, sd);
+                    }
+                    for (int k = 0; k < 3; ++k) {
+                        hmx[k] = (std::max)(hmx[k], sd[k]);
+                    }
+                }
+            } else if (vn.memory_type != MemoryType::Register) {
+                uint64_t wx = static_cast<uint64_t>((std::max)(2, vn.bx));
+                uint64_t wy = (n_dims >= 2 && vn.by >= 2) ? static_cast<uint64_t>(vn.by) : 1ULL;
+                while ((std::max)(hmx[0], wx) * (std::max)(hmx[1], wy) * hmx[2] > max_wg) {
+                    if (wy > hmx[1] && vn.by >= 2) {
+                        vn.by = (std::max)(1, vn.by / 2);
+                        wy = vn.by >= 2 ? static_cast<uint64_t>(vn.by) : 1ULL;
+                    } else if (wx > hmx[0] && vn.bx > 2) {
+                        vn.bx = (std::max)(2, vn.bx / 2);
+                        wx = static_cast<uint64_t>(vn.bx);
+                    } else {
+                        return true;
+                    }
+                }
+                hmx[0] = (std::max)(hmx[0], wx);
+                hmx[1] = (std::max)(hmx[1], wy);
+            }
+        }
+
+        erase_if(vn.nested_stagings, [&](StagingSpec &child) {
+            return clamp_staging_threads(child, n_dims, r_idx);
+        });
+        return false;
+    };
+
     for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
         FuncScheduleSpec &fs = tree.funcs[i];
         if (fs.stagings.empty()) {
@@ -301,39 +406,7 @@ void sanitize_gpu_kernel_threadgroup_caps(ScheduleTree &tree, const FuncGraphInf
                                           pnode.pure_args.size(),
                                           static_cast<size_t>(pnode.func.has_pure_definition() ? pnode.func.dimensions() : 0)});
         erase_if(fs.stagings, [&](StagingSpec &vn) {
-            if ((vn.kind != StagingKind::WrapEdge && vn.kind != StagingKind::SplitCone) ||
-                (vn.kind == StagingKind::WrapEdge && vn.memory_type == MemoryType::Register &&
-                 vn.stage_loads_in_registers)) {
-                return false;
-            }
-            int r_idx = -1;
-            if (const FuncNode *an = dag.find_node(vn.effective_anchor_func())) {
-                r_idx = resolve_root_idx(an->topo_index);
-            } else if (!vn.consumer_funcs.empty()) {
-                if (const FuncNode *cn = dag.find_node(vn.consumer_funcs[0])) {
-                    r_idx = resolve_root_idx(cn->topo_index);
-                }
-            }
-            if (r_idx < 0 || static_cast<size_t>(r_idx) >= kernel_mx.size()) {
-                return false;
-            }
-            auto &hmx = kernel_mx[static_cast<size_t>(r_idx)];
-            uint64_t wx = static_cast<uint64_t>((std::max)(2, vn.bx));
-            uint64_t wy = (n_dims >= 2 && vn.by >= 2) ? static_cast<uint64_t>(vn.by) : 1ULL;
-            while ((std::max)(hmx[0], wx) * (std::max)(hmx[1], wy) * hmx[2] > max_wg) {
-                if (wy > hmx[1] && vn.by >= 2) {
-                    vn.by = (std::max)(1, vn.by / 2);
-                    wy = vn.by >= 2 ? static_cast<uint64_t>(vn.by) : 1ULL;
-                } else if (wx > hmx[0] && vn.bx > 2) {
-                    vn.bx = (std::max)(2, vn.bx / 2);
-                    wx = static_cast<uint64_t>(vn.bx);
-                } else {
-                    return true;
-                }
-            }
-            hmx[0] = (std::max)(hmx[0], wx);
-            hmx[1] = (std::max)(hmx[1], wy);
-            return false;
+            return clamp_staging_threads(vn, n_dims, -1);
         });
     }
 }
@@ -454,30 +527,50 @@ void drop_bounds_not_covering_compute_site(ScheduleTree &tree, const FuncGraphIn
                 });
             }
         }
-        for (StagingSpec &vn : spec.stagings) {
-            prune_invalid_bound_dims(vn.bound_extents);
-            if ((vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) &&
-                !vn.bound_extents.empty()) {
-                const std::string site_fn =
-                    (vn.stage_loads_in_registers && vn.consumer_funcs.size() == 1) ?
-                        vn.consumer_funcs[0] :
-                        vn.effective_anchor_func();
-                const std::string site_var =
-                    (vn.stage_loads_in_registers && !vn.reg_compute_at_var.empty()) ?
-                        vn.reg_compute_at_var :
-                        vn.compute_at_var;
-                if (!site_fn.empty() && !site_var.empty()) {
-                    drop_bounds_not_covering_site(vn.bound_extents, tree, dag, trace, node, site_fn,
-                                                  site_var);
-                }
+        auto is_valid_staging_bound_dim = [&](const std::string &dv) {
+            if (dv.size() >= 2 && dv[0] == '$' &&
+                std::isdigit(static_cast<unsigned char>(dv[1]))) {
+                const int d = std::atoi(dv.c_str() + 1);
+                return d >= 0 && static_cast<size_t>(d) < p_args.size();
             }
+            return std::find(p_args.begin(), p_args.end(), dv) != p_args.end();
+        };
+        std::function<void(StagingSpec &, const std::string &)> prune_staging_bounds =
+            [&](StagingSpec &vn, const std::string &inherited_anchor) {
+                erase_if(vn.bound_extents, [&](const BoundExtentSpec &be) {
+                    return be.extent <= 0 || !is_valid_staging_bound_dim(be.dim_var);
+                });
+                const std::string eff_anchor =
+                    !vn.effective_anchor_func().empty() ? vn.effective_anchor_func() : inherited_anchor;
+                if ((vn.kind == StagingKind::WrapEdge || vn.kind == StagingKind::SplitCone) &&
+                    !vn.bound_extents.empty()) {
+                    const std::string site_fn =
+                        (vn.stage_loads_in_registers && vn.nested_stagings.empty() &&
+                         vn.consumer_funcs.size() == 1) ?
+                            vn.consumer_funcs[0] :
+                            eff_anchor;
+                    const std::string site_var =
+                        (vn.stage_loads_in_registers && vn.nested_stagings.empty() &&
+                         !vn.reg_compute_at_var.empty()) ?
+                            vn.reg_compute_at_var :
+                            vn.compute_at_var;
+                    if (!site_fn.empty() && !site_var.empty()) {
+                        drop_bounds_not_covering_site(vn.bound_extents, tree, dag, trace, node,
+                                                      site_fn, site_var);
+                    }
+                }
+                for (StagingSpec &child : vn.nested_stagings) {
+                    prune_staging_bounds(child, eff_anchor);
+                }
+            };
+        for (StagingSpec &vn : spec.stagings) {
+            prune_staging_bounds(vn, std::string{});
         }
     }
 }
 
 bool has_any_specializations(const FuncNode &node, const FuncScheduleSpec &spec) {
-    return !spec.specializations.empty() || !spec.param_guards.empty() ||
-           !spec.stage_specializations.empty() || node.has_user_specializations;
+    return !spec.stage_specializations.empty() || node.has_user_specializations;
 }
 
 bool compatible_output_domains(const FuncNode &na, const FuncNode &nb) {
@@ -1035,10 +1128,23 @@ void sanitize_stage_specializations(const FuncNode &node, const TraceReport *tra
     std::vector<StageSpecialization> kept;
     kept.reserve(spec.stage_specializations.size());
     for (StageSpecialization &ss : spec.stage_specializations) {
-        erase_if(ss.guards, [](const GuardAtom &ga) {
-            return (ga.kind == GuardKind::ScalarEq || ga.kind == GuardKind::ScalarLe) ?
-                       ga.param_name.empty() :
-                       (ga.dim_index < 0);
+        erase_if(ss.guards, [&](const GuardAtom &ga) {
+            if (ga.param_name.empty() && !node.is_output) {
+                return true;
+            }
+            switch (ga.kind) {
+            case GuardKind::ScalarEq:
+            case GuardKind::ScalarLe:
+                return ga.param_name.empty();
+            case GuardKind::DimEq:
+            case GuardKind::DimAtLeast:
+                return ga.dim_index < 0 || ga.value < 1;
+            case GuardKind::DimModulus:
+                return ga.dim_index < 0 || ga.value < 2;
+            case GuardKind::StrideEq:
+                return ga.dim_index < 0;
+            }
+            return true;
         });
         if (ss.guards.empty() || ss.stage_index < 0 || ss.stage_index >= n_st) {
             continue;
@@ -1446,13 +1552,11 @@ void suppress_unsafe_specializations(const DirectiveCheckContext &ctx, ScheduleT
                                      int func_idx, bool any_async,
                                      const FuncBitSet &cw_target_mask) {
     FuncScheduleSpec &sa = tree.funcs[func_idx];
-    if (sa.specializations.empty() && sa.param_guards.empty() && sa.stage_specializations.empty()) {
+    if (sa.stage_specializations.empty()) {
         return;
     }
     const bool in_compute_with = !sa.compute_with_func.empty() || cw_target_mask.test(func_idx);
     if (in_compute_with || ctx.dag.subgraphs.size() > 3 || any_async) {
-        sa.specializations.clear();
-        sa.param_guards.clear();
         sa.stage_specializations.clear();
     }
 }
@@ -1786,7 +1890,21 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx, const ScheduleTree 
     if (vn.kind == StagingKind::SelfWrapRoot) {
         if (vn.memory_type == MemoryType::Tile && !vn.anchor_func.empty() &&
             !vn.compute_at_var.empty()) {
-            return !ctx.dag.nodes[func_idx].is_output &&
+            const FuncScheduleSpec &fspec = tree.funcs[func_idx];
+            auto stage_has_outer_var = [](const StageScheduleSpec &st, const char *vname) {
+                return std::any_of(st.splits.begin(), st.splits.end(),
+                                   [vname](const SplitDirective &sp) {
+                                       return sp.outer_var == vname;
+                                   });
+            };
+            const StageScheduleSpec *st0 = find_stage_spec(fspec, 0);
+            const StageScheduleSpec *st1 = find_stage_spec(fspec, 1);
+            const bool stages_match_mma =
+                st0 != nullptr && stage_has_outer_var(*st0, "pg_rxo") &&
+                stage_has_outer_var(*st0, "pg_ryo") &&
+                (st1 == nullptr ||
+                 (stage_has_outer_var(*st1, "pg_uxo") && stage_has_outer_var(*st1, "pg_uyo")));
+            return !ctx.dag.nodes[func_idx].is_output && stages_match_mma &&
                    is_valid_anchor_scope(ctx, tree, vn.anchor_func, vn.compute_at_var, false);
         }
         return tree.funcs[func_idx].placement == PlacementKind::ComputeRoot &&
@@ -1818,15 +1936,42 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx, const ScheduleTree 
          !is_valid_anchor_scope(ctx, tree, eff_anchor, vn.store_at_var, allow_thread_anchor))) {
         return false;
     }
+    std::function<bool(StagingSpec &, const std::string &)> sanitize_nested =
+        [&](StagingSpec &child, const std::string &parent_anchor) -> bool {
+        if (child.kind != StagingKind::WrapEdge) {
+            return false;
+        }
+        const std::string child_anchor =
+            !child.effective_anchor_func().empty() ? child.effective_anchor_func() : parent_anchor;
+        const bool child_allow_thread =
+            (child.memory_type == MemoryType::Register || child.memory_type == MemoryType::Stack);
+        if (child_anchor.empty() || child.compute_at_var.empty() ||
+            !is_valid_anchor_scope(ctx, tree, child_anchor, child.compute_at_var, child_allow_thread) ||
+            (!child.store_at_var.empty() &&
+             !is_valid_anchor_scope(ctx, tree, child_anchor, child.store_at_var, child_allow_thread))) {
+            return false;
+        }
+        erase_if(child.nested_stagings, [&](StagingSpec &grandchild) {
+            return !sanitize_nested(grandchild, child_anchor);
+        });
+        return true;
+    };
+
     if (vn.kind == StagingKind::WrapEdge) {
-        return sanitize_wrap_edge(ctx, tree, func_idx, eff_anchor, vn);
+        if (!sanitize_wrap_edge(ctx, tree, func_idx, eff_anchor, vn)) {
+            return false;
+        }
+        erase_if(vn.nested_stagings, [&](StagingSpec &child) {
+            return !sanitize_nested(child, eff_anchor);
+        });
+        return true;
     }
     if (vn.kind == StagingKind::SplitCone) {
         if (vn.consumer_funcs.empty()) {
             return false;
         }
         const std::string &prod_name = ctx.dag.nodes[func_idx].name;
-        return std::all_of(
+        const bool ok = std::all_of(
             vn.consumer_funcs.begin(), vn.consumer_funcs.end(), [&](const std::string &cn) {
                 const FuncNode *cn_node = ctx.dag.find_node(cn);
                 if (!cn_node || cn_node->topo_index == func_idx || is_extern_func(*cn_node)) {
@@ -1844,6 +1989,13 @@ bool sanitize_virtual_node(const DirectiveCheckContext &ctx, const ScheduleTree 
                                                               cn_node->name, eff_anchor, vn);
                        });
             });
+        if (!ok) {
+            return false;
+        }
+        erase_if(vn.nested_stagings, [&](StagingSpec &child) {
+            return !sanitize_nested(child, eff_anchor);
+        });
+        return true;
     }
     return true;
 }
@@ -1979,15 +2131,14 @@ FuncScheduleSpec build_safe_root_func_spec(const FuncNode &node, const TraceRepo
         return spec;
     }
 
-    CPUCandidateConfig cpu_base;
-    cpu_base.lattice_level = FusionDepth::AllRoot;
-    cpu_base.allow_inline = false;
+    TuningConfig model_tuning;
+    model_tuning.grammar = gtune;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+    ScopeTilePlan base_plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+    base_plan.lattice_level = FusionDepth::AllRoot;
+    base_plan.allow_inline = false;
 
-    GPUCandidateConfig gpu_base;
-    gpu_base.lattice_level = FusionDepth::AllRoot;
-    gpu_base.allow_inline = false;
-
-    apply_stage_schedules(spec, node, trace, target, hw, cpu_base, gpu_base, gtune);
+    apply_stage_schedules(spec, node, trace, target, hw_model, base_plan, gtune);
     const HardwareCapabilities target_caps = HardwareCapabilities::from_target(target);
     if (is_host_only_gpu_func(node, target_caps)) {
         sanitize_host_only_gpu_func(node, trace, target_caps, spec);
@@ -2156,6 +2307,17 @@ void strip_disallowed_staging_directives(const DirectiveFilter &flt, FuncSchedul
         }
         if (!flt.allow(ScheduleDirective::In)) {
             vn.stage_loads_in_registers = false;
+            vn.nested_stagings.clear();
+        }
+        for (StageScheduleSpec &wst : vn.wrapper_stages) {
+            std::set<std::string> wrapper_removed;
+            strip_disallowed_stage_directives(wst, flt.mask, wrapper_removed);
+        }
+        if (!vn.nested_stagings.empty()) {
+            FuncScheduleSpec tmp_nested;
+            tmp_nested.stagings = std::move(vn.nested_stagings);
+            strip_disallowed_staging_directives(flt, tmp_nested);
+            vn.nested_stagings = std::move(tmp_nested.stagings);
         }
         flt.filter_bounds(vn.bound_extents);
         kept_vn.push_back(std::move(vn));
@@ -2189,8 +2351,6 @@ void strip_disallowed_func_directives(const DirectiveFilter &flt, const FuncNode
         sa.async_producer = false;
     }
     if (!flt.allow(ScheduleDirective::Specialize)) {
-        sa.specializations.clear();
-        sa.param_guards.clear();
         sa.stage_specializations.clear();
     } else {
         for (StageSpecialization &ss : sa.stage_specializations) {

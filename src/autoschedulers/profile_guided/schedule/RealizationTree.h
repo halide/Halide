@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -81,7 +82,8 @@ struct StageInstanceNode {
     FuncId func_id = kInvalidFuncId;
     StageInstanceKind kind = StageInstanceKind::PureStage;
     int stage_index = 0;
-    int staging_index = -1;  // Index into `FuncScheduleSpec::stagings` for virtual staging nodes
+    int staging_index = -1;            // Index into `FuncScheduleSpec::stagings` (or parent's `nested_stagings`)
+    int parent_staging_instance = -1;  // Enclosing staging `StageInstanceNode::instance_id` for `nested_stagings`
     FuncId group_sink = kInvalidFuncId;
     int attach_loop_id = -1;
     int store_loop_id = -1;
@@ -171,6 +173,20 @@ struct RealizationTree {
                                const std::string &at_var,
                                int pure_dim,
                                int64_t full_dim_extent) const;
+
+    // Propagates tile halos, sliding-window ring buffer auto-folds, and recompute multipliers
+    // in reverse topological order across `sg` using this tree's simulated loop provenance.
+    SubgraphFootprintPlan compute_footprints(const FuncGraphInfo &dag,
+                                             const TraceReport *trace,
+                                             const ScheduleTree &tree,
+                                             const Subgraph &sg,
+                                             const HardwareProfile &hw) const;
+
+    static SubgraphFootprintPlan compute_footprints(const ScheduleTree &tree,
+                                                    const FuncGraphInfo &dag,
+                                                    const TraceReport *trace,
+                                                    const Subgraph &sg,
+                                                    const HardwareProfile &hw);
 };
 
 namespace Detail {
@@ -251,6 +267,30 @@ void visit_realization_tree(const RealizationTree &rt, Visitors &&...visitors) {
 // `extern` stages, and `ComputeRoot` stages; transitive host sink for `ComputeAt`/`StoreAtComputeAt`).
 std::vector<FuncId> resolve_canonical_group_sinks(const FuncGraphInfo &dag, const ScheduleTree &tree);
 
+// Resolves `start_idx`'s enclosing `ComputeRoot` host Func index, using `canonical_sinks` when
+// available and walking consumer links across `ComputeInline` stages.
+FuncId resolve_enclosing_root_host(const FuncGraphInfo &dag,
+                                   const ScheduleTree &tree,
+                                   FuncId start_idx,
+                                   const std::vector<FuncId> *canonical_sinks = nullptr);
+
+// Returns true when planar dimension `dim_var` (`d >= 2`) sits outside all spatial (`x`/`y`)
+// tile loops in `host_spec.stages[0]`, keeping only 1 plane active per tile.
+bool is_dim_hoisted_outside_spatial_tile(const FuncNode &host_node,
+                                         const FuncScheduleSpec &host_spec,
+                                         const std::string &dim_var);
+
+// Collects non-inlined leaf producer boxes `(need_x, need_y)` and external input bytes
+// read at `consumer_idx`'s inner loop, walking transitively through `ComputeInline` producers.
+void collect_realization_read_leaves(int consumer_idx,
+                                     uint64_t curr_tx,
+                                     uint64_t curr_ty,
+                                     const ScheduleTree &candidate,
+                                     const FuncGraphInfo &dag,
+                                     std::map<int, std::pair<uint64_t, uint64_t>> *leaf_boxes,
+                                     uint64_t *external_input_tile_bytes,
+                                     std::unordered_set<int> *visited);
+
 // Builds the canonical `RealizationTree` for `tree` (scoped to `subgraph_id`, or `-1` for all Funcs).
 RealizationTree build_realization_tree(const FuncGraphInfo &dag,
                                        const TraceReport *trace,
@@ -288,6 +328,10 @@ public:
     const RealizationTree &realization_tree() const;
     const ScheduleSimulation &simulation() const;
     const SubgraphFootprintPlan &footprints(const Subgraph &sg) const;
+    const SubgraphFootprintPlan &subgraph_footprints(int subgraph_id = -1) const;
+    const SubgraphFootprintPlan &subgraph_footprints(const Subgraph &sg) const {
+        return footprints(sg);
+    }
 
     FuncId group_sink_of(FuncId f) const;
     bool has_anchored_children(FuncId f) const;

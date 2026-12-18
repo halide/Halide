@@ -345,12 +345,11 @@ void append_stage_plan_ops(int func_idx,
 std::vector<EditOp> synthesize_stage_plan_edits(const TacticContext &ctx,
                                                 const FuncNode &node,
                                                 const FuncScheduleSpec &orig,
-                                                const CPUCandidateConfig &ccfg,
-                                                const GPUCandidateConfig &gcfg,
+                                                const ScopeTilePlan &plan,
                                                 const std::vector<int64_t> *box) {
     FuncScheduleSpec scratch = orig;
-    apply_stage_schedules(scratch, node, ctx.trace, ctx.target, ctx.hw_model,
-                          ccfg, gcfg, ctx.tuning.grammar, box);
+    apply_stage_schedules(scratch, node, ctx.trace, ctx.target, ctx.hw_model, plan,
+                          ctx.tuning.grammar, box);
     std::vector<EditOp> edits;
     append_stage_plan_ops(node.topo_index, scratch, edits);
     return edits;
@@ -359,16 +358,15 @@ std::vector<EditOp> synthesize_stage_plan_edits(const TacticContext &ctx,
 std::vector<EditOp> synthesize_rdom_update_edits(const TacticContext &ctx,
                                                  const FuncNode &node,
                                                  const FuncScheduleSpec &orig,
-                                                 const CPUCandidateConfig &ccfg,
-                                                 const GPUCandidateConfig &gcfg,
+                                                 const ScopeTilePlan &plan,
                                                  int required_atomic_stage) {
     FuncScheduleSpec scratch = orig;
     scratch.stages.erase(
         std::remove_if(scratch.stages.begin(), scratch.stages.end(),
                        [](const StageScheduleSpec &s) { return s.stage_index >= 1; }),
         scratch.stages.end());
-    apply_rdom_decomposition(scratch, node, ctx.trace, ctx.target, ctx.hw_model,
-                             ccfg, gcfg, ctx.tuning.grammar);
+    apply_rdom_decomposition(scratch, node, ctx.trace, ctx.target, ctx.hw_model, plan,
+                             ctx.tuning.grammar);
     if (required_atomic_stage >= 1) {
         const StageScheduleSpec *nst = find_stage_spec(scratch, required_atomic_stage);
         if (nst == nullptr || !nst->use_atomic) {
@@ -399,7 +397,8 @@ double stage_est_ns(const TacticContext &ctx, const FuncNode &node) {
 
 double materialization_delta_ns(const TacticContext &ctx, int64_t bytes, double scale) {
     const double base_ns = root_materialization_ns(ctx.hw_model, (std::max)(int64_t{64}, bytes));
-    const double launch_ns = ctx.hw_model.caps.is_gpu ? ctx.hw_model.costs.launch_or_barrier_ns : 0.0;
+    const double launch_ns =
+        ctx.hw_model.hierarchy.has_simt_workgroups() ? ctx.hw_model.costs.launch_or_barrier_ns : 0.0;
     return -scale * (base_ns + launch_ns);
 }
 

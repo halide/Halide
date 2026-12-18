@@ -17,11 +17,11 @@
 #include "analysis/ProxyTrace.h"
 #include "hardware/Model.h"
 #include "hardware/Profile.h"
-#include "search/Pruner.h"
 #include "runner/Protocol.h"
 #include "runner/Runner.h"
 #include "schedule/Emitter.h"
 #include "schedule/Schedule.h"
+#include "search/Pruner.h"
 #include "synthesis/Candidates.h"
 #include "tactics/Tactics.h"
 #include "util/Json.h"
@@ -331,7 +331,7 @@ std::string tree_signature(const ScheduleTree &tree) {
             c["fdir" + std::to_string(static_cast<int>(d.kind))]++;
         }
         c["fold"] += f.fold_storage.has_value();
-        c["specialize"] += static_cast<int>(f.specializations.size() + f.param_guards.size());
+        c["specialize"] += static_cast<int>(f.total_guard_atoms());
         c["compute_with"] += !f.compute_with_func.empty();
         c["hoist"] += f.hoist_storage;
         c["async"] += f.async_producer;
@@ -684,7 +684,7 @@ private:
         }
         return s;
     }
-    StagingSpec virtual_node() {
+    StagingSpec virtual_node(int depth = 0) {
         StagingSpec v;
         v.kind = static_cast<StagingKind>(range(0, 3));
         for (int i = range(0, 2); i > 0; --i) {
@@ -709,7 +709,28 @@ private:
         v.reg_unroll_x = range(1, 4);
         v.reg_unroll_y = range(1, 4);
         v.bound_extents = bound_extents();
+        if (coin()) {
+            v.wrapper_stages.push_back(stage(0));
+        }
+        if (depth < 2 && coin()) {
+            v.nested_stagings.push_back(virtual_node(depth + 1));
+        }
         return v;
+    }
+    GuardAtom guard_atom() {
+        GuardAtom g;
+        g.kind = static_cast<GuardKind>(range(0, 5));
+        if (g.kind == GuardKind::ScalarEq || g.kind == GuardKind::ScalarLe) {
+            g.param_name = "p" + std::to_string(range(0, 3));
+            g.value = range(-8, 4096);
+        } else {
+            g.param_name = coin() ? ("p" + std::to_string(range(0, 3))) : "";
+            g.dim_index = range(0, 3);
+            g.min_val = range(-8, 8);
+            g.value = (g.kind == GuardKind::DimModulus) ? range(2, 16) : range(1, 1024);
+            g.check_min_modulus = coin();
+        }
+        return g;
     }
     FuncScheduleSpec func(int index) {
         FuncScheduleSpec f;
@@ -737,11 +758,15 @@ private:
             f.stagings.push_back(virtual_node());
         }
         for (int i = range(0, 2); i > 0; --i) {
-            f.specializations.push_back({range(0, 3), range(-4, 4), range(1, 1024), range(0, 1) * range(2, 16)});
-        }
-        for (int i = range(0, 2); i > 0; --i) {
-            f.param_guards.push_back({static_cast<ParamGuardKind>(range(0, 3)), "p" + std::to_string(range(0, 3)),
-                                      range(0, 3), range(-8, 8), range(1, 4096)});
+            StageSpecialization sp;
+            sp.stage_index = range(0, 1);
+            for (int k = range(1, 3); k > 0; --k) {
+                sp.guards.push_back(guard_atom());
+            }
+            if (coin()) {
+                sp.stage_override = stage(sp.stage_index);
+            }
+            f.stage_specializations.push_back(std::move(sp));
         }
         f.target_directives = directives();
         f.compute_with_func = coin() ? "f" + std::to_string(range(0, 3)) : "";

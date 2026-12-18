@@ -1,9 +1,9 @@
 #ifndef HALIDE_PROFILE_GUIDED_SCHEDULE_STAGING_H
 #define HALIDE_PROFILE_GUIDED_SCHEDULE_STAGING_H
 
-// Lowers `StagingSpec` entries (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`)
-// attached to a `FuncScheduleSpec` onto live Halide `Pipeline` `Func` handles and records the
-// executed operations into `ScheduleExecutionLog`.
+// Lowers `StagingSpec` entries (`WrapEdge`, `SelfWrapRoot`, `SplitCone`, `FactorReduction`),
+// including explicit `wrapper_stages` and recursive N-hop `nested_stagings`, onto live Halide
+// `Pipeline` `Func` handles and records the executed operations into `ScheduleExecutionLog`.
 
 #include "schedule/Schedule.h"
 

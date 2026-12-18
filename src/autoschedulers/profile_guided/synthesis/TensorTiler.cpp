@@ -20,11 +20,11 @@ namespace ProfileGuided {
 TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                                              const StageDimsInfo &dims,
                                              const HardwareModel &hw_model,
-                                             const GPUCandidateConfig &gpu_cfg,
+                                             const ScopeTilePlan &plan,
                                              const GrammarConfig &gtune) {
-    TensorTilePlan plan;
+    TensorTilePlan res;
     if (dims.pure_dims.size() < 2) {
-        return plan;
+        return res;
     }
 
     const int warp = (std::max)(16, hw_model.hierarchy.subgroup_width);
@@ -39,21 +39,21 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
     // Select reuse lane axis (`c` in `(c, x, y, n)` or `d` in `(d, x, y, b)`, including `extent >= 16`
     // sub-warp channel axes that pair with spatial threads to form full 128/256-thread CTAs).
     int lane_idx = 0;
-    if (gpu_cfg.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
+    if (plan.prefer_reuse_axis && gtune.enable_reuse_matrix_axis &&
         node.preferred_reuse_lane_dim >= 0 &&
         static_cast<size_t>(node.preferred_reuse_lane_dim) < dims.pure_dims.size() &&
         dims.pure_dims[node.preferred_reuse_lane_dim].extent_est >= 8) {
         lane_idx = node.preferred_reuse_lane_dim;
     }
-    plan.lane_dim = lane_idx;
+    res.lane_dim = lane_idx;
 
     for (int d = 0; d < static_cast<int>(dims.pure_dims.size()); ++d) {
         if (d != lane_idx) {
-            plan.spatial_dims.push_back(d);
+            res.spatial_dims.push_back(d);
         }
     }
-    if (plan.spatial_dims.empty()) {
-        return plan;
+    if (res.spatial_dims.empty()) {
+        return res;
     }
 
     const int64_t lane_ext = dims.pure_dims[lane_idx].extent_est;
@@ -61,24 +61,24 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
     while (lane_thr > 8 && lane_ext < lane_thr) {
         lane_thr /= 2;
     }
-    plan.lane_width = lane_thr;
+    res.lane_width = lane_thr;
 
-    const int target_warps = std::clamp((gpu_cfg.bx * gpu_cfg.by + warp - 1) / warp,
+    const int target_warps = std::clamp((plan.workgroup_x * plan.workgroup_y + warp - 1) / warp,
                                         1, (std::max)(1, (std::min)(256, max_wg) / warp));
     const int target_cta_threads = std::clamp(target_warps * warp, warp, (std::min)(256, max_wg));
 
-    const int sp0 = plan.spatial_dims[0];
-    const int sp1 = plan.spatial_dims.size() >= 2 ? plan.spatial_dims[1] : -1;
+    const int sp0 = res.spatial_dims[0];
+    const int sp1 = res.spatial_dims.size() >= 2 ? res.spatial_dims[1] : -1;
 
-    const int req_cx = gpu_cfg.coarsen_x > 1 ? gpu_cfg.coarsen_x : 4;
-    const int req_cy = gpu_cfg.coarsen_y > 1 ? gpu_cfg.coarsen_y : 4;
+    const int req_cx = plan.micro_x > 1 ? plan.micro_x : 4;
+    const int req_cy = plan.micro_y > 1 ? plan.micro_y : 4;
 
-    plan.reg_s0 = (dims.pure_dims[sp0].extent_est >= req_cx * 2) ?
-                      clamp_int(req_cx, 1, (std::min)(max_rdim, acc_cap)) :
-                      1;
-    plan.reg_s1 = (sp1 >= 0 && dims.pure_dims[sp1].extent_est >= req_cy * 2) ?
-                      clamp_int(req_cy, 1, (std::min)(max_rdim, (std::max)(1, acc_cap / plan.reg_s0))) :
-                      1;
+    res.reg_s0 = (dims.pure_dims[sp0].extent_est >= req_cx * 2) ?
+                     clamp_int(req_cx, 1, (std::min)(max_rdim, acc_cap)) :
+                     1;
+    res.reg_s1 = (sp1 >= 0 && dims.pure_dims[sp1].extent_est >= req_cy * 2) ?
+                     clamp_int(req_cy, 1, (std::min)(max_rdim, (std::max)(1, acc_cap / res.reg_s0))) :
+                     1;
 
     // Distribute remaining CTA warp threads across `sp0` and `sp1`, honoring `target_cta_threads`
     // so 1-warp `GPULane` (`32 x 5 x 5`), 4-warp (`128`-thread), and 8-warp (`256`-thread) CTAs
@@ -86,7 +86,7 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
     const int64_t ext0 = dims.pure_dims[sp0].extent_est;
     const int64_t ext1 = sp1 >= 0 ? dims.pure_dims[sp1].extent_est : 1;
 
-    int best_wy = 1, best_wz = 1, best_cx = plan.reg_s0, best_cy = plan.reg_s1;
+    int best_wy = 1, best_wz = 1, best_cx = res.reg_s0, best_cy = res.reg_s1;
     int best_score = -1;
     auto build_reg_cands = [&](int req, int64_t ext) {
         std::vector<int> cands = {req, 5, 4, 2, 1};
@@ -98,9 +98,9 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
         }
         return cands;
     };
-    const std::vector<int> cx_cands = build_reg_cands(plan.reg_s0, ext0);
+    const std::vector<int> cx_cands = build_reg_cands(res.reg_s0, ext0);
     const std::vector<int> cy_cands =
-        sp1 >= 0 ? build_reg_cands(plan.reg_s1, ext1) : std::vector<int>{1};
+        sp1 >= 0 ? build_reg_cands(res.reg_s1, ext1) : std::vector<int>{1};
     auto build_warp_cands = [&](int64_t ext) {
         std::vector<int> cands = {1, 2, 4, 8};
         if ((ext % 2) != 0) {
@@ -138,11 +138,11 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
                     if (div0 && div1) score += 512;
                     else if (div0 || div1)
                         score += 64;
-                    // Honor the candidate config's requested `(coarsen_x, coarsen_y)` among divisible
+                    // Honor the candidate plan's requested `(micro_x, micro_y)` among divisible
                     // tiles so the tournament evaluates distinct `(2x2)`, `(4x4)`, and 1-warp `(5x5)`
                     // register tiles instead of collapsing every configuration onto `5x5`.
-                    if (gpu_cfg.coarsen_x > 1 && cand_cx == gpu_cfg.coarsen_x) score += 128;
-                    if (gpu_cfg.coarsen_y > 1 && cand_cy == gpu_cfg.coarsen_y) score += 128;
+                    if (plan.micro_x > 1 && cand_cx == plan.micro_x) score += 128;
+                    if (plan.micro_y > 1 && cand_cy == plan.micro_y) score += 128;
                     if (cand_cx == 5 && cand_cy == 5 && cand_wy * cand_wz > 1) score -= 256;
                     if (score > best_score) {
                         best_score = score;
@@ -156,13 +156,13 @@ TensorTilePlan solve_gpu_nd_contraction_plan(const FuncNode &node,
         }
     }
 
-    plan.warp_y = best_wy;
-    plan.warp_z = best_wz;
-    plan.reg_s0 = best_cx;
-    plan.reg_s1 = best_cy;
-    plan.rvar_chunk = gpu_cfg.rvar_chunk > 0 ? gpu_cfg.rvar_chunk : gtune.rvar_stage_chunk_size;
-    plan.valid = (plan.lane_width * plan.warp_y * plan.warp_z >= warp);
-    return plan;
+    res.warp_y = best_wy;
+    res.warp_z = best_wz;
+    res.reg_s0 = best_cx;
+    res.reg_s1 = best_cy;
+    res.rvar_chunk = plan.rvar_chunk > 0 ? plan.rvar_chunk : gtune.rvar_stage_chunk_size;
+    res.valid = (res.lane_width * res.warp_y * res.warp_z >= warp);
+    return res;
 }
 
 namespace {
@@ -303,31 +303,31 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
                                        bool is_update_stage,
                                        const std::vector<int64_t> *compute_box_extents,
                                        const HardwareModel &hw_model,
-                                       const GPUCandidateConfig &gpu_cfg,
+                                       const ScopeTilePlan &plan,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars) {
-    if (!gpu_cfg.prefer_reuse_axis || !gtune.enable_reuse_matrix_axis ||
+    if (!plan.prefer_reuse_axis || !gtune.enable_reuse_matrix_axis ||
         node.preferred_reuse_lane_dim < 0 || dims.pure_dims.size() < 3 ||
         static_cast<size_t>(node.preferred_reuse_lane_dim) >= dims.pure_dims.size()) {
         return false;
     }
 
-    TensorTilePlan plan = solve_gpu_nd_contraction_plan(node, dims, hw_model, gpu_cfg, gtune);
-    if (!plan.valid || plan.spatial_dims.size() < 2) {
+    TensorTilePlan tplan = solve_gpu_nd_contraction_plan(node, dims, hw_model, plan, gtune);
+    if (!tplan.valid || tplan.spatial_dims.size() < 2) {
         return false;
     }
 
     const int warp = (std::max)(16, hw_model.hierarchy.subgroup_width);
-    const int lane_idx = plan.lane_dim;
-    const int sp0 = plan.spatial_dims[0];
-    const int sp1 = plan.spatial_dims[1];
+    const int lane_idx = tplan.lane_dim;
+    const int sp0 = tplan.spatial_dims[0];
+    const int sp1 = tplan.spatial_dims[1];
 
     // Match consumer CTA box extents exactly when scheduling a block-scoped `MemoryType::Register` stage.
-    int lane_thr = plan.lane_width;
-    int wy = plan.warp_y;
-    int wz = plan.warp_z;
-    int cx = plan.reg_s0;
-    int cy = plan.reg_s1;
+    int lane_thr = tplan.lane_width;
+    int wy = tplan.warp_y;
+    int wz = tplan.warp_z;
+    int cx = tplan.reg_s0;
+    int cy = tplan.reg_s1;
 
     if (!is_root_stage && compute_box_extents != nullptr &&
         compute_box_extents->size() == dims.pure_dims.size()) {
@@ -374,7 +374,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
     // 4. Partition RVars (when `is_update_stage`) into unrolled, serial inner, and outer panel loops.
     ContractionRVarLoops rv_loops;
     if (is_update_stage && !dims.rvars.empty()) {
-        rv_loops = partition_contraction_rvars(st, dims, plan.rvar_chunk, gtune, used_vars);
+        rv_loops = partition_contraction_rvars(st, dims, tplan.rvar_chunk, gtune, used_vars);
     }
     const std::vector<std::string> &unrolled_rv = rv_loops.unrolled;
     const std::vector<std::string> &serial_in_rv = rv_loops.serial_inner;
@@ -392,7 +392,7 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
     }
 
     const bool use_lanes =
-        (gpu_cfg.use_gpu_lanes && lane_thr == warp &&
+        (plan.use_subgroup_lanes && lane_thr == warp &&
          ty_var.empty() && tz_var.empty() &&
          hw_model.caps.supports_gpu_lanes);
     const LoopAnnotation tx_ann = use_lanes ? LoopAnnotation::GPULane : LoopAnnotation::GPUThread;
@@ -463,7 +463,7 @@ bool synthesize_gpu_channel_inner_reg_tile(FuncScheduleSpec &spec,
                                            const TraceReport *trace,
                                            const HardwareModel &hw_model,
                                            const GrammarConfig &gtune) {
-    if (!hw_model.caps.is_gpu || is_extern_func(node) || node.stages.empty() ||
+    if (!hw_model.hierarchy.has_simt_workgroups() || is_extern_func(node) || node.stages.empty() ||
         node.stages.size() > 2 || !node.stages[0].is_pure || is_pure_undef_stage(node, 0)) {
         return false;
     }
@@ -708,21 +708,21 @@ ChannelFirstRegisterTile choose_channel_first_register_tile(bool is_root,
                                                             int64_t d2_ext,
                                                             int natural_v,
                                                             int acc_reg_cap,
-                                                            const CPUCandidateConfig &cpu_cfg,
+                                                            const ScopeTilePlan &plan,
                                                             const GrammarConfig &gtune) {
     int ud = 1;
     if (!is_root && !nested_box.empty() && d0_ext >= natural_v * 2 && (d0_ext % natural_v) == 0 &&
         d0_ext / natural_v <= 4) {
         ud = static_cast<int>(d0_ext / natural_v);
-    } else if (cpu_cfg.unroll_c >= 2 && d0_ext >= static_cast<int64_t>(natural_v) * cpu_cfg.unroll_c) {
-        ud = clamp_int(cpu_cfg.unroll_c, 1, 4);
+    } else if (plan.micro_c >= 2 && d0_ext >= static_cast<int64_t>(natural_v) * plan.micro_c) {
+        ud = clamp_int(plan.micro_c, 1, 4);
     } else if (d0_ext >= static_cast<int64_t>(natural_v) * 2 &&
-               (cpu_cfg.vec_width_mult >= 2 || (d0_ext == static_cast<int64_t>(natural_v) * 2 && acc_reg_cap >= 12))) {
+               (plan.vec_width_mult >= 2 || (d0_ext == static_cast<int64_t>(natural_v) * 2 && acc_reg_cap >= 12))) {
         ud = 2;
     }
     ud = (std::min)(ud, (std::max)(1, acc_reg_cap / 2));
     const int rem_regs = (std::max)(1, acc_reg_cap / ud);
-    const int eff_max_x_dim = (acc_reg_cap >= 20 && cpu_cfg.unroll_y <= 1) ?
+    const int eff_max_x_dim = (acc_reg_cap >= 20 && plan.micro_y <= 1) ?
                                   (std::max)(gtune.max_register_tile_dim, 6) :
                                   gtune.max_register_tile_dim;
     int ux = 1;
@@ -737,14 +737,14 @@ ChannelFirstRegisterTile choose_channel_first_register_tile(bool is_root,
                  1;
     } else {
         const int x_min_mult =
-            (is_root && (cpu_cfg.unroll_x <= 0 || (d1_ext % cpu_cfg.unroll_x) != 0)) ? 2 : 1;
+            (is_root && (plan.micro_x <= 0 || (d1_ext % plan.micro_x) != 0)) ? 2 : 1;
         const int y_min_mult =
-            (is_root && (cpu_cfg.unroll_y <= 0 || (d2_ext % cpu_cfg.unroll_y) != 0)) ? 2 : 1;
-        ux = (d1_ext >= static_cast<int64_t>(cpu_cfg.unroll_x) * x_min_mult) ?
-                 clamp_int(cpu_cfg.unroll_x, 1, (std::min)(eff_max_x_dim, rem_regs)) :
+            (is_root && (plan.micro_y <= 0 || (d2_ext % plan.micro_y) != 0)) ? 2 : 1;
+        ux = (d1_ext >= static_cast<int64_t>(plan.micro_x) * x_min_mult) ?
+                 clamp_int(plan.micro_x, 1, (std::min)(eff_max_x_dim, rem_regs)) :
                  1;
-        uy = (d2_ext >= static_cast<int64_t>(cpu_cfg.unroll_y) * y_min_mult) ?
-                 clamp_int(cpu_cfg.unroll_y, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, rem_regs / ux))) :
+        uy = (d2_ext >= static_cast<int64_t>(plan.micro_y) * y_min_mult) ?
+                 clamp_int(plan.micro_y, 1, (std::min)(gtune.max_register_tile_dim, (std::max)(1, rem_regs / ux))) :
                  1;
     }
     return {ud, ux, uy};
@@ -759,7 +759,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
                                        bool is_update_stage,
                                        const Target &target,
                                        const HardwareModel &hw_model,
-                                       const CPUCandidateConfig &cpu_cfg,
+                                       const ScopeTilePlan &plan,
                                        const GrammarConfig &gtune,
                                        std::set<std::string> &used_vars,
                                        const std::vector<int64_t> *compute_box_extents) {
@@ -774,13 +774,13 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         return (node.is_output || node.is_structural_cut) && !node.producers.empty();
     }();
     if (!is_contraction_or_epilogue ||
-        dims.pure_dims.size() < 3 || (cpu_cfg.unroll_x <= 1 && cpu_cfg.unroll_y <= 1)) {
+        dims.pure_dims.size() < 3 || (plan.micro_x <= 1 && plan.micro_y <= 1)) {
         return false;
     }
     const int base_natural_v = natural_vector_lanes(node, hw);
     const int natural_v =
-        (cpu_cfg.vec_width_mult > 1 && base_natural_v >= 2) ?
-            base_natural_v * clamp_int(cpu_cfg.vec_width_mult, 1, gtune.max_vector_multiple) :
+        (plan.vec_width_mult > 1 && base_natural_v >= 2) ?
+            base_natural_v * clamp_int(plan.vec_width_mult, 1, gtune.max_vector_multiple) :
             base_natural_v;
     if (natural_v < 2) {
         return false;
@@ -817,7 +817,7 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
         hw_model, gtune, /*reg_utilization_cap=*/0.75, /*max_gpu_regs=*/64, /*min_acc=*/4, /*max_acc=*/24);
 
     const auto [ud, ux, uy] = choose_channel_first_register_tile(is_root, nested_box, d0_ext, d1_ext, d2_ext,
-                                                                 natural_v, acc_reg_cap, cpu_cfg, gtune);
+                                                                 natural_v, acc_reg_cap, plan, gtune);
     if (ux <= 1 && uy <= 1 && ud <= 1) {
         return false;
     }
@@ -911,8 +911,8 @@ bool apply_cpu_nd_channel_first_tiling(FuncScheduleSpec &spec,
     std::string unrolled_rxi;
     if (is_update_stage && !dims.rvars.empty()) {
         const StageAnalysis *sa = find_stage_analysis(node, st.stage_index);
-        const bool expose_ro = (cpu_cfg.rvar_chunk > 0) || (sa && sa->has_rvar_bound_producer);
-        const int chunk = cpu_cfg.rvar_chunk > 0 ? cpu_cfg.rvar_chunk : (natural_v * ud);
+        const bool expose_ro = (plan.rvar_chunk > 0) || (sa && sa->has_rvar_bound_producer);
+        const int chunk = plan.rvar_chunk > 0 ? plan.rvar_chunk : (natural_v * ud);
         int split_cand = -1;
         if (expose_ro) {
             for (int i = 0; i < static_cast<int>(dims.rvars.size()); ++i) {
@@ -1156,12 +1156,28 @@ std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(
     int tile_k,
     const std::vector<std::string> &extra_pure_dims,
     const std::vector<std::string> &extra_rvars,
-    bool unroll_subtiles) {
+    bool unroll_subtiles,
+    int tiles_n,
+    int tiles_m) {
+    const int eff_n = (std::max)(1, tile_n);
+    const int eff_m = (std::max)(1, tile_m);
+    const int eff_k = (std::max)(1, tile_k);
+    const int eff_tn = (std::max)(1, tiles_n);
+    const int eff_tm = (std::max)(1, tiles_m);
+
     StageScheduleSpec pst0;
     pst0.stage_index = 0;
-    pst0.splits.push_back({px, "pg_rxo", "pg_rxi", tile_n, TailStrategy::GuardWithIf, false});
-    pst0.splits.push_back({py, "pg_ryo", "pg_ryi", tile_m, TailStrategy::GuardWithIf, false});
-    pst0.reorder_vars = {"pg_rxi", "pg_ryi", "pg_rxo", "pg_ryo"};
+    if (unroll_subtiles) {
+        pst0.splits.push_back({px, "pg_rx_blk", "pg_rx_sub", eff_tn * eff_n, TailStrategy::GuardWithIf, false});
+        pst0.splits.push_back({"pg_rx_sub", "pg_rxo", "pg_rxi", eff_n, TailStrategy::GuardWithIf, false});
+        pst0.splits.push_back({py, "pg_ry_blk", "pg_ry_sub", eff_tm * eff_m, TailStrategy::GuardWithIf, false});
+        pst0.splits.push_back({"pg_ry_sub", "pg_ryo", "pg_ryi", eff_m, TailStrategy::GuardWithIf, false});
+        pst0.reorder_vars = {"pg_rxi", "pg_ryi", "pg_rxo", "pg_ryo", "pg_rx_blk", "pg_ry_blk"};
+    } else {
+        pst0.splits.push_back({px, "pg_rxo", "pg_rxi", eff_n, TailStrategy::GuardWithIf, false});
+        pst0.splits.push_back({py, "pg_ryo", "pg_ryi", eff_m, TailStrategy::GuardWithIf, false});
+        pst0.reorder_vars = {"pg_rxi", "pg_ryi", "pg_rxo", "pg_ryo"};
+    }
     for (const std::string &ed : extra_pure_dims) {
         pst0.reorder_vars.push_back(ed);
     }
@@ -1174,10 +1190,20 @@ std::pair<StageScheduleSpec, StageScheduleSpec> synthesize_mma_stages(
 
     StageScheduleSpec pst1;
     pst1.stage_index = 1;
-    pst1.splits.push_back({px, "pg_uxo", "pg_urxi", tile_n, TailStrategy::GuardWithIf, false});
-    pst1.splits.push_back({py, "pg_uyo", "pg_uryi", tile_m, TailStrategy::GuardWithIf, false});
-    pst1.splits.push_back({rk, "pg_rro", "pg_rri", tile_k, TailStrategy::GuardWithIf, true});
-    pst1.reorder_vars = {"pg_rri", "pg_urxi", "pg_uryi", "pg_uxo", "pg_uyo", "pg_rro"};
+    if (unroll_subtiles) {
+        pst1.splits.push_back({px, "pg_ux_blk", "pg_ux_sub", eff_tn * eff_n, TailStrategy::GuardWithIf, false});
+        pst1.splits.push_back({"pg_ux_sub", "pg_uxo", "pg_urxi", eff_n, TailStrategy::GuardWithIf, false});
+        pst1.splits.push_back({py, "pg_uy_blk", "pg_uy_sub", eff_tm * eff_m, TailStrategy::GuardWithIf, false});
+        pst1.splits.push_back({"pg_uy_sub", "pg_uyo", "pg_uryi", eff_m, TailStrategy::GuardWithIf, false});
+        pst1.splits.push_back({rk, "pg_rro", "pg_rri", eff_k, TailStrategy::GuardWithIf, true});
+        pst1.reorder_vars = {"pg_rri", "pg_urxi", "pg_uryi", "pg_uxo", "pg_uyo", "pg_rro",
+                             "pg_ux_blk", "pg_uy_blk"};
+    } else {
+        pst1.splits.push_back({px, "pg_uxo", "pg_urxi", eff_n, TailStrategy::GuardWithIf, false});
+        pst1.splits.push_back({py, "pg_uyo", "pg_uryi", eff_m, TailStrategy::GuardWithIf, false});
+        pst1.splits.push_back({rk, "pg_rro", "pg_rri", eff_k, TailStrategy::GuardWithIf, true});
+        pst1.reorder_vars = {"pg_rri", "pg_urxi", "pg_uryi", "pg_uxo", "pg_uyo", "pg_rro"};
+    }
     for (const std::string &er : extra_rvars) {
         pst1.reorder_vars.push_back(er);
     }
@@ -1202,15 +1228,43 @@ bool attach_mma_accumulator(ScheduleTree &cand,
                             const FuncNode &epilogue,
                             const std::string &anchor_var,
                             const ComputeUnitSpec &unit,
-                            int tile_k) {
+                            int tile_k,
+                            int tiles_n,
+                            int tiles_m) {
+    if (prod_node.root_bounds.size() < 2 || upd_sa.rvars.empty()) {
+        return false;
+    }
     if (!place_compute_at(cand, dag, prod_node.topo_index, epilogue.name, anchor_var,
                           MemoryType::Tile, /*hoist=*/false)) {
         return false;
     }
-    auto [pst0, pst1] = synthesize_mma_stages(prod_node.root_bounds[0].var, prod_node.root_bounds[1].var,
-                                              upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, tile_k);
-    return set_stage_loops(cand, dag, prod_node.topo_index, std::move(pst0)) &&
-           set_stage_loops(cand, dag, prod_node.topo_index, std::move(pst1));
+    std::vector<std::string> extra_pure_dims;
+    for (size_t d = 2; d < prod_node.root_bounds.size(); ++d) {
+        extra_pure_dims.push_back(prod_node.root_bounds[d].var);
+    }
+    std::vector<std::string> extra_rvars;
+    for (size_t r = 1; r < upd_sa.rvars.size(); ++r) {
+        extra_rvars.push_back(upd_sa.rvars[r].var);
+    }
+    const bool unroll_subtiles = (tiles_n > 1 || tiles_m > 1);
+    auto [pst0, pst1] = synthesize_mma_stages(
+        prod_node.root_bounds[0].var, prod_node.root_bounds[1].var,
+        upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, tile_k,
+        extra_pure_dims, extra_rvars, unroll_subtiles, tiles_n, tiles_m);
+    if (!set_stage_loops(cand, dag, prod_node.topo_index, std::move(pst0)) ||
+        !set_stage_loops(cand, dag, prod_node.topo_index, std::move(pst1))) {
+        return false;
+    }
+    if (unroll_subtiles) {
+        if (FuncScheduleSpec *ps = cand.spec_at(prod_node.topo_index)) {
+            const int eff_tiles_n = (std::max)(1, tiles_n);
+            const int eff_tiles_m = (std::max)(1, tiles_m);
+            ps->tile_x = (std::max)(1, unit.tile_n) * eff_tiles_n;
+            ps->tile_y = (std::max)(1, unit.tile_m) * eff_tiles_m;
+            ps->unroll_factor = eff_tiles_n * eff_tiles_m;
+        }
+    }
+    return true;
 }
 
 }  // namespace ProfileGuided

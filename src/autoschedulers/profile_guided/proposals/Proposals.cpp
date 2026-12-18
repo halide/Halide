@@ -196,8 +196,7 @@ bool apply_single_edit_op(const TacticContext &ctx,
             } else if constexpr (std::is_same_v<T, AddPrefetchOp>) {
                 return add_prefetch(cand, op.func_idx, op.stage_idx, op.prefetch);
             } else if constexpr (std::is_same_v<T, SpecializeFuncOp>) {
-                return specialize_func(cand, op.func_idx, op.dim_specs, op.param_guards,
-                                       op.stage_specs, op.replace);
+                return specialize_func(cand, op.func_idx, op.stage_specs, op.replace);
             } else if constexpr (std::is_same_v<T, ReplaceFuncSpecOp>) {
                 return replace_func_spec(cand, ctx.dag, op.func_idx, op.spec,
                                          op.required_unlocked_mask);

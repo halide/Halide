@@ -1087,11 +1087,11 @@ PGAS_TEST(universal_hierarchical_tactics_multi_output_transpose_reduction_and_sc
         FuncGraphInfo dag = analyze_func_graph(pipe, cuda_t, cuda_hw, tuning);
         ScheduleTree seed = generate_baseline_schedule(dag, cuda_t, cuda_hw);
         if (FuncScheduleSpec *ws = seed.find_func(warp.name())) {
-            GPUCandidateConfig gcfg;
-            gcfg.bx = 16;
-            gcfg.by = 8;
-            apply_stage_schedules(*ws, *dag.find_node(warp.name()), nullptr, cuda_t, cuda_hw,
-                                  CPUCandidateConfig{}, gcfg, tuning.grammar);
+            ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(cuda_hm.hierarchy);
+            plan.workgroup_x = 16;
+            plan.workgroup_y = 8;
+            apply_stage_schedules(*ws, *dag.find_node(warp.name()), nullptr, cuda_t, cuda_hw, plan,
+                                  tuning.grammar);
         }
         const std::vector<ScheduleMove> moves = reg.propose_legal_moves(
             TacticContext{dag, nullptr, cuda_t, cuda_hm, tuning}.with_baseline(&seed), seed);
@@ -1614,6 +1614,223 @@ PGAS_TEST(cpu_tlb_strip_split_wide_multibuffer) {
         pipe.infer_arguments(), "cpu_tlb_strip_split_test", cpu_t.with_feature(Target::NoRuntime));
     PGAS_CHECK(!mod.functions().empty());
     PGAS_CHECK(mod.functions().front().body.defined());
+    return true;
+}
+
+// Verifies:
+// 1. Multi-tile (`2x2` / `4x2`) 2D `MemoryType::Tile` GEMM blocking in `MappingTree` on both
+//    Metal (`simdgroup_matrix`) and x86 AMX (`bfloat16_t` + `int8_t`), passing `Legalize` +
+//    `apply_to_pipeline` + module lowering cleanly alongside the `1x1` baseline.
+// 2. Whole-cone 2D fast-tile fusion (`FuseSubgraph:WholeConeFastTile`) in `TopologyTree` on a
+//    wide (`2048 x 1024`) 5-stage 2D stencil DAG cone whose full-width strip overflows `CPUStack`.
+PGAS_TEST(multi_tile_matrix_tile_2d_and_whole_cone_fast_tile_fusion) {
+    const TuningConfig tuning;
+    const TacticRegistry &reg = TacticRegistry::default_registry();
+
+    // 1a. Metal 256x256 (K=64) 2D GEMM -> multi-tile `SelfWrapRoot` `MemoryType::Tile` + `GPUShared` panels.
+    {
+        const Target mtl_t("arm-64-macos-metal");
+        const HardwareProfile mtl_hw = load_hw_profile("apple_m5_max_metal.json");
+        const HardwareModel mtl_hm = HardwareModel::from_profile(mtl_t, mtl_hw, tuning);
+
+        auto build_mtl_256_gemm = [&]() {
+            Var x("x"), y("y");
+            ImageParam A(Float(16), 2, "mt2d_mtl_A");
+            ImageParam B(Float(16), 2, "mt2d_mtl_B");
+            A.set_estimates({{0, 64}, {0, 256}});
+            B.set_estimates({{0, 256}, {0, 64}});
+            RDom rk(0, 64, "mt2d_mtl_rk");
+            Func prod("mt2d_mtl_prod"), out("mt2d_mtl_out");
+            prod(x, y) = 0.0f;
+            prod(x, y) += cast<float>(A(rk, y)) * cast<float>(B(x, rk));
+            out(x, y) = prod(x, y);
+            out.bound(x, 0, 256).bound(y, 0, 256);
+            out.set_estimates({{0, 256}, {0, 256}});
+            return std::make_pair(Pipeline(out), prod.name());
+        };
+
+        auto [mtl_pipe, mtl_prod_name] = build_mtl_256_gemm();
+        const FuncGraphInfo mtl_dag = analyze_func_graph(mtl_pipe, mtl_t, mtl_hw, tuning);
+        const ScheduleTree mtl_seed = safe_root_schedule(mtl_dag, mtl_t, mtl_hw);
+        const std::vector<ScheduleMove> mtl_moves = reg.propose_legal_moves(
+            TacticContext{mtl_dag, nullptr, mtl_t, mtl_hm, tuning}.with_baseline(&mtl_seed),
+            mtl_seed, TacticTrigger::All, DecisionStage::Mapping);
+
+        const ScheduleTree *mtl_multi_cand = nullptr;
+        bool saw_mtl_1x1 = false;
+        for (const ScheduleMove &mv : mtl_moves) {
+            if (mv.tactic_name.find("TileReduction:metal_simdgroup_8x8") != 0) {
+                continue;
+            }
+            const FuncScheduleSpec *ps = mv.candidate.find_func(mtl_prod_name);
+            if (!ps) {
+                continue;
+            }
+            if (ps->memory_type == MemoryType::Tile) {
+                saw_mtl_1x1 = true;
+            }
+            for (const StagingSpec &vn : ps->stagings) {
+                if (vn.kind == StagingKind::SelfWrapRoot && vn.memory_type == MemoryType::Tile &&
+                    vn.reg_unroll_x >= 2 && vn.reg_unroll_y >= 2) {
+                    mtl_multi_cand = &mv.candidate;
+                    break;
+                }
+            }
+        }
+        PGAS_CHECK(saw_mtl_1x1);
+        PGAS_CHECK(mtl_multi_cand != nullptr);
+
+        auto [mtl_lower_pipe, _mp] = build_mtl_256_gemm();
+        mtl_multi_cand->apply_to_pipeline(mtl_lower_pipe, mtl_t);
+        Module mtl_mod = mtl_lower_pipe.compile_to_module(
+            mtl_lower_pipe.infer_arguments(), "mt2d_metal_gemm",
+            mtl_t.with_feature(Target::NoRuntime));
+        PGAS_CHECK(!mtl_mod.functions().empty());
+    }
+
+    // 1b. x86 AMX 256x256 (K=64) 2D GEMM (`bf16` and `int8`) -> `2x2` multi-tile `MemoryType::Tile`.
+    {
+        const Target amx_t("x86-64-linux-avx512_sapphirerapids");
+        const HardwareProfile amx_hw = HardwareProfile::probe_for_target(amx_t, false);
+        const HardwareModel amx_hm = HardwareModel::from_profile(amx_t, amx_hw, tuning);
+
+        auto check_amx_2x2 = [&](Type elem_t, Type acc_t, const std::string &tag) {
+            Var x("x"), y("y");
+            Buffer<> A(elem_t, {64, 256}, tag + "_A");
+            Buffer<> B(elem_t, {256, 64}, tag + "_B");
+            RDom rk(0, 64, tag + "_rk");
+            Func Bf(tag + "_Bf"), prod(tag + "_prod"), out(tag + "_out");
+            Bf(x, y) = B(x, y);
+            prod(x, y) = Internal::make_zero(acc_t);
+            prod(x, y) += cast(acc_t, A(rk, y)) * cast(acc_t, Bf(x, rk));
+            out(x, y) = prod(x, y);
+            out.bound(x, 0, 256).bound(y, 0, 256);
+            out.set_estimates({{0, 256}, {0, 256}});
+            Pipeline amx_pipe(out);
+            const std::string prod_name = prod.name();
+            const std::string out_name = out.name();
+
+            const FuncGraphInfo amx_dag = analyze_func_graph(amx_pipe, amx_t, amx_hw, tuning);
+            const ScheduleTree amx_seed = generate_baseline_schedule(amx_dag, amx_t, amx_hw);
+            TacticContext amx_ctx{amx_dag, nullptr, amx_t, amx_hm, tuning};
+            const std::vector<ScheduleMove> amx_moves = reg.propose_legal_moves(
+                amx_ctx.with_baseline(&amx_seed), amx_seed, TacticTrigger::All,
+                DecisionStage::Mapping);
+
+            const ScheduleTree *amx_2x2_cand = nullptr;
+            bool saw_amx_1x1 = false;
+            for (const ScheduleMove &mv : amx_moves) {
+                if (mv.tactic_name.find("TileReduction:x86_amx_tile") != 0) {
+                    continue;
+                }
+                const FuncScheduleSpec *ps = mv.candidate.find_func(prod_name);
+                const FuncScheduleSpec *os = mv.candidate.find_func(out_name);
+                if (!ps || !os || ps->memory_type != MemoryType::Tile || ps->stages.empty()) {
+                    continue;
+                }
+                const bool unrolled_subtiles = std::any_of(
+                    ps->stages[0].bindings.begin(), ps->stages[0].bindings.end(),
+                    [](const LoopBinding &lb) {
+                        return lb.var == "pg_rxo" && lb.annotation == LoopAnnotation::Unroll;
+                    });
+                if (unrolled_subtiles) {
+                    amx_2x2_cand = &mv.candidate;
+                } else {
+                    saw_amx_1x1 = true;
+                }
+            }
+            if (!saw_amx_1x1 || amx_2x2_cand == nullptr) {
+                return false;
+            }
+
+            amx_2x2_cand->apply_to_pipeline(amx_pipe, amx_t);
+            Module amx_mod = amx_pipe.compile_to_module(
+                amx_pipe.infer_arguments(), tag + "_mod", amx_t.with_feature(Target::NoRuntime));
+            bool saw_tile_matmul = false;
+            for (const auto &fn : amx_mod.functions()) {
+                Internal::visit_with(fn.body, [&](auto *self, const Internal::Call *op) {
+                    if (op->call_type == Internal::Call::Intrinsic && op->name == "tile_matmul") {
+                        saw_tile_matmul = true;
+                    }
+                    self->visit_base(op);
+                });
+            }
+            return saw_tile_matmul;
+        };
+
+        PGAS_CHECK(check_amx_2x2(BFloat(16), Float(32), "mt2d_amx_bf16"));
+        PGAS_CHECK(check_amx_2x2(Int(8), Int(32), "mt2d_amx_i8"));
+    }
+
+    // 2. Wide (2048 x 1024) 5-stage 2D stencil DAG cone -> `FuseSubgraph:WholeConeFastTile`.
+    {
+        const Target cpu_t = fixed_cpu_target();
+        const HardwareProfile cpu_hw = fixed_cpu_hw();
+        const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw, tuning);
+
+        auto build_wide_cone = [&]() {
+            Var x("x"), y("y");
+            ImageParam in(Float(32), 2, "wc_in");
+            in.set_estimates({{0, 2048}, {0, 1024}});
+            Func s0("wc_s0"), s1("wc_s1"), s2("wc_s2"), s3("wc_s3"), out("wc_out");
+            auto clamp_in = [&](Expr ix, Expr iy) {
+                return in(clamp(ix, 0, 2047), clamp(iy, 0, 1023));
+            };
+            s0(x, y) = (clamp_in(x - 1, y) + clamp_in(x + 1, y) + clamp_in(x, y - 1) +
+                        clamp_in(x, y + 1) + 4.0f * clamp_in(x, y)) *
+                       0.125f;
+            s1(x, y) =
+                (s0(x - 1, y) + s0(x + 1, y) + s0(x, y - 1) + s0(x, y + 1) + 4.0f * s0(x, y)) *
+                0.125f;
+            s2(x, y) =
+                (s1(x - 1, y) + s1(x + 1, y) + s1(x, y - 1) + s1(x, y + 1) + 4.0f * s1(x, y)) *
+                    0.125f +
+                0.0625f * s0(x, y);
+            s3(x, y) =
+                (s2(x - 1, y) + s2(x + 1, y) + s2(x, y - 1) + s2(x, y + 1) + 4.0f * s2(x, y)) *
+                0.125f;
+            out(x, y) =
+                (s3(x - 1, y) + s3(x + 1, y) + s3(x, y - 1) + s3(x, y + 1) + 4.0f * s3(x, y)) *
+                0.125f;
+            out.set_estimates({{0, 2048}, {0, 1024}});
+            return std::make_tuple(Pipeline(out),
+                                   std::vector<std::string>{s0.name(), s1.name(), s2.name(),
+                                                            s3.name()},
+                                   out.name());
+        };
+
+        auto [cone_pipe, internal_names, out_name] = build_wide_cone();
+        const FuncGraphInfo cone_dag = analyze_func_graph(cone_pipe, cpu_t, cpu_hw, tuning);
+        const ScheduleTree cone_seed = generate_baseline_schedule(cone_dag, cpu_t, cpu_hw, tuning);
+        const std::vector<ScheduleMove> topo_moves = reg.propose_legal_moves(
+            TacticContext{cone_dag, nullptr, cpu_t, cpu_hm, tuning}.with_baseline(&cone_seed),
+            cone_seed, TacticTrigger::All, DecisionStage::Topology);
+
+        const ScheduleTree *wc_cand = nullptr;
+        for (const ScheduleMove &mv : topo_moves) {
+            if (mv.tactic_name == "FuseSubgraph:WholeConeFastTile") {
+                wc_cand = &mv.candidate;
+                break;
+            }
+        }
+        PGAS_CHECK(wc_cand != nullptr);
+
+        const FuncScheduleSpec *out_spec = wc_cand->find_func(out_name);
+        PGAS_CHECK(out_spec != nullptr && out_spec->tile_x > 0 && out_spec->tile_x <= 512 &&
+                   out_spec->tile_y >= 8);
+        for (const std::string &iname : internal_names) {
+            const FuncScheduleSpec *is = wc_cand->find_func(iname);
+            PGAS_CHECK(is != nullptr && is->placement != PlacementKind::ComputeRoot);
+        }
+
+        auto [lower_cone, _in, _on] = build_wide_cone();
+        wc_cand->apply_to_pipeline(lower_cone, cpu_t);
+        Module cone_mod = lower_cone.compile_to_module(
+            lower_cone.infer_arguments(), "wc_fast_tile_mod",
+            cpu_t.with_feature(Target::NoRuntime));
+        PGAS_CHECK(!cone_mod.functions().empty());
+    }
+
     return true;
 }
 

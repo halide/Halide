@@ -96,7 +96,7 @@ node[4] conv_relu
       dim[2] kind=1 ord=2 dep_rvar=0 mask=4 scale=1/1 off=[0,0] phase=1 distinct=1
       dim[3] kind=1 ord=3 dep_rvar=0 mask=8 scale=1/1 off=[0,0] phase=1 distinct=1
 subgraph[0] funcs=[0,1,2,3,4] root_cuts=[4] ext_producers=[]
-== baseline hash=0x977b234e25f41ce1 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} ==
+== baseline hash=0x865cf903a483b312 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} ==
 (void)target;
 Func conv_relu = pipeline.get_func(4);
 Func conv_conv = pipeline.get_func(3);
@@ -170,7 +170,7 @@ conv_conv
     .compute_root();
 
 analytical_seed_score_ns=1.36e+06
-== analytical_seed hash=0x977b234e25f41ce1 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} ==
+== analytical_seed hash=0x865cf903a483b312 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} ==
 (void)target;
 Func conv_relu = pipeline.get_func(4);
 Func conv_conv = pipeline.get_func(3);
@@ -244,106 +244,106 @@ conv_conv
     .compute_root();
 
 == phase2 subgraph 0 raw=72 ==
-raw[0] hash=0x977b234e25f41ce1 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[1] hash=0x476e4daa92e3d1fa {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.15e+06
-raw[2] hash=0xfa13554a640f0374 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[3] hash=0x294c4a57e9434e37 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[4] hash=0xf5737b4208b2d5e5 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[5] hash=0x0b5f59c51cee4511 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[6] hash=0x8efcdf92ee0c95e9 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.134e+05
-raw[7] hash=0xc49973e24908fec1 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.134e+05
-raw[8] hash=0xba18c6c4d28fe49a {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} feasible=1 tlb_repair=0 roofline_ns=7.946e+05
-raw[9] hash=0xb1bba67eff3e9d6b {fuse=2 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.15e+06
-raw[10] hash=0xa0a8d2a19ed01a63 {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.574e+05
-raw[11] hash=0x2c0186d9e66f0d6f {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.971e+05
-raw[12] hash=0xe751f952f4885a44 {at=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.134e+05
-raw[13] hash=0x4cde53bbfa395f50 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[14] hash=0x38fffaad358200ba {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} feasible=1 tlb_repair=0 roofline_ns=7.922e+05
-raw[15] hash=0xc3d5e36765145030 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[16] hash=0xf8713a66117e1218 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[17] hash=0x60323ca870f63efc {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
-raw[18] hash=0x00ce44e13e57ee42 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[19] hash=0x76e17b870f569531 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[20] hash=0x7ce2c139567b79e4 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.254e+05
-raw[21] hash=0x050c43724361fb0b {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[22] hash=0x0a228e030c41ec63 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[23] hash=0x4504bafacc6a87ef {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
-raw[24] hash=0x270512fa59626339 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[25] hash=0x6adaf86826857632 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[26] hash=0x3925734ee9f704ad {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
-raw[27] hash=0x0c5b008768410bd2 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[28] hash=0x4f672f923b3f533a {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[29] hash=0x947382f46f2715ee {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
-raw[30] hash=0x862530eef3bf6520 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[31] hash=0xfbebcdadd0265474 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[32] hash=0xf3bf85f174574999 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
-raw[33] hash=0x6ee0b819a6bc0814 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[34] hash=0xceca4e08a4c93cdc {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[35] hash=0xe02d1a75de98ec78 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
-raw[36] hash=0x74dda6001091bfd6 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[37] hash=0xedb433be169f24e0 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[38] hash=0x2d49e11a69c42e48 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.248e+05
-raw[39] hash=0x2e14b57b64ba3a00 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
-raw[40] hash=0xce8cb829fe183768 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[41] hash=0x1a8d22df6756e00c {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
-raw[42] hash=0x9c29625621d97172 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[43] hash=0xab54a6a1ab2db8a6 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[44] hash=0x80ee75893e34eab5 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[45] hash=0x7ccc97c3bf575ad4 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[46] hash=0xaa7d457e8373b592 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[47] hash=0x7ce745d5c9f78776 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
-raw[48] hash=0x413fad8b374a6d34 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.732e+05
-raw[49] hash=0x61a971d339263940 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.732e+05
-raw[50] hash=0x0f833e28e3eb8812 {fuse=4 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.58e+05
-raw[51] hash=0x9045f32babc432f5 {fuse=4 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.574e+05
-raw[52] hash=0xc1de2d0ee3548545 {at=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.732e+05
-raw[53] hash=0x9aeb752db3e8a0ae {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[54] hash=0x0ef1ef6c7163f9a9 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
-raw[55] hash=0x9e99775a8a1b87b6 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[56] hash=0x725fab68a5d3a41c {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[57] hash=0x41d13f5bca72798f {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[58] hash=0xf781e47e1987cbce {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[59] hash=0xa8e4bccac15cc058 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[60] hash=0x70a1a0fed8b77e6c {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[61] hash=0x9022267adf851ea8 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[62] hash=0xc9be104640548153 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[63] hash=0xac54b624b8e9fcca {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[64] hash=0x685c7f9792bf73ff {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[65] hash=0xab8b8ee0d77b1ebc {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[66] hash=0x0eb2a24431e1961a {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[67] hash=0x06adcd68ef46fe3e {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
-raw[68] hash=0x4ef6a1b0d2c3320c {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
-raw[69] hash=0xf20d6f05591d2a5f {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
-raw[70] hash=0xc4e0ca08b0acb5e5 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
-raw[71] hash=0x969e635a7593d9a4 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[0] hash=0x865cf903a483b312 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[1] hash=0xbf84ea913b3be339 {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.15e+06
+raw[2] hash=0x5a9a958c55f3b469 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[3] hash=0x8c75c608efd13b70 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[4] hash=0x87345a26cc3db626 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[5] hash=0x13fcee46ea08fe22 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[6] hash=0x3d639822cbd1db72 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.134e+05
+raw[7] hash=0x4326d9e8fd58e58a {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.134e+05
+raw[8] hash=0x98b6d89ac5219e1d {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} feasible=1 tlb_repair=0 roofline_ns=7.946e+05
+raw[9] hash=0x7588933f9d6cc3e4 {fuse=2 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.15e+06
+raw[10] hash=0x81215acc5ae8c7fc {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.574e+05
+raw[11] hash=0x777ff61def0fbc28 {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.971e+05
+raw[12] hash=0x929e457ff17cbc73 {at=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.134e+05
+raw[13] hash=0x072609ff8ed5514f {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[14] hash=0x13b4e83cb6dc5359 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} feasible=1 tlb_repair=0 roofline_ns=7.922e+05
+raw[15] hash=0xc09199906b2b758f {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[16] hash=0xafd96cd628738797 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[17] hash=0xe125fe45bb36a5bb {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
+raw[18] hash=0x46863a3140e48009 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[19] hash=0x4de011803e075224 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[20] hash=0x20632b1309c436c1 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.254e+05
+raw[21] hash=0x15ba0cbe01f956b6 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[22] hash=0x36b89c551ea2e72e {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[23] hash=0x8aafa18017c7176a {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
+raw[24] hash=0xb5d09332b3e6ed6c {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[25] hash=0xa3a2a3f9badb5b99 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[26] hash=0xbc0abdcc02fcffce {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
+raw[27] hash=0x67a4ea079f9822d9 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[28] hash=0x8d8a0a622d09be81 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[29] hash=0x227cf319d54b5ae5 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
+raw[30] hash=0xcdca898724bb96ff {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[31] hash=0x5d7f6e6c5ce81df3 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[32] hash=0x28d492e70943d1ca {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
+raw[33] hash=0xfbb93fbe63bc0a33 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[34] hash=0x5f3edf7373c154db {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[35] hash=0x5655c22fb5dbd337 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
+raw[36] hash=0xaae8457dc96911cd {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[37] hash=0xa1f08d0d9fa13c5f {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[38] hash=0x26c348688c5b092d {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.248e+05
+raw[39] hash=0x170fbe26ad7e009f {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.177e+06
+raw[40] hash=0xd20353f270e52e87 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[41] hash=0x179df84ccf9fd02b {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.239e+05
+raw[42] hash=0x26774a8a3392a0b9 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[43] hash=0x5ada46146157686d {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[44] hash=0x20f2e0be06c107d8 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[45] hash=0x72dad2cb535a2a03 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[46] hash=0xf10f79a199b0a969 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[47] hash=0x585c367910a49add {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.085e+06
+raw[48] hash=0xf910c23a66bd2ae3 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.732e+05
+raw[49] hash=0x767fad9e8d66d9af {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.732e+05
+raw[50] hash=0x03bb718feb75d6d1 {fuse=4 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.58e+05
+raw[51] hash=0x593f413c6869609e {fuse=4 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.574e+05
+raw[52] hash=0xa953e2ff446e9d0e {at=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.732e+05
+raw[53] hash=0x2e61741624a3ecd5 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[54] hash=0xf0b3ee6e2276f37a {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
+raw[55] hash=0xb797ae61139afd7d {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[56] hash=0xd4e700d365ab9a7b {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[57] hash=0x3782687cca255eaa {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[58] hash=0xed9dde5c331625a5 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[59] hash=0x67a91406c41f6ef7 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[60] hash=0xe7b5643ffdc244eb {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[61] hash=0xe54bd4e9b76b5927 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[62] hash=0x7da9ddfa2130025e {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[63] hash=0x4597382f206b4e51 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[64] hash=0x9bcfe6837805e7da {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[65] hash=0xf24b29f5526d5c6b {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[66] hash=0xb8e3afe9c0697951 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[67] hash=0xf833a41187c13d25 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=7.986e+05
+raw[68] hash=0x9c526a1e6e806fa1 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
+raw[69] hash=0x6d6d9618aad1f458 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3} feasible=1 tlb_repair=0 roofline_ns=8.849e+05
+raw[70] hash=0x7548509ba0568188 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
+raw[71] hash=0x7b796a0213069613 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3 wrap_edge=1} feasible=1 tlb_repair=0 roofline_ns=8.843e+05
 ranked=24 unique=72 feasible=72 soft_fallback=0
-archetypes=[cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+reg8+tensor+perm_in,cpu_tile_fused_2d,cpu_conservative_root,cpu_conservative_root+sme2,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+reg8+tensor+perm_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d,cpu_conservative_root,cpu_tile_fused_2d+reg8+tensor+perm_in]
-ranked[0] hash=0x413fad8b374a6d34 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.873e+05
-ranked[1] hash=0x38fffaad358200ba {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} roofline_ns=9.394e+05
-ranked[2] hash=0x8efcdf92ee0c95e9 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} roofline_ns=1.243e+06
-ranked[3] hash=0x2c0186d9e66f0d6f {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.241e+05
-ranked[4] hash=0xb1bba67eff3e9d6b {fuse=2 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} roofline_ns=1.15e+06
-ranked[5] hash=0x61a971d339263940 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.873e+05
-ranked[6] hash=0xc1de2d0ee3548545 {at=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.873e+05
-ranked[7] hash=0xba18c6c4d28fe49a {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} roofline_ns=9.856e+05
-ranked[8] hash=0x06adcd68ef46fe3e {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[9] hash=0x0eb2a24431e1961a {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[10] hash=0x41d13f5bca72798f {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[11] hash=0x685c7f9792bf73ff {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[12] hash=0x70a1a0fed8b77e6c {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[13] hash=0x725fab68a5d3a41c {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[14] hash=0x9022267adf851ea8 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[15] hash=0x9aeb752db3e8a0ae {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[16] hash=0xa8e4bccac15cc058 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[17] hash=0xab8b8ee0d77b1ebc {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[18] hash=0xac54b624b8e9fcca {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[19] hash=0xc9be104640548153 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[20] hash=0xf781e47e1987cbce {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
-ranked[21] hash=0xc49973e24908fec1 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3} roofline_ns=1.243e+06
-ranked[22] hash=0x1a8d22df6756e00c {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.51e+05
-ranked[23] hash=0x7ce2c139567b79e4 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3} roofline_ns=1.08e+06
+archetypes=[cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+reg8+tensor+perm_in,cpu_tile_fused_2d,cpu_tile_fused_2d+reg8+tensor,cpu_conservative_root,cpu_conservative_root+sme2,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+reg8+tensor+perm_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d+sh_in,cpu_tile_fused_2d,cpu_conservative_root]
+ranked[0] hash=0xf910c23a66bd2ae3 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.873e+05
+ranked[1] hash=0x13b4e83cb6dc5359 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} roofline_ns=9.394e+05
+ranked[2] hash=0x929e457ff17cbc73 {at=1 inline=3 par=1 root=1 specialize=1 vec=3} roofline_ns=1.243e+06
+ranked[3] hash=0x26c348688c5b092d {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3} roofline_ns=1.053e+06
+ranked[4] hash=0x777ff61def0fbc28 {fuse=2 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.241e+05
+ranked[5] hash=0x7588933f9d6cc3e4 {fuse=2 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3} roofline_ns=1.15e+06
+ranked[6] hash=0x767fad9e8d66d9af {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.873e+05
+ranked[7] hash=0xa953e2ff446e9d0e {at=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.873e+05
+ranked[8] hash=0x98b6d89ac5219e1d {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3} roofline_ns=9.856e+05
+ranked[9] hash=0xb8e3afe9c0697951 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[10] hash=0xed9dde5c331625a5 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[11] hash=0xf833a41187c13d25 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[12] hash=0xe54bd4e9b76b5927 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[13] hash=0xf24b29f5526d5c6b {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[14] hash=0x2e61741624a3ecd5 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[15] hash=0x7da9ddfa2130025e {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[16] hash=0x9bcfe6837805e7da {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[17] hash=0xe7b5643ffdc244eb {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[18] hash=0x3782687cca255eaa {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[19] hash=0x4597382f206b4e51 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[20] hash=0xd4e700d365ab9a7b {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[21] hash=0x67a91406c41f6ef7 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} roofline_ns=1.074e+06
+ranked[22] hash=0x3d639822cbd1db72 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3} roofline_ns=1.243e+06
+ranked[23] hash=0xe125fe45bb36a5bb {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1} roofline_ns=8.51e+05
 roofline_winner_ns=8.873e+05
-== roofline_winner hash=0x413fad8b374a6d34 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} ==
+== roofline_winner hash=0xf910c23a66bd2ae3 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1} ==
 (void)target;
 Func conv_relu = pipeline.get_func(4);
 Func conv_conv = pipeline.get_func(3);
@@ -415,28 +415,28 @@ conv_conv
 }
 
 == default_registry(analytical_seed) moves=11 ==
-FuseSubgraph func=conv_relu hash=0x00ce44e13e57ee42 delta=-5.259e+04 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3}
-FuseSubgraph func=conv_relu hash=0xab54a6a1ab2db8a6 delta=-5.259e+04 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3}
-PlaceFunc:GroupMerge func=conv_conv hash=0x4cde53bbfa395f50 delta=-4.208e+04 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3}
-StageOperand:EdgeOperand func=conv_bias_im hash=0xf8713a66117e1218 delta=-1.564 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1}
-StageOperand:RVarSlice func=conv_input_im hash=0x60323ca870f63efc delta=-119.6 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1}
-TileReduction:AccumulatorBlocking func=conv_conv hash=0x0ef1ef6c7163f9a9 delta=-9658 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3}
-TileReduction:AccumulatorBlocking func=conv_conv hash=0x2d49e11a69c42e48 delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3}
-TileReduction:AccumulatorBlocking func=conv_conv hash=0x38fffaad358200ba delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3}
-TileReduction:AccumulatorBlocking func=conv_conv hash=0x7ce2c139567b79e4 delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3}
-TileReduction:AccumulatorBlocking func=conv_conv hash=0xba18c6c4d28fe49a delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3}
-TileReduction:arm_sme2_streaming func=conv_conv hash=0xc3d5e36765145030 delta=-3.15e+04 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3}
+FuseSubgraph func=conv_relu hash=0x46863a3140e48009 delta=-5.259e+04 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3}
+FuseSubgraph func=conv_relu hash=0x5ada46146157686d delta=-5.259e+04 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3}
+PlaceFunc:GroupMerge func=conv_conv hash=0x072609ff8ed5514f delta=-4.208e+04 {at=1 fuse=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3}
+StageOperand:EdgeOperand func=conv_bias_im hash=0xafd96cd628738797 delta=-1.564 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1}
+StageOperand:RVarSlice func=conv_input_im hash=0xe125fe45bb36a5bb delta=-119.6 {fuse=3 inline=3 par=3 root=2 specialize=1 vec=3 wrap_edge=1}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x13b4e83cb6dc5359 delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x20632b1309c436c1 delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x26c348688c5b092d delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=7 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0x98b6d89ac5219e1d delta=-6.225e+04 {at=1 bound=3 fuse=2 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=10 vec=3}
+TileReduction:AccumulatorBlocking func=conv_conv hash=0xf0b3ee6e2276f37a delta=-9658 {fuse=5 inline=3 par=3 root=2 specialize=1 unroll=7 vec=3}
+TileReduction:arm_sme2_streaming func=conv_conv hash=0xc09199906b2b758f delta=-3.15e+04 {fuse=3 inline=3 par=3 root=2 sdir0=1 sme_streaming=1 specialize=1 vec=3}
 synthetic_bottlenecks=[3,4]
 == cegar_registry_raw(roofline_winner) moves=12 ==
-PlaceFunc:LcaLadderStep func=conv_conv hash=0x2263c4b0f18463a9 delta=-6.291e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
-PlaceFunc:LcaLadderStep func=conv_conv hash=0x61a971d339263940 delta=-6.291e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
-PlaceFunc:LcaLadderStep func=conv_conv hash=0xfb00f71810c37de2 delta=-6.291e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
-TuneExecution:NeverPartition func=conv_conv hash=0x24914a24fa1a1f3b delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
-TuneExecution:PolymorphicEnvelope func=conv_relu hash=0xf740671eb86b6958 delta=-5.505e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_conv hash=0x0080495602505e26 delta=-4.194e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_conv hash=0x2436d0a337bb89dc delta=-4.194e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_conv hash=0x3bacc7af043c6eb2 delta=-4.194e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_relu hash=0x2c15a783f6852e08 delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_relu hash=0x445e2272f34a2be9 delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=conv_relu hash=0x67961db033a2cde3 delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
-TuneLoops:UtilizationAndTail func=conv_relu hash=0x2ac80b5a1dd28870 delta=-2.621e+04 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=conv_conv hash=0x0635e37310e137c1 delta=-6.291e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=conv_conv hash=0x767fad9e8d66d9af delta=-6.291e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+PlaceFunc:LcaLadderStep func=conv_conv hash=0x7698f1894b7f88d2 delta=-6.291e+04 {at=1 hoist=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+TuneExecution:NeverPartition func=conv_conv hash=0x5f60efcb9e8d1874 delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+TuneExecution:PolymorphicEnvelope func=conv_relu hash=0x89f1b3db0aac4518 delta=-5.505e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=2 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=conv_conv hash=0x43cb1e6e416a6351 delta=-4.194e+04 {at=1 inline=3 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=conv_conv hash=0x66bf4de76fb117c5 delta=-4.194e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=conv_conv hash=0x7cd0daf355ecf46b delta=-4.194e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=conv_relu hash=0xb92c9fc6c646faaa delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=conv_relu hash=0xbb2eb340396f9690 delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 unroll=1 vec=3 wrap_edge=1}
+TuneLoops:TileAndUnroll func=conv_relu hash=0xc83afa10955f7127 delta=-2.097e+04 {at=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1}
+TuneLoops:UtilizationAndTail func=conv_relu hash=0xbab8e4d3f39df63f delta=-2.621e+04 {at=1 fuse=1 inline=3 mem_Stack=1 par=1 root=1 specialize=1 vec=3 wrap_edge=1}

@@ -18,36 +18,6 @@ namespace ProfileGuided {
 
 namespace {
 
-bool is_well_formed_legacy_guard(const ParamGuardSpec &pg) {
-    if (pg.param_name.empty()) {
-        return false;
-    }
-    switch (pg.kind) {
-    case ParamGuardKind::ScalarEq:
-        return true;
-    case ParamGuardKind::BufferModulus:
-        return pg.dim_index >= 0 && pg.value >= 2;
-    case ParamGuardKind::BufferDimEq:
-    case ParamGuardKind::BufferStrideEq:
-        return pg.dim_index >= 0;
-    }
-    return false;
-}
-
-GuardAtom convert_param_guard_to_atom(const ParamGuardSpec &pg) {
-    switch (pg.kind) {
-    case ParamGuardKind::ScalarEq:
-        return GuardAtom{GuardKind::ScalarEq, pg.param_name, 0, 0, pg.value, false};
-    case ParamGuardKind::BufferDimEq:
-        return GuardAtom{GuardKind::DimEq, pg.param_name, pg.dim_index, pg.min_val, pg.value, false};
-    case ParamGuardKind::BufferStrideEq:
-        return GuardAtom{GuardKind::StrideEq, pg.param_name, pg.dim_index, 0, pg.value, false};
-    case ParamGuardKind::BufferModulus:
-        return GuardAtom{GuardKind::DimModulus, pg.param_name, pg.dim_index, 0, pg.value, false};
-    }
-    return GuardAtom{};
-}
-
 // Attaches semantics-preserving parity specializations (`min % P == 0 && extent % P == 0`)
 // onto output Funcs whose subgraph contains modular phase branching (e.g. Bayer `x % 2, y % 2`
 // demosaicing), enabling `SimplifySpecializations` to fold phase predicates on the fast path
@@ -82,15 +52,124 @@ void synthesize_phase_parity_specializations(ScheduleTree &tree,
                 continue;
             }
             bool already = false;
-            for (const DimSpecializationSpec &ds : fs.specializations) {
-                if (ds.dim_index == static_cast<int>(d)) {
-                    already = true;
-                    break;
+            for (const StageSpecialization &ss : fs.stage_specializations) {
+                if (ss.stage_index == 0 && !ss.stage_override.has_value()) {
+                    for (const GuardAtom &ga : ss.guards) {
+                        if (ga.param_name.empty() && ga.dim_index == static_cast<int>(d)) {
+                            already = true;
+                            break;
+                        }
+                    }
                 }
             }
             if (!already) {
-                fs.specializations.push_back(DimSpecializationSpec{static_cast<int>(d), 0, 0, p});
+                fs.add_baseline_guard(
+                    GuardAtom::output_dim_modulus(static_cast<int>(d), p, /*check_min=*/true));
             }
+        }
+    }
+}
+
+void synthesize_interface_param_guards(ScheduleTree &tree,
+                                       const FuncGraphInfo &dag,
+                                       const GrammarConfig &gtune) {
+    if (dag.subgraphs.size() > 2) {
+        return;
+    }
+
+    const std::set<std::string> &hot_scalar_params = dag.structural_scalar_params;
+    const std::set<std::pair<std::string, int>> &hot_buffer_dims = dag.structural_buffer_dims;
+
+    std::vector<GuardAtom> shared_param_guards;
+    const size_t max_param_guards = static_cast<size_t>((std::max)(0, gtune.max_param_guards));
+
+    for (const Argument &arg : dag.inferred_args) {
+        if (shared_param_guards.size() >= max_param_guards) {
+            break;
+        }
+        if (!arg.is_buffer()) {
+            if (!gtune.specialize_estimate_equality) {
+                continue;
+            }
+            if (hot_scalar_params.count(arg.name) > 0) {
+                if (arg.argument_estimates.scalar_estimate.defined()) {
+                    if (auto sv = as_const_int(simplify(arg.argument_estimates.scalar_estimate))) {
+                        if (*sv >= 1 && *sv <= 128) {
+                            shared_param_guards.push_back(
+                                GuardAtom{GuardKind::ScalarEq, arg.name, 0, 0, *sv, false});
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (auto bit = dag.estimated_int_scalar_bounds.find(arg.name);
+                bit != dag.estimated_int_scalar_bounds.end() &&
+                (!arg.type.is_uint() || bit->second >= 0)) {
+                shared_param_guards.push_back(
+                    GuardAtom{GuardKind::ScalarLe, arg.name, 0, 0, bit->second, false});
+            }
+            continue;
+        }
+
+        const auto &b_ests = arg.argument_estimates.buffer_estimates;
+        // Size-generalizing divisibility guards (`extent % 16 == 0`) are always eligible for
+        // structural buffer dims. Exact estimate-equality guards (`extent <= 16`) and their
+        // coupled `stride_1 == 1` guard are opt-in via `specialize_estimate_equality`.
+        bool dim0_unit_guarded = false;
+        for (size_t d = 0; d < b_ests.size() && shared_param_guards.size() < max_param_guards; ++d) {
+            auto bm = b_ests[d].min.defined() ? as_const_int(simplify(b_ests[d].min)) : std::optional<int64_t>(0);
+            auto be = b_ests[d].extent.defined() ? as_const_int(simplify(b_ests[d].extent)) : std::nullopt;
+            if (!bm || !be || *be < 1) {
+                continue;
+            }
+            // Guard the size-generalizing unit-multiplier fast path (`dim(0).extent == 1` +
+            // `stride_1 == 1`) whenever `dim(0).extent` is a hot divisor/channel-multiplier,
+            // collapsing `d / CM -> d` for all input shapes; general small-extent equality guards
+            // remain opt-in via `specialize_estimate_equality`.
+            const bool is_unit_dim0_divisor =
+                (gtune.specialize_unit_dim0_divisor && d == 0 && *be == 1 && b_ests.size() >= 2 &&
+                 hot_buffer_dims.count({arg.name, 0}) > 0);
+            const bool is_hot_small =
+                is_unit_dim0_divisor ||
+                (gtune.specialize_estimate_equality && *be <= 16 &&
+                 hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0);
+            if (is_hot_small) {
+                // When `dim(0).extent` is a small channel-multiplier divisor (`<= 2`), guard the
+                // unit-multiplier fast path (`extent == 1`) that collapses `d / CM -> d` and `stride_1 == 1`.
+                const int64_t target_ext = (d == 0 && *be <= 2 && b_ests.size() == 4) ? int64_t{1} : *be;
+                shared_param_guards.push_back(GuardAtom{
+                    GuardKind::DimEq, arg.name, static_cast<int>(d), *bm, target_ext, false});
+                if (d == 0 && target_ext == 1) {
+                    dim0_unit_guarded = true;
+                }
+            } else if (hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0 &&
+                       *be >= 16 && (*be % 16) == 0) {
+                shared_param_guards.push_back(GuardAtom{
+                    GuardKind::DimModulus, arg.name, static_cast<int>(d), 0, 16, false});
+            }
+        }
+        if (dim0_unit_guarded && b_ests.size() >= 2 &&
+            shared_param_guards.size() < max_param_guards) {
+            shared_param_guards.push_back(
+                GuardAtom{GuardKind::StrideEq, arg.name, 1, 0, 1, false});
+        }
+    }
+
+    if (shared_param_guards.empty()) {
+        return;
+    }
+
+    // Attach conjunctive parameter guards onto single-output root stage when codegen budget is light
+    // (<= 2 subgraphs) so `Simplify` folds constants across the entire fused nest in one IfThenElse.
+    for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
+        FuncScheduleSpec &fs = tree.funcs[i];
+        const FuncNode &fn = dag.nodes[i];
+        if (!fn.is_output || fn.is_extern || fn.has_user_specializations ||
+            !fs.compute_with_func.empty()) {
+            continue;
+        }
+        for (const GuardAtom &ga : shared_param_guards) {
+            fs.add_baseline_guard(ga);
         }
     }
 }
@@ -216,92 +295,7 @@ void synthesize_fast_path_guards(ScheduleTree &tree,
     }
 
     synthesize_phase_parity_specializations(tree, dag, gtune);
-
-    const std::set<std::string> &hot_scalar_params = dag.structural_scalar_params;
-    const std::set<std::pair<std::string, int>> &hot_buffer_dims = dag.structural_buffer_dims;
-
-    std::vector<ParamGuardSpec> shared_param_guards;
-    const size_t max_param_guards = static_cast<size_t>((std::max)(0, gtune.max_param_guards));
-
-    for (const Argument &arg : dag.inferred_args) {
-        if (shared_param_guards.size() >= max_param_guards) {
-            break;
-        }
-        if (!arg.is_buffer()) {
-            if (!gtune.specialize_estimate_equality || !hot_scalar_params.count(arg.name) ||
-                !arg.argument_estimates.scalar_estimate.defined()) {
-                continue;
-            }
-            if (auto sv = as_const_int(simplify(arg.argument_estimates.scalar_estimate))) {
-                if (*sv >= 1 && *sv <= 128) {
-                    shared_param_guards.push_back(
-                        ParamGuardSpec{ParamGuardKind::ScalarEq, arg.name, 0, 0, *sv});
-                }
-            }
-            continue;
-        }
-
-        const auto &b_ests = arg.argument_estimates.buffer_estimates;
-        // Size-generalizing divisibility guards (`extent % 16 == 0`) are always eligible for
-        // structural buffer dims. Exact estimate-equality guards (`extent <= 16`) and their
-        // coupled `stride_1 == 1` guard are opt-in via `specialize_estimate_equality`.
-        bool dim0_unit_guarded = false;
-        for (size_t d = 0; d < b_ests.size() && shared_param_guards.size() < max_param_guards; ++d) {
-            auto bm = b_ests[d].min.defined() ? as_const_int(simplify(b_ests[d].min)) : std::optional<int64_t>(0);
-            auto be = b_ests[d].extent.defined() ? as_const_int(simplify(b_ests[d].extent)) : std::nullopt;
-            if (!bm || !be || *be < 1) {
-                continue;
-            }
-            // Guard the size-generalizing unit-multiplier fast path (`dim(0).extent == 1` +
-            // `stride_1 == 1`) whenever `dim(0).extent` is a hot divisor/channel-multiplier,
-            // collapsing `d / CM -> d` for all input shapes; general small-extent equality guards
-            // remain opt-in via `specialize_estimate_equality`.
-            const bool is_unit_dim0_divisor =
-                (gtune.specialize_unit_dim0_divisor && d == 0 && *be == 1 && b_ests.size() >= 2 &&
-                 hot_buffer_dims.count({arg.name, 0}) > 0);
-            const bool is_hot_small =
-                is_unit_dim0_divisor ||
-                (gtune.specialize_estimate_equality && *be <= 16 &&
-                 hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0);
-            if (is_hot_small) {
-                // When `dim(0).extent` is a small channel-multiplier divisor (`<= 2`), guard the
-                // unit-multiplier fast path (`extent == 1`) that collapses `d / CM -> d` and `stride_1 == 1`.
-                const int64_t target_ext = (d == 0 && *be <= 2 && b_ests.size() == 4) ? int64_t{1} : *be;
-                shared_param_guards.push_back(ParamGuardSpec{
-                    ParamGuardKind::BufferDimEq, arg.name, static_cast<int>(d), *bm, target_ext});
-                if (d == 0 && target_ext == 1) {
-                    dim0_unit_guarded = true;
-                }
-            } else if (hot_buffer_dims.count({arg.name, static_cast<int>(d)}) > 0 &&
-                       *be >= 16 && (*be % 16) == 0) {
-                shared_param_guards.push_back(ParamGuardSpec{
-                    ParamGuardKind::BufferModulus, arg.name, static_cast<int>(d), 0, 16});
-            }
-        }
-        if (dim0_unit_guarded && b_ests.size() >= 2 &&
-            shared_param_guards.size() < max_param_guards) {
-            shared_param_guards.push_back(
-                ParamGuardSpec{ParamGuardKind::BufferStrideEq, arg.name, 1, 0, 1});
-        }
-    }
-
-    if (shared_param_guards.empty()) {
-        return;
-    }
-
-    // Attach conjunctive parameter guards onto single-output root stage when codegen budget is light
-    // (<= 2 subgraphs) so `Simplify` folds constants across the entire fused nest in one IfThenElse.
-    if (dag.subgraphs.size() <= 2) {
-        for (size_t i = 0; i < tree.funcs.size() && i < dag.nodes.size(); ++i) {
-            FuncScheduleSpec &fs = tree.funcs[i];
-            const FuncNode &fn = dag.nodes[i];
-            if (!fn.is_output || fn.is_extern || fn.has_user_specializations ||
-                !fs.compute_with_func.empty()) {
-                continue;
-            }
-            fs.param_guards = shared_param_guards;
-        }
-    }
+    synthesize_interface_param_guards(tree, dag, gtune);
 }
 
 namespace {
@@ -454,36 +448,28 @@ bool try_gate_stage_outer_parallel_split(StageScheduleSpec &st0,
     return false;
 }
 
-std::vector<GuardAtom> collect_valid_legacy_atoms(
+bool has_stage_override_specializations(const FuncScheduleSpec &spec) {
+    return std::any_of(spec.stage_specializations.begin(), spec.stage_specializations.end(),
+                       [](const StageSpecialization &ss) { return ss.stage_override.has_value(); });
+}
+
+std::vector<GuardAtom> collect_valid_baseline_atoms(
     const FuncScheduleSpec &spec,
     const FuncNode &node,
     const std::map<std::string, Parameter> &param_by_name) {
-    std::vector<GuardAtom> raw;
-    for (const ParamGuardSpec &pg : spec.param_guards) {
-        if (is_well_formed_legacy_guard(pg)) {
-            raw.push_back(convert_param_guard_to_atom(pg));
-        }
-    }
-    for (const DimSpecializationSpec &ds : spec.specializations) {
-        if (ds.dim_index < 0) {
-            continue;
-        }
-        if (ds.modulus_val >= 2) {
-            raw.push_back(
-                GuardAtom{GuardKind::DimModulus, "", ds.dim_index, ds.min_val, ds.modulus_val, true});
-        } else if (ds.extent_val > 0) {
-            raw.push_back(
-                GuardAtom{GuardKind::DimEq, "", ds.dim_index, ds.min_val, ds.extent_val, false});
-        }
-    }
-    if (raw.empty() || !node.func.get_contents().defined()) {
+    if (!node.func.get_contents().defined()) {
         return {};
     }
     const std::vector<OutputImageParam> out_bufs = Func(node.func).output_buffers();
     std::vector<GuardAtom> valid;
-    for (const GuardAtom &a : raw) {
-        if (evaluate_single_guard_atom(a, param_by_name, out_bufs, /*has_override=*/false).defined()) {
-            valid.push_back(a);
+    for (const StageSpecialization &ss : spec.stage_specializations) {
+        if (ss.stage_index != 0 || ss.stage_override.has_value()) {
+            continue;
+        }
+        for (const GuardAtom &a : ss.guards) {
+            if (evaluate_single_guard_atom(a, param_by_name, out_bufs, /*has_override=*/false).defined()) {
+                valid.push_back(a);
+            }
         }
     }
     return valid;
@@ -953,7 +939,7 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
         if (!node.is_output || node.is_extern || node.has_user_specializations ||
             fs.placement != PlacementKind::ComputeRoot || fs.has_lock(ScheduleLock::Stages) ||
             !fs.compute_with_func.empty() || compute_with_targets.count(fs.func_name) > 0 ||
-            !fs.stage_specializations.empty() || node.func.output_buffers().empty()) {
+            has_stage_override_specializations(fs) || node.func.output_buffers().empty()) {
             continue;
         }
         StageScheduleSpec *st0 = find_pure_stage_spec(fs);
@@ -968,8 +954,8 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
         const bool has_dim0_vec =
             find_dim0_vector_split(*st0, node, &vec_sp_idx, &shift_sp_idx, &vec_lanes, &req_dim0);
 
-        const std::vector<GuardAtom> legacy_atoms =
-            collect_valid_legacy_atoms(fs, node, param_by_name);
+        const std::vector<GuardAtom> baseline_atoms =
+            collect_valid_baseline_atoms(fs, node, param_by_name);
 
         // Case A: Unconstrained 3D `W x H x C` (`C` in `{2, 3, 4}`) planar vs. interleaved HWC.
         const Parameter &out_param = node.func.output_buffers()[0];
@@ -1021,9 +1007,10 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
             normalize_stage_tails_for_envelope(
                 *st0, node, shift_sp_idx, /*is_fast_path=*/false, nullptr);
 
+            fs.clear_baseline_guards();
             StageSpecialization planar_spec;
             planar_spec.stage_index = 0;
-            planar_spec.guards = legacy_atoms;
+            planar_spec.guards = baseline_atoms;
             planar_spec.guards.push_back(GuardAtom{GuardKind::StrideEq, "", 0, 0, 1});
             for (const std::string &in_name : unconstrained_3d_inputs) {
                 planar_spec.guards.push_back(GuardAtom{GuardKind::StrideEq, in_name, 0, 0, 1});
@@ -1044,7 +1031,7 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
                     unconstrained_3d_inputs.begin(), unconstrained_3d_inputs.end());
                 StageSpecialization hwc_spec;
                 hwc_spec.stage_index = 0;
-                for (const GuardAtom &la : legacy_atoms) {
+                for (const GuardAtom &la : baseline_atoms) {
                     if (la.kind == GuardKind::StrideEq &&
                         (la.param_name.empty() || hwc_in_set.count(la.param_name) > 0)) {
                         continue;
@@ -1068,9 +1055,6 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
                 hwc_spec.stage_override = std::move(*hwc_stage);
                 fs.stage_specializations.push_back(std::move(hwc_spec));
             }
-
-            fs.param_guards.clear();
-            fs.specializations.clear();
             continue;
         }
 
@@ -1085,9 +1069,10 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
             normalize_stage_tails_for_envelope(
                 *st0, node, shift_sp_idx, /*is_fast_path=*/false, nullptr);
 
+            fs.clear_baseline_guards();
             StageSpecialization width_spec;
             width_spec.stage_index = 0;
-            width_spec.guards = legacy_atoms;
+            width_spec.guards = baseline_atoms;
             for (const auto &[d, min_ext] : req_fast_ext) {
                 if (min_ext >= 2) {
                     width_spec.guards.push_back(GuardAtom{GuardKind::DimAtLeast, "", d, 0, min_ext});
@@ -1095,8 +1080,6 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
             }
             width_spec.stage_override = std::move(fast_stage);
             fs.stage_specializations.push_back(std::move(width_spec));
-            fs.param_guards.clear();
-            fs.specializations.clear();
         }
     }
 }
@@ -1104,35 +1087,11 @@ void synthesize_polymorphic_envelope(ScheduleTree &tree,
 std::vector<StageSpecialization> collect_effective_stage_specializations(const FuncScheduleSpec &spec,
                                                                          bool is_output,
                                                                          bool is_extern) {
+    (void)is_output;
     if (is_extern || !spec.compute_with_func.empty() || spec.async_producer) {
         return {};
     }
-    std::vector<StageSpecialization> result = spec.stage_specializations;
-    if (is_output && (!spec.param_guards.empty() || !spec.specializations.empty())) {
-        StageSpecialization legacy;
-        legacy.stage_index = 0;
-        for (const ParamGuardSpec &pg : spec.param_guards) {
-            if (is_well_formed_legacy_guard(pg)) {
-                legacy.guards.push_back(convert_param_guard_to_atom(pg));
-            }
-        }
-        for (const DimSpecializationSpec &ds : spec.specializations) {
-            if (ds.dim_index < 0) {
-                continue;
-            }
-            if (ds.modulus_val >= 2) {
-                legacy.guards.push_back(
-                    GuardAtom{GuardKind::DimModulus, "", ds.dim_index, ds.min_val, ds.modulus_val, true});
-            } else if (ds.extent_val > 0) {
-                legacy.guards.push_back(
-                    GuardAtom{GuardKind::DimEq, "", ds.dim_index, ds.min_val, ds.extent_val, false});
-            }
-        }
-        if (!legacy.guards.empty()) {
-            result.push_back(std::move(legacy));
-        }
-    }
-    return result;
+    return spec.stage_specializations;
 }
 
 Expr evaluate_guard_atoms(const Pipeline &pipeline,
@@ -1150,20 +1109,29 @@ Expr evaluate_guard_atoms(const Pipeline &pipeline,
     std::map<std::string, Parameter> param_by_name;
     const bool needs_params = std::any_of(atoms.begin(), atoms.end(),
                                           [](const GuardAtom &a) { return !a.param_name.empty(); });
-    if (needs_params && pipeline.defined()) {
-        std::vector<Function> out_fns;
-        for (const Func &of : pipeline.outputs()) {
-            out_fns.push_back(of.function());
-        }
-        const std::vector<InferredArgument> inf_args = infer_arguments(Stmt(), out_fns);
-        for (const InferredArgument &ia : inf_args) {
-            if (ia.param.defined()) {
-                param_by_name.emplace(ia.arg.name, ia.param);
+    bool f_is_pipeline_output = true;
+    if (pipeline.defined()) {
+        const std::vector<Func> pipe_outs = pipeline.outputs();
+        f_is_pipeline_output = std::any_of(
+            pipe_outs.begin(), pipe_outs.end(),
+            [&](const Func &of) { return of.name() == f.name(); });
+        if (needs_params) {
+            std::vector<Function> out_fns;
+            out_fns.reserve(pipe_outs.size());
+            for (const Func &of : pipe_outs) {
+                out_fns.push_back(of.function());
+            }
+            const std::vector<InferredArgument> inf_args = infer_arguments(Stmt(), out_fns);
+            for (const InferredArgument &ia : inf_args) {
+                if (ia.param.defined()) {
+                    param_by_name.emplace(ia.arg.name, ia.param);
+                }
             }
         }
     }
 
-    const std::vector<OutputImageParam> out_bufs = f.output_buffers();
+    const std::vector<OutputImageParam> out_bufs =
+        f_is_pipeline_output ? f.output_buffers() : std::vector<OutputImageParam>{};
     Expr conj_cond;
     for (const GuardAtom &atom : atoms) {
         Expr c = evaluate_single_guard_atom(atom, param_by_name, out_bufs, has_override);

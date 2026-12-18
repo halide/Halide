@@ -28,25 +28,27 @@ ______________________________________________________________________
   (all 34 CPU and Metal schedules passing `.npy` numerical equivalence
   verification).
 - **Architecture**: Clean `Estimate → Propose → Synthesize → Constrain` layering
-  with dense `FuncId` + `FuncBitSet` `GraphWalk` combinators (`analysis/`),
-  declarative `ExecutionHierarchy` + `TransferEngineSpec` (`hardware/`),
-  canonical `RealizationTree` (`visit_realization_tree` overload-lambda visitor,
-  lazy `ScheduleQuery`, and unified `resolve_canonical_group_sinks` in
-  `schedule/`), single-source `CostAlgebra` (`StageCostTerms` in `estimates/`
-  alongside `ScheduleEstimate`, loop-name-free `Footprint`, and `Roofline`),
-  transactional `EditOp` scripts + $O(1)$-indexed `DecisionCursor` across 4
-  stratified decision trees (`proposals/` & `tactics/`: `Topology`, `Residency`,
-  `Mapping`, `Envelope`), `ExecutionHierarchy`-driven synthesis & 5-pass modular
-  `Legalize` (`synthesis/`), single-path `ScheduleExecutionLog`-driven
-  `schedule/Emitter`, polymorphic execution envelopes (`schedule/Guards`), and
-  pure `check_subgraph_capacities` + Phase 3 group-telemetry-fed
-  `SurrogateModel` (`search/`); see [`DESIGN.md`](DESIGN.md) and
-  [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
-- **Tests** (CTest label `profile_guided`): `test_units` (129 tests across
+  with dense `FuncId` + `FuncBitSet` `GraphWalk` combinators and scalar/buffer
+  `ArgumentEstimates` substitution (`analysis/`), declarative
+  `ExecutionHierarchy` + `TransferEngineSpec` (`hardware/`), canonical
+  `RealizationTree` (`visit_realization_tree` overload-lambda visitor, unified
+  sliding-ring `compute_footprints`, lazy `ScheduleQuery`, and first-class
+  `StagingSpec::wrapper_stages` + recursive $N$-hop `nested_stagings` in
+  `schedule/`), single-source `CostAlgebra` (`StageCostTerms` in `estimates/`),
+  unified `ScopeTilePlan` + multi-tile `MemoryType::Tile` MMA blocking +
+  `WholeConeFastTile` co-tiling across 4 stratified decision trees
+  (`proposals/`, `synthesis/`, `tactics/`), unified `StageSpecialization`
+  (`GuardAtom`) envelopes (`schedule/Guards`), shared
+  `prepare_schedule_for_measurement` across worker and `exec_hook` (`runner/`),
+  and pure `check_subgraph_capacities`
+  - name-free tier-traffic tie-breaking + group-telemetry-fed `SurrogateModel`
+    (`search/`); see [`DESIGN.md`](DESIGN.md) and
+    [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
+- **Tests** (CTest label `profile_guided`): `test_units` (137 tests across
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots: 70 snapshots on 5 fixed targets),
-  `test_schedule_roundtrip` (236 emitted `.schedule.h` headers, 0 invalid
+  `test_schedule_roundtrip` (240 emitted `.schedule.h` headers, 0 invalid
   candidates, lowering identically to the in-process schedule), `demo_rungen`,
   `roundtrip_rungen`, and the Python `test_py`.
 - **Windows**: all `profile_guided` tests build and pass with MSVC.
@@ -60,49 +62,51 @@ ______________________________________________________________________
 Speedup vs handwritten, full 17-app corpus, 25 s budget, generator interface
 facts off, 2-tuning average per app (`--tune-repeats 2`, `--repeats 4`,
 `--verify`). Apple M5 Max CPU and Metal columns reflect the unified
-`RealizationTree` / `CostAlgebra` / `ExecutionHierarchy` build; Ryzen 5950X CPU
-and RTX 3070 Ti CUDA columns are from `c9e494f6e`.
+`ScopeTilePlan` / `RealizationTree` / multi-tile `MatrixTile` / scalar-estimate
+build; Ryzen 5950X CPU and RTX 3070 Ti CUDA columns are from `c9e494f6e`.
 
 | App                        | M5 Max CPU | M5 Max Metal | Ryzen 5950X CPU | RTX 3070 Ti CUDA |
 | :------------------------- | ---------: | -----------: | --------------: | ---------------: |
-| `bgu`                      |      1.13x |        1.85x |           1.30x |            0.99x |
-| `bilateral_grid`           |      1.05x |        1.11x |           0.75x |            1.36x |
-| `camera_pipe`              |      0.91x |      0.28x\* |           0.65x |              —\* |
-| `compositing`              |      0.97x |        2.68x |           0.55x |            4.90x |
-| `conv_layer`               |      0.97x |        4.61x |           1.21x |            0.75x |
-| `cuda_mat_mul`             |          — |        1.05x |               — |            0.80x |
-| `depthwise_separable_conv` |      1.47x |        1.06x |           0.98x |            0.27x |
-| `harris`                   |      0.93x |        1.06x |           1.27x |            0.73x |
-| `hist`                     |      1.15x |        1.76x |           1.22x |            1.19x |
-| `iir_blur`                 |      1.45x |        6.97x |           1.10x |            1.54x |
-| `interpolate`              |      0.92x |        0.69x |           1.02x |            0.47x |
-| `lens_blur`                |      0.53x |        0.82x |           0.45x |            0.93x |
-| `local_laplacian`          |      0.99x |        1.26x |           1.06x |            0.72x |
-| `max_filter`               |      5.27x |        1.12x |           1.34x |            0.81x |
-| `nl_means`                 |      1.08x |        0.87x |           1.03x |            0.84x |
-| `simple_blur`              |      1.54x |            — |           1.19x |                — |
-| `stencil_chain`            |      1.09x |        0.89x |           1.04x |            0.43x |
-| `unsharp`                  |      0.99x |        1.08x |           0.98x |            0.87x |
-| **GeoMean**                | **1.148x** |   **1.283x** |      **0.968x** |       **0.873x** |
+| `bgu`                      |      1.12x |        1.92x |           1.30x |            0.99x |
+| `bilateral_grid`           |      1.03x |        1.20x |           0.75x |            1.36x |
+| `camera_pipe`              |      0.96x |      0.33x\* |           0.65x |              —\* |
+| `compositing`              |      0.95x |        3.27x |           0.55x |            4.90x |
+| `conv_layer`               |      0.98x |        5.27x |           1.21x |            0.75x |
+| `cuda_mat_mul`             |          — |        1.21x |               — |            0.80x |
+| `depthwise_separable_conv` |      1.39x |        0.69x |           0.98x |            0.27x |
+| `harris`                   |      1.01x |        0.97x |           1.27x |            0.73x |
+| `hist`                     |      1.10x |        1.85x |           1.22x |            1.19x |
+| `iir_blur`                 |      1.48x |        7.09x |           1.10x |            1.54x |
+| `interpolate`              |      0.95x |        0.60x |           1.02x |            0.47x |
+| `lens_blur`                |      0.53x |        0.89x |           0.45x |            0.93x |
+| `local_laplacian`          |      0.96x |        1.25x |           1.06x |            0.72x |
+| `max_filter`               |      5.71x |        1.12x |           1.34x |            0.81x |
+| `nl_means`                 |      1.09x |        0.83x |           1.03x |            0.84x |
+| `simple_blur`              |      1.56x |            — |           1.19x |                — |
+| `stencil_chain`            |      1.10x |        0.78x |           1.04x |            0.43x |
+| `unsharp`                  |      0.97x |        1.07x |           0.98x |            0.87x |
+| **GeoMean**                | **1.156x** |   **1.285x** |      **0.968x** |       **0.873x** |
 
 \*With `interface_facts=off`, handwritten `camera_pipe` GPU fails at runtime on
 RTX 3070 Ti CUDA (`CUDA_ERROR_INVALID_VALUE` in `cuLaunchKernel`) and produces
 corrupted output on Metal (`max_abs=255` vs CPU reference), while PGAS completes
 cleanly and matches CPU ground truth (`max_abs=0` on Metal).
 
-On M5 Max CPU, the 2-tuning GeoMean is **`1.148x`** (per-tuning `1.149x` and
-`1.147x`, best-of-2 **`1.163x`**, 10/17 best-of-2 win/tie, 16/17 `>= 0.91x`,
-17/17 `verify ok`). On M5 Max Metal, the 2-tuning GeoMean is **`1.283x`**
-(per-tuning `1.282x` and `1.284x`, best-of-2 **`1.316x`**, **12/17 win/tie**,
-17/17 `verify ok`), lifting `depthwise_separable_conv` (`0.67x → 1.06x`),
-`harris` (`0.94x → 1.06x`), `bgu` (`1.77x → 1.85x`), and `bilateral_grid`
-(`1.04x → 1.11x`) with kernel-wide `FuseGPUThreadLoops` threadgroup caps across
-3D stages and `.in()` wrappers (`<= 1,024` threads). The handwritten
-`max_filter` CPU schedule is slow on the M5 Max (`73.5 ms` vs `13.7 ms` for
-PGAS), and the handwritten GPU schedules are tuned for CUDA, so the Metal
-GeoMean is not comparable with CUDA's. Run-to-run tuning moves per-app Ryzen
-results by up to 1.6x (`conv_layer`, `harris`). Roofline targets per app
-(`min(2x handwritten, 85% of the DRAM roofline)`) come from
+On M5 Max CPU, the 2-tuning GeoMean is **`1.156x`** (per-tuning `1.155x` and
+`1.157x`, best-of-2 **`1.173x`**, **12/17** best-of-2 win/tie, **16/17
+`>= 0.95x`**, 17/17 `verify ok`), with `lens_blur` CPU speeding up `1.76x`
+(`3.75 ms → 2.15 ms`, `0.53x` vs `1.14 ms` handwritten) via float + integer
+scalar `Param` and buffer-extent estimate substitution in `Analyzer`/`Dataflow`,
+and `max_filter` reaching `5.71x` (`12.97 ms` vs `74.06 ms` handwritten). On M5
+Max Metal, the 2-tuning GeoMean is **`1.285x`** (best-of-2 **`1.305x`**, 17/17
+`verify ok`), with multi-tile `MemoryType::Tile` `simdgroup_matrix` +
+`GPUShared` panel blocking lifting `cuda_mat_mul` from `1.05x` to `1.21x`
+(`1.31x` best-of-2), `conv_layer` reaching `5.27x` (`1.616 ms`), `compositing`
+`3.27x`, `bgu` `1.92x`, `hist` `1.85x`, `iir_blur` `7.09x`, `lens_blur` `0.89x`,
+and `camera_pipe` `0.497 ms` (`0.33x`). Handwritten GPU schedules are tuned for
+CUDA, so the Metal GeoMean is not comparable with CUDA's. Run-to-run tuning
+moves per-app Ryzen results by up to 1.6x (`conv_layer`, `harris`). Roofline
+targets per app (`min(2x handwritten, 85% of the DRAM roofline)`) come from
 `scripts/ceilings.py`; `simple_blur` and `unsharp` handwritten schedules already
 run at the DRAM roofline.
 
@@ -146,13 +150,13 @@ multi-contraction DAGs:
 Apple M5 Max ResNet-50 results (`--budget-sec 25`, `--repeats 4`, `--verify`
 passing against CPU manual reference):
 
-| Target           | Initial PGAS | Current PGAS | PyTorch (Accelerate/MPS) | Manual / Other Autoschedulers                                        | Verify (`max_abs`) |
-| :--------------- | -----------: | -----------: | -----------------------: | :------------------------------------------------------------------- | :----------------- |
-| **M5 Max CPU**   |     57.61 ms | **12.33 ms** |                 12.09 ms | Manual `120.6 ms` (**9.73x**), Mullapudi `36.8 ms`, Li2018 `44.9 ms` | `ok` (`1.28e-09`)  |
-| **M5 Max Metal** |      5.10 ms |  **3.17 ms** |                  2.51 ms | Li2018 `13.71 ms` (**4.31x**), Anderson2021 timeout                  | `ok` (`1.51e-09`)  |
+| Target           | Initial PGAS | Current PGAS | PyTorch (Accelerate/MPS) | Manual / Other Autoschedulers                                         | Verify (`max_abs`) |
+| :--------------- | -----------: | -----------: | -----------------------: | :-------------------------------------------------------------------- | :----------------- |
+| **M5 Max CPU**   |     57.61 ms | **11.98 ms** |                 12.09 ms | Manual `120.7 ms` (**10.07x**), Mullapudi `36.8 ms`, Li2018 `44.9 ms` | `ok` (`1.28e-09`)  |
+| **M5 Max Metal** |      5.10 ms |  **3.13 ms** |                  2.51 ms | Li2018 `13.71 ms` (**4.38x**), Anderson2021 timeout                   | `ok` (`6.98e-10`)  |
 
-All 9/9 `ctest -L profile_guided` suites pass (129/129 unit tests, 70/70
-refreshed goldens, 236/236 round-trip headers), and all 17 CPU and 17 Metal
+All 9/9 `ctest -L profile_guided` suites pass (137/137 unit tests, 70/70
+refreshed goldens, 240/240 round-trip headers), and all 17 CPU and 17 Metal
 corpus apps pass numerical `.npy` verification.
 
 ### 1.3 Largest remaining gaps
@@ -204,11 +208,11 @@ corpus apps pass numerical `.npy` verification.
   kernels (`camera_pipe` handwritten GPU produces corrupted output with
   `interface_facts=off` while PGAS matches CPU ground truth).
 
-Next tactical extensions: propagate estimated scalar parameter bounds into
-unbounded `repeat_edge` wrappers so `lens_blur` octaves 1–2 can join the
-`(z, c)` slice-hoisted pyramid group; a multi-sink strip-height sweep (`tile_y`
-16..48) for `camera_pipe` / `harris` CPU; and 2×2 / 2×4 `MemoryType::Tile`
-accumulator blocking for large GEMM and `conv_layer`.
+Next tactical extensions: full pyramid `(z, c)` slice hoisting across all
+`lens_blur` octaves on CPU; deeper multi-hop `.in().in()` `GPUShared → Register`
+coverage across long 32-stage GPU stencil chains (`stencil_chain`); and Windows
+x86-64 / RTX 3070 Ti CUDA benchmark refreshes with `ScopeTilePlan` and `2×2`
+CUDA WMMA blocking.
 
 ______________________________________________________________________
 
@@ -218,45 +222,44 @@ Grouped by theme; each item changes candidates or schedules unless marked [BP].
 Make cost inputs consistent before unifying formulas.
 
 **Cost model**: `CostAlgebra` (`StageCostTerms`) and `HardwareModel::costs` now
-unify `Fusion`, `RecomputeOrStore`, `Roofline`, `Estimates`, and
-`SurrogateModel` while keeping `structural_dram_bw_bytes_per_ns` decoupled from
-probed `dram_bw_bytes_per_ns` (`local_laplacian` / `hist` invariant). The Pruner
-charges an inlined Func's loads at `sustained_alu_ops_per_ns` while realized
-Funcs charge reads on tier/DRAM bandwidth (charging L1 reads on realized Funcs
-too regressed `stencil_chain` 1.8x).
+unify `Fusion`, `RecomputeOrStore`, `Roofline`, `Estimates`, `Pruner` on-chip
+traffic tie-breaking, and `SurrogateModel` while keeping
+`structural_dram_bw_bytes_per_ns` decoupled from probed `dram_bw_bytes_per_ns`
+(`local_laplacian` / `hist` invariant). The Pruner charges an inlined Func's
+loads at `sustained_alu_ops_per_ns` while realized Funcs charge reads on
+tier/DRAM bandwidth (charging L1 reads on realized Funcs too regressed
+`stencil_chain` 1.8x).
 
-**Footprint simulators**: `RealizationTree` / `ScheduleQuery` unifies
-`group_sinks` and `root_host_indices`, and `Footprint` + `Capacity` now resolve
-all loop provenance via `SimulatedLoop::origin_dim_mask` (zero loop-name string
-matching). `Footprint::compute_subgraph_footprints` still propagates sliding
-ring / warmup multipliers separately alongside `schedule/Simulation` — keep
-shadow parity checks when merging the remaining sliding-ring math.
+**Footprint simulators**: `RealizationTree`
+(`RealizationTree::compute_footprints` and `ScheduleQuery::subgraph_footprints`)
+now owns sliding-ring auto-folding, warmup halos, channel-hoisting recompute,
+`group_sinks`, and `origin_dim_mask` loop provenance in a single canonical
+implementation (`Footprint.cpp` delegates directly to `RealizationTree`), while
+also materializing `StagingSpec::wrapper_stages` thread shapes and recursive
+$N$-hop `nested_stagings` tiers.
 
-**Search & surrogate**: Phase 3 subgraph screening and `GroupEvaluator` now feed
+**Search & surrogate**: Phase 3 subgraph screening and `GroupEvaluator` feed
 per-group `(StageCostTerms, wall_time_ns)` observations into `SurrogateModel`
-(activating `MaternGP4D` in Round 0). Remaining minor gaps: a memoized GPU group
-hit adds launch cost that a miss does not; Phase 2 and Phase 4 pick vector lanes
-from different output types.
+(activating `MaternGP4D` in Round 0), and `merge_tactical_groups` reserves
+confirmation headroom so measured `GroupEvaluator` winners are always confirmed
+on the full pipeline. Remaining minor gaps: a memoized GPU group hit adds launch
+cost that a miss does not; Phase 2 and Phase 4 pick vector lanes from different
+output types.
 
-**Roofline ties**: `search/Pruner` now breaks exact GPU Roofline ties by
-warp-width X coalescing (`tile_x >= warp_width`) and threadgroup occupancy
-before falling back to `structural_hash`, but CPU ties still fall back directly
-to `structural_hash`, which mixes Func names so uniquified names (`f$1`) make
-the tie order depend on what else the process created. Equal-roofline CPU
-candidates can differ several-fold in measured time: breaking ties by generation
-order instead regressed `depthwise_separable_conv` CPU 3.3x (reproduced across
-runs). A name-free CPU tie order needs a cost signal that separates those
-candidates first (e.g. recompute of overlapping stencil windows at finer
-`compute_at` levels).
+**Roofline ties**: Closed — `search/Pruner` now breaks exact Roofline ties by
+GPU warp-width coalescing/occupancy, quantized physical on-chip L1/L2/scalar
+traffic (`onchip_traffic_ns` from `StageCostTerms`), and a 100% name-free
+topological/ordinal schedule hash (`compute_name_free_schedule_hash`) invariant
+to Halide `$N` function/variable auto-naming.
 
-**Runner**: the `exec_hook` path compiles a different program (no RoundUp
-promotion or specialization stripping, target from the environment); in-process
-and worker input-bounds retries differ; on macOS the `memory_limit` footprint
-check runs inside timed loops. \[BP\]: profiler cleanup race, redundant
-isolation work, a unit test for the in-process `budget_skipped` path (the
-remote-hook path has one), Linux CI for the process code and Windows CI for the
-`profile_guided` tests, and alternating which PGAS variant `eval_apps.py` tunes
-first.
+**Runner**: `prepare_schedule_for_measurement` (`RoundUp` promotion +
+specialization stripping) and `resolve_measurement_target` are now unified
+across `Runner` and `RemoteHook` (`exec_hook`). Remaining items: in-process and
+worker input-bounds retries differ; on macOS the `memory_limit` footprint check
+runs inside timed loops. \[BP\]: profiler cleanup race, redundant isolation
+work, a unit test for the in-process `budget_skipped` path (the remote-hook path
+has one), Linux CI for the process code and Windows CI for the `profile_guided`
+tests, and alternating which PGAS variant `eval_apps.py` tunes first.
 
 ______________________________________________________________________
 

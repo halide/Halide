@@ -4,13 +4,15 @@
 
 #include "Config.h"
 #include "analysis/ProxyTrace.h"
-#include "search/Pruner.h"
+#include "hardware/Model.h"
 #include "schedule/Emitter.h"
 #include "schedule/Staging.h"
+#include "search/Pruner.h"
 #include "search/Search.h"
 #include "synthesis/Candidates.h"
 #include "synthesis/Legalize.h"
 #include "synthesis/Synthesis.h"
+#include "synthesis/TensorTiler.h"
 #include "synthesis/Tiling.h"
 
 namespace {
@@ -403,7 +405,7 @@ PGAS_TEST(bounded_depthwise_pointwise_gpu_contraction) {
 }
 
 // Symbolic 4-channel `mux` output: inner `.unroll(ci)` + preserved 1-scanline
-// `ComputeAt(pg_yi)` `Stack` fusion + pure `mux` input table inlining + `DimSpecializationSpec::modulus_val`.
+// `ComputeAt(pg_yi)` `Stack` fusion + pure `mux` input table inlining + `GuardAtom::output_dim_modulus`.
 PGAS_TEST(symbolic_mux_output_unroll_and_scanline_fusion) {
     Target host_t = get_host_target();
     HardwareProfile cpu_hw = HardwareProfile::probe_for_target(host_t, /*allow_host_probe=*/true);
@@ -460,7 +462,7 @@ PGAS_TEST(symbolic_mux_output_unroll_and_scanline_fusion) {
             rs->compute_at_var.find("pg_yi") == 0) {
             saw_unrolled_c_inlined_tbl_and_yi_stack = true;
             ScheduleTree mod_cand = cand;
-            mod_cand.find_func(out_name)->specializations.push_back(DimSpecializationSpec{0, 0, 0, 16});
+            mod_cand.find_func(out_name)->add_baseline_guard(GuardAtom::output_dim_modulus(0, 16, true));
             const std::string json_rt = mod_cand.to_json();
             ScheduleTree parsed = ScheduleTree::parse_json(json_rt);
             PGAS_CHECK(parsed.structural_hash() == mod_cand.structural_hash());
@@ -708,13 +710,12 @@ PGAS_TEST(work_stealing_slack_refines_coarse_y_tiles) {
     ScheduleTree tree = generate_baseline_schedule(dag, cpu_t, big_cpu);
     FuncScheduleSpec *os = tree.find_func(out.name());
     PGAS_CHECK(os);
-    CPUCandidateConfig ccfg;
-    ccfg.lattice_level = FusionDepth::SlidingRing;
-    ccfg.tile_y = 128;
-    ccfg.fuse_outer_parallel = true;
-    GPUCandidateConfig dummy_gpu;
+    ScopeTilePlan plan;
+    plan.lattice_level = FusionDepth::SlidingRing;
+    plan.tile_y = 128;
+    plan.fuse_outer_parallel = true;
     apply_stage_schedules(
-        *os, *dag.find_node(out.name()), nullptr, cpu_t, big_cpu, ccfg, dummy_gpu, GrammarConfig{});
+        *os, *dag.find_node(out.name()), nullptr, cpu_t, big_cpu, plan, GrammarConfig{});
     PGAS_CHECK(os->tile_y <= 64);
 
     const Target cuda_t = cpu_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
@@ -772,10 +773,11 @@ PGAS_TEST(tiling_and_reduction_rules) {
     out_3d.set_estimates({{0, 512}, {0, 512}, {0, 3}});
     FuncGraphInfo d3 = analyze_func_graph(Pipeline(out_3d), cuda_t, gpu_hw);
     FuncScheduleSpec s3 = build_safe_root_func_spec(*d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw);
-    GPUCandidateConfig gcfg;
-    gcfg.coarsen_x = 1;
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw);
+    ScopeTilePlan gplan = ScopeTilePlan::for_hierarchy(gpu_hm.hierarchy);
+    gplan.micro_x = 1;
     apply_stage_schedules(
-        s3, *d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarConfig{});
+        s3, *d3.find_node(out_3d.name()), nullptr, cuda_t, gpu_hm, gplan, GrammarConfig{});
     bool unrolled_c3 = false;
     for (const SplitDirective &sp : s3.stages[0].splits) {
         if (sp.old_var == "c" && sp.factor == 3) {
@@ -792,7 +794,7 @@ PGAS_TEST(tiling_and_reduction_rules) {
     FuncGraphInfo d4 = analyze_func_graph(Pipeline(out_4d), cuda_t, gpu_hw);
     FuncScheduleSpec s4 = build_safe_root_func_spec(*d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw);
     apply_stage_schedules(
-        s4, *d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarConfig{});
+        s4, *d4.find_node(out_4d.name()), nullptr, cuda_t, gpu_hm, gplan, GrammarConfig{});
     bool unrolled_b4 = false;
     for (const SplitDirective &sp : s4.stages[0].splits) {
         if (sp.old_var == "b" && sp.factor == 4) {
@@ -841,20 +843,20 @@ PGAS_TEST(cpu_checkpoint_sliver_absorption_and_one_wave_grid) {
     hw16.core_topology.smt_threads_per_core = 2;
 
     FuncGraphInfo dsc = analyze_func_graph(Pipeline(out_sc), cpu_t, hw16);
-    CPUCandidateConfig ccfg;
-    ccfg.lattice_level = FusionDepth::SlidingRing;
-    ccfg.tile_x = 384;
-    ccfg.tile_y = 640;
-    ccfg.fuse_outer_parallel = true;
+    ScopeTilePlan plan;
+    plan.lattice_level = FusionDepth::SlidingRing;
+    plan.tile_x = 384;
+    plan.tile_y = 640;
+    plan.fuse_outer_parallel = true;
 
     FuncScheduleSpec s_out = build_safe_root_func_spec(*dsc.find_node(out_sc.name()), nullptr, cpu_t, hw16);
     apply_stage_schedules(
-        s_out, *dsc.find_node(out_sc.name()), nullptr, cpu_t, hw16, ccfg, GPUCandidateConfig{}, GrammarConfig{});
+        s_out, *dsc.find_node(out_sc.name()), nullptr, cpu_t, hw16, plan, GrammarConfig{});
     PGAS_CHECK(s_out.tile_x == 384 && s_out.tile_y == 640);
 
     FuncScheduleSpec s_mid = build_safe_root_func_spec(*dsc.find_node(mid.name()), nullptr, cpu_t, hw16);
     apply_stage_schedules(
-        s_mid, *dsc.find_node(mid.name()), nullptr, cpu_t, hw16, ccfg, GPUCandidateConfig{}, GrammarConfig{});
+        s_mid, *dsc.find_node(mid.name()), nullptr, cpu_t, hw16, plan, GrammarConfig{});
     PGAS_CHECK(s_mid.tile_x > 384 && s_mid.tile_x * 4 >= 1656);
     PGAS_CHECK(s_mid.tile_y > 640 && s_mid.tile_y * 4 >= 2680);
     return true;
@@ -1053,6 +1055,105 @@ PGAS_TEST(m5_conv_layer_tensor_tile_and_placement) {
         }
     }
     PGAS_CHECK(saw_subtile_4x5_conv);
+    return true;
+}
+
+// Verifies `ScopeTilePlan::for_hierarchy` CPU vs GPU defaults (`rfactor_split == 4` vs `8`),
+// `ExecutionHierarchy::has_simt_workgroups()` dispatch parity, and multi-tile MMA stage synthesis.
+PGAS_TEST(scope_tile_plan_for_hierarchy_and_multi_tile_mma) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw);
+    PGAS_CHECK(!cpu_hm.hierarchy.has_simt_workgroups());
+
+    const Target gpu_t("x86-64-linux-cuda-cuda_capability_80");
+    const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(gpu_t, /*allow_host_probe=*/false);
+    const HardwareModel gpu_hm = HardwareModel::from_profile(gpu_t, gpu_hw);
+    PGAS_CHECK(gpu_hm.hierarchy.has_simt_workgroups());
+
+    ScopeTilePlan cpu_plan = ScopeTilePlan::for_hierarchy(cpu_hm.hierarchy);
+    ScopeTilePlan gpu_plan = ScopeTilePlan::for_hierarchy(gpu_hm.hierarchy);
+    PGAS_CHECK(cpu_plan.rfactor_split == 4);
+    PGAS_CHECK(gpu_plan.rfactor_split == 8);
+
+    // Scalar associative reduction exercises `rfactor_split` defaults (4 slices -> chunk 16 on CPU,
+    // factor 8 on GPU) and confirms `HardwareModel` vs `HardwareProfile` overload parity.
+    ImageParam vec_in(Float(32), 1, "stp_vec");
+    vec_in.set_estimates({{0, 64}});
+    RDom rk(0, 64, "stp_rk");
+    Func s_red("stp_sred");
+    s_red() = 0.0f;
+    s_red() += vec_in(rk);
+
+    const FuncGraphInfo cpu_dag = analyze_func_graph(Pipeline(s_red), cpu_t, cpu_hw);
+    const FuncNode *cpu_sn = cpu_dag.find_node(s_red.name());
+    PGAS_CHECK(cpu_sn != nullptr);
+    cpu_plan.rdom_strategy = RDomStrategy::RFactorParallel;
+    FuncScheduleSpec cpu_s1, cpu_s2;
+    apply_stage_schedules(cpu_s1, *cpu_sn, nullptr, cpu_t, cpu_hm, cpu_plan);
+    apply_stage_schedules(cpu_s2, *cpu_sn, nullptr, cpu_t, cpu_hw, cpu_plan);
+    PGAS_CHECK(!cpu_s1.stages.empty() && cpu_s1.stages.back().rfactor.enabled);
+    PGAS_CHECK(cpu_s1.stages.back().rfactor.factor == 16);
+    PGAS_CHECK(cpu_s1.stages.back().rfactor.factor == cpu_s2.stages.back().rfactor.factor);
+
+    const FuncGraphInfo gpu_dag = analyze_func_graph(Pipeline(s_red), gpu_t, gpu_hw);
+    const FuncNode *gpu_sn = gpu_dag.find_node(s_red.name());
+    PGAS_CHECK(gpu_sn != nullptr);
+    gpu_plan.rdom_strategy = RDomStrategy::RFactorParallel;
+    FuncScheduleSpec gpu_s1, gpu_s2;
+    apply_stage_schedules(gpu_s1, *gpu_sn, nullptr, gpu_t, gpu_hm, gpu_plan);
+    apply_stage_schedules(gpu_s2, *gpu_sn, nullptr, gpu_t, gpu_hw, gpu_plan);
+    PGAS_CHECK(!gpu_s1.stages.empty() && gpu_s1.stages.back().rfactor.enabled);
+    PGAS_CHECK(gpu_s1.stages.back().rfactor.factor == 8);
+    PGAS_CHECK(gpu_s1.stages.back().rfactor.factor == gpu_s2.stages.back().rfactor.factor);
+
+    // Multi-tile MMA accumulator synthesis & attachment (`tiles_n = 2, tiles_m = 2`).
+    auto has_binding = [](const StageScheduleSpec &st, const std::string &var, LoopAnnotation ann) {
+        return std::any_of(st.bindings.begin(), st.bindings.end(), [&](const LoopBinding &lb) {
+            return lb.var == var && lb.annotation == ann;
+        });
+    };
+    const auto [st0_single, st1_single] = synthesize_mma_stages("x", "y", "k", 16, 16, 16);
+    PGAS_CHECK(!has_binding(st0_single, "pg_rxo", LoopAnnotation::Unroll));
+    PGAS_CHECK(!has_binding(st1_single, "pg_uxo", LoopAnnotation::Unroll));
+
+    const auto [st0_multi, st1_multi] =
+        synthesize_mma_stages("x", "y", "k", 16, 16, 16, {}, {}, /*unroll_subtiles=*/true);
+    PGAS_CHECK(has_binding(st0_multi, "pg_rxo", LoopAnnotation::Unroll));
+    PGAS_CHECK(has_binding(st0_multi, "pg_ryo", LoopAnnotation::Unroll));
+    PGAS_CHECK(has_binding(st1_multi, "pg_uxo", LoopAnnotation::Unroll));
+    PGAS_CHECK(has_binding(st1_multi, "pg_uyo", LoopAnnotation::Unroll));
+    PGAS_CHECK(st1_multi.use_atomic);
+
+    Var mx("mx"), my("my");
+    ImageParam mA(Float(16), 2, "mma_A"), mB(Float(16), 2, "mma_B");
+    mA.set_estimates({{0, 64}, {0, 64}});
+    mB.set_estimates({{0, 64}, {0, 64}});
+    RDom mrk(0, 64, "mma_rk");
+    Func mprod("mma_prod"), mepi("mma_epi");
+    mprod(mx, my) = 0.0f;
+    mprod(mx, my) += cast<float>(mA(mrk, my)) * cast<float>(mB(mx, mrk));
+    mepi(mx, my) = mprod(mx, my);
+    mepi.set_estimates({{0, 64}, {0, 64}});
+
+    const FuncGraphInfo mma_dag = analyze_func_graph(Pipeline(mepi), gpu_t, gpu_hw);
+    ScheduleTree mma_tree = generate_baseline_schedule(mma_dag, gpu_t, gpu_hw);
+    const FuncNode *prod_n = mma_dag.find_node(mprod.name());
+    const FuncNode *epi_n = mma_dag.find_node(mepi.name());
+    PGAS_CHECK(prod_n != nullptr && epi_n != nullptr && prod_n->stages.size() == 2);
+    ComputeUnitSpec unit;
+    unit.id = "test_wmma_16x16";
+    unit.kind = ComputeUnitKind::MatrixTile;
+    unit.tile_m = 16;
+    unit.tile_n = 16;
+    unit.tile_k = 16;
+    PGAS_CHECK(attach_mma_accumulator(
+        mma_tree, mma_dag, *prod_n, prod_n->stages[1], *epi_n, "pg_bx", unit, 16, /*tiles_n=*/2, /*tiles_m=*/2));
+    const FuncScheduleSpec *ps = mma_tree.find_func(mprod.name());
+    PGAS_CHECK(ps != nullptr && ps->memory_type == MemoryType::Tile && ps->stages.size() == 2);
+    PGAS_CHECK(ps->tile_x == 32 && ps->tile_y == 32 && ps->unroll_factor == 4);
+    PGAS_CHECK(has_binding(ps->stages[0], "pg_rxo", LoopAnnotation::Unroll));
+    PGAS_CHECK(has_binding(ps->stages[1], "pg_uxo", LoopAnnotation::Unroll));
     return true;
 }
 

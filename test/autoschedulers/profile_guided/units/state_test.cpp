@@ -672,4 +672,265 @@ PGAS_TEST(realization_tree_arbitrary_loop_names_and_schedule_query_invalidation)
     return true;
 }
 
+PGAS_TEST(realization_tree_unified_sliding_ring_footprints_and_nested_staging_tiers) {
+    // 1. CPU planar 3D sliding-ring auto-fold + inner-subtile parity across `ScheduleQuery`,
+    //    `RealizationTree::compute_footprints`, `compute_subgraph_footprints`, and `StageInstanceNode`.
+    {
+        const Target cpu_t = fixed_cpu_target();
+        const HardwareProfile cpu_hw = fixed_cpu_hw();
+        const HardwareModel cpu_hm = HardwareModel::from_profile(cpu_t, cpu_hw);
+        Var x("x"), y("y"), c("c");
+
+        ImageParam in(Float(32), 3, "usr_in");
+        in.set_estimates({{0, 256}, {0, 128}, {0, 3}});
+        Func inl_clamp("usr_inl_clamp"), blur_x("usr_blur_x"), blur_y("usr_blur_y"), out("usr_out");
+        inl_clamp(x, y, c) = in(clamp(x, 0, 255), clamp(y, 0, 127), clamp(c, 0, 2));
+        blur_x(x, y, c) = (inl_clamp(x - 1, y, c) + inl_clamp(x, y, c) + inl_clamp(x + 1, y, c)) * 0.333f;
+        blur_y(x, y, c) = (blur_x(x, y - 1, c) + blur_x(x, y, c) + blur_x(x, y + 1, c)) * 0.333f;
+        out(x, y, c) = blur_y(x, y, c) * 2.0f;
+        out.set_estimates({{0, 256}, {0, 128}, {0, 3}});
+
+        Pipeline cpu_pipe(out);
+        const FuncGraphInfo cpu_dag = analyze_func_graph(cpu_pipe, cpu_t, cpu_hw);
+        PGAS_CHECK(!cpu_dag.subgraphs.empty());
+        const Subgraph &sg = cpu_dag.subgraphs[0];
+
+        const FuncId inl_id = cpu_dag.find_node_index(inl_clamp.name());
+        const FuncId bx_id = cpu_dag.find_node_index(blur_x.name());
+        const FuncId by_id = cpu_dag.find_node_index(blur_y.name());
+        const FuncId out_id = cpu_dag.find_node_index(out.name());
+        PGAS_CHECK(inl_id >= 0 && bx_id >= 0 && by_id >= 0 && out_id >= 0);
+
+        ScheduleTree cpu_tree = safe_root_schedule(cpu_dag, cpu_t, cpu_hw);
+        for (size_t i = 0; i < cpu_dag.nodes.size(); ++i) {
+            if (cpu_dag.nodes[i].is_wrapper) {
+                cpu_tree.funcs[i].placement = PlacementKind::ComputeInline;
+                cpu_tree.funcs[i].stages.clear();
+                cpu_tree.funcs[i].clear_anchors();
+            }
+        }
+        cpu_tree.funcs[inl_id].placement = PlacementKind::ComputeInline;
+        cpu_tree.funcs[inl_id].stages.clear();
+        cpu_tree.funcs[inl_id].clear_anchors();
+
+        const std::string vx = cpu_dag.nodes[out_id].root_bounds[0].var;
+        const std::string vy = cpu_dag.nodes[out_id].root_bounds[1].var;
+        const std::string vc = cpu_dag.nodes[out_id].root_bounds[2].var;
+        {
+            StageScheduleSpec ost;
+            ost.stage_index = 0;
+            ost.splits = {
+                {vx, "xo_tile", "x_tile", 128, TailStrategy::ShiftInwards, false},
+                {"x_tile", "x_sub", "x_vec", 8, TailStrategy::ShiftInwards, false},
+                {vy, "yo_tile", "y_scan", 32, TailStrategy::GuardWithIf, false},
+            };
+            ost.reorder_vars = {"x_vec", "x_sub", "y_scan", "xo_tile", "yo_tile", vc};
+            ost.fuses = {{"xo_tile", "yo_tile", "tile_grid"}};
+            ost.bindings = {
+                {"x_vec", LoopAnnotation::Vectorize, false},
+                {"tile_grid", LoopAnnotation::Parallel, false},
+            };
+            cpu_tree.funcs[out_id].placement = PlacementKind::ComputeRoot;
+            cpu_tree.funcs[out_id].tile_x = 128;
+            cpu_tree.funcs[out_id].tile_y = 32;
+            cpu_tree.funcs[out_id].stages = {ost};
+        }
+
+        cpu_tree.funcs[bx_id].placement = PlacementKind::StoreAtComputeAt;
+        cpu_tree.funcs[bx_id].store_at_func = out.name();
+        cpu_tree.funcs[bx_id].store_at_var = "tile_grid";
+        cpu_tree.funcs[bx_id].compute_at_func = out.name();
+        cpu_tree.funcs[bx_id].compute_at_var = "y_scan";
+        cpu_tree.funcs[bx_id].memory_type = MemoryType::Auto;
+
+        cpu_tree.funcs[by_id].placement = PlacementKind::ComputeAt;
+        cpu_tree.funcs[by_id].compute_at_func = out.name();
+        cpu_tree.funcs[by_id].compute_at_var = "x_sub";
+        cpu_tree.funcs[by_id].memory_type = MemoryType::Auto;
+
+        PGAS_CHECK(is_dim_hoisted_outside_spatial_tile(cpu_dag.nodes[out_id], cpu_tree.funcs[out_id], vc));
+        PGAS_CHECK(is_channel_hoisted_outside_spatial_tile(cpu_dag.nodes[out_id], cpu_tree.funcs[out_id], vc));
+        FuncScheduleSpec interleaved_spec = cpu_tree.funcs[out_id];
+        interleaved_spec.stages[0].reorder_vars = {"x_vec", "x_sub", vc, "y_scan", "xo_tile", "yo_tile"};
+        PGAS_CHECK(!is_dim_hoisted_outside_spatial_tile(cpu_dag.nodes[out_id], interleaved_spec, vc));
+        PGAS_CHECK(!is_channel_hoisted_outside_spatial_tile(cpu_dag.nodes[out_id], interleaved_spec, vc));
+
+        const TraceReport empty_trace;
+        const SubgraphFootprintPlan legacy_plan =
+            compute_subgraph_footprints(cpu_tree, cpu_dag, empty_trace, sg, cpu_hw);
+        ScheduleQuery cpu_q(cpu_dag, &empty_trace, cpu_tree, cpu_hm);
+        const SubgraphFootprintPlan &query_sg_plan = cpu_q.subgraph_footprints(sg.id);
+        const SubgraphFootprintPlan &query_all_plan = cpu_q.subgraph_footprints();
+
+        PGAS_CHECK(query_sg_plan.root_funcs == legacy_plan.root_funcs);
+        PGAS_CHECK(query_sg_plan.by_func.size() == legacy_plan.by_func.size());
+        for (int fid : sg.func_indices) {
+            PGAS_CHECK(resolve_enclosing_root_host(cpu_dag, cpu_tree, fid) ==
+                       resolve_root_host_index(fid, cpu_tree, cpu_dag));
+            const PerFuncFootprint &a = query_sg_plan.by_func.at(fid);
+            const PerFuncFootprint &b = legacy_plan.by_func.at(fid);
+            const PerFuncFootprint &c_fp = query_all_plan.by_func.at(fid);
+            PGAS_CHECK(a.root_host_idx == b.root_host_idx && c_fp.root_host_idx == b.root_host_idx);
+            PGAS_CHECK(a.tile_x == b.tile_x && a.tile_y == b.tile_y);
+            PGAS_CHECK(a.req_tx == b.req_tx && a.req_ty == b.req_ty);
+            PGAS_CHECK(a.req_box == b.req_box && c_fp.req_box == b.req_box);
+            PGAS_CHECK(a.max_cons_span_y == b.max_cons_span_y);
+            PGAS_CHECK(a.alloc_bytes == b.alloc_bytes && c_fp.alloc_bytes == b.alloc_bytes);
+            PGAS_CHECK(a.active_l1_bytes == b.active_l1_bytes && c_fp.active_l1_bytes == b.active_l1_bytes);
+            PGAS_CHECK(a.recompute_rho == b.recompute_rho && c_fp.recompute_rho == b.recompute_rho);
+        }
+
+        const RealizationTree &cpu_rt = cpu_q.realization_tree();
+        const StageInstanceNode *bx_inst = cpu_rt.primary_instance(bx_id);
+        const StageInstanceNode *by_inst = cpu_rt.primary_instance(by_id);
+        PGAS_CHECK(bx_inst != nullptr && by_inst != nullptr);
+
+        // `blur_x` is 128 wide x 34 rows demanded per tile, auto-folded to 4 ring rows (1 plane):
+        // `128 * 4 * 4 = 2048` B allocated (`< 128 * 34 * 4 = 17408` B unfolded) and 3 active rows (`1536` B).
+        const PerFuncFootprint &bx_fp = query_sg_plan.by_func.at(bx_id);
+        PGAS_CHECK(bx_fp.req_tx == 128 && bx_fp.req_ty == 34 && bx_fp.max_cons_span_y == 3);
+        PGAS_CHECK(bx_fp.alloc_bytes == 128ULL * 4ULL * 4ULL);
+        PGAS_CHECK(bx_fp.active_l1_bytes == 128ULL * 3ULL * 4ULL);
+        PGAS_CHECK(bx_inst->alloc_bytes == bx_fp.alloc_bytes);
+        PGAS_CHECK(bx_inst->active_tier_bytes == bx_fp.active_l1_bytes);
+        PGAS_CHECK(bx_inst->recompute_multiplier == bx_fp.recompute_rho);
+        PGAS_CHECK(bx_inst->memory_tier == MemoryTierId::L1D);
+
+        // `blur_y` is `ComputeAt` at inner subtile `x_sub` (`active_l1_bytes == alloc_bytes`).
+        const PerFuncFootprint &by_fp = query_sg_plan.by_func.at(by_id);
+        PGAS_CHECK(by_fp.alloc_bytes > 0 && by_fp.active_l1_bytes == by_fp.alloc_bytes);
+        PGAS_CHECK(by_inst->alloc_bytes == by_fp.alloc_bytes);
+        PGAS_CHECK(by_inst->active_tier_bytes == by_fp.active_l1_bytes);
+
+        std::map<int, std::pair<uint64_t, uint64_t>> leaves_a, leaves_b;
+        uint64_t ext_a = 0, ext_b = 0;
+        std::unordered_set<int> vis_a, vis_b;
+        collect_realization_read_leaves(bx_id, 128, 34, cpu_tree, cpu_dag, &leaves_a, &ext_a, &vis_a);
+        collect_active_read_leaves(bx_id, 128, 34, cpu_tree, cpu_dag, &leaves_b, &ext_b, &vis_b);
+        PGAS_CHECK(leaves_a == leaves_b && ext_a == ext_b && ext_a > 0);
+    }
+
+    // 2. GPU `StagingSpec::wrapper_stages` thread inference + 2-hop `nested_stagings`
+    //    (`GPUShared -> Register`) resolving `ResolvedEdgeNode::source_tier == MemoryTierId::Register`.
+    {
+        Var x("x"), y("y");
+        ImageParam in(Float(32), 2, "nst_in");
+        in.set_estimates({{0, 64}, {0, 64}});
+        Func src("nst_src"), cons("nst_cons");
+        src(x, y) = in(clamp(x, 0, 63), clamp(y, 0, 63)) * 1.5f;
+        cons(x, y) = src(x - 1, y) + src(x + 1, y) + src(x, y - 1) + src(x, y + 1);
+        cons.set_estimates({{0, 64}, {0, 64}});
+
+        Pipeline gpu_pipe(cons);
+        const Target cuda_t("x86-64-linux-cuda-cuda_capability_80");
+        const HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, false);
+        const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw);
+        const FuncGraphInfo gpu_dag = analyze_func_graph(gpu_pipe, cuda_t, gpu_hw);
+
+        const FuncId src_id = gpu_dag.find_node_index(src.name());
+        const FuncId cons_id = gpu_dag.find_node_index(cons.name());
+        PGAS_CHECK(src_id >= 0 && cons_id >= 0);
+
+        ScheduleTree gpu_tree = safe_root_schedule(gpu_dag, cuda_t, gpu_hw);
+        {
+            StageScheduleSpec cst;
+            cst.stage_index = 0;
+            cst.splits = {
+                {"x", "c_bx", "c_tx", 16, TailStrategy::GuardWithIf, false},
+                {"y", "c_by", "c_ty", 4, TailStrategy::GuardWithIf, false},
+            };
+            cst.reorder_vars = {"c_tx", "c_ty", "c_bx", "c_by"};
+            cst.bindings = {
+                {"c_tx", LoopAnnotation::GPUThread, false},
+                {"c_ty", LoopAnnotation::GPUThread, false},
+                {"c_bx", LoopAnnotation::GPUBlock, false},
+                {"c_by", LoopAnnotation::GPUBlock, false},
+            };
+            gpu_tree.funcs[cons_id].placement = PlacementKind::ComputeRoot;
+            gpu_tree.funcs[cons_id].stages = {cst};
+        }
+
+        // Outer staging in `GPUShared` with explicit `wrapper_stages[0]` (`32` GPULane x `8` GPUThread,
+        // distinct from scalar `bx = 8, by = 2`) and nested child staging in `MemoryType::Register`.
+        StagingSpec sh_wrap;
+        sh_wrap.kind = StagingKind::WrapEdge;
+        sh_wrap.consumer_funcs = {cons.name()};
+        sh_wrap.anchor_func = cons.name();
+        sh_wrap.compute_at_var = "c_bx";
+        sh_wrap.memory_type = MemoryType::GPUShared;
+        sh_wrap.bx = 8;
+        sh_wrap.by = 2;
+        sh_wrap.est_bytes = 1536;
+        {
+            StageScheduleSpec wst;
+            wst.stage_index = 0;
+            wst.splits = {
+                {"$0", "w_xo", "w_xvec", 64, TailStrategy::GuardWithIf, false},
+                {"w_xvec", "w_tx", "w_xv", 2, TailStrategy::GuardWithIf, false},
+                {"$1", "w_yo", "w_ty", 8, TailStrategy::GuardWithIf, false},
+            };
+            wst.reorder_vars = {"w_xv", "w_xo", "w_yo", "w_tx", "w_ty"};
+            wst.bindings = {
+                {"w_xv", LoopAnnotation::Vectorize, false},
+                {"w_tx", LoopAnnotation::GPULane, false},
+                {"w_ty", LoopAnnotation::GPUThread, false},
+            };
+            sh_wrap.wrapper_stages = {wst};
+        }
+
+        StagingSpec reg_child;
+        reg_child.kind = StagingKind::WrapEdge;
+        reg_child.compute_at_var = "c_ty";
+        reg_child.memory_type = MemoryType::Register;
+        reg_child.bound_extents = {{"$0", 3, false}, {"$1", 3, false}};
+        {
+            StageScheduleSpec rwst;
+            rwst.stage_index = 0;
+            rwst.bindings = {
+                {"$0", LoopAnnotation::Unroll, false},
+                {"$1", LoopAnnotation::Unroll, false},
+            };
+            reg_child.wrapper_stages = {rwst};
+        }
+        sh_wrap.nested_stagings = {reg_child};
+        gpu_tree.funcs[src_id].stagings = {sh_wrap};
+
+        ScheduleQuery gpu_q(gpu_dag, nullptr, gpu_tree, gpu_hm);
+        const RealizationTree &gpu_rt = gpu_q.realization_tree();
+
+        int sh_inst_id = -1;
+        int reg_inst_id = -1;
+        for (const StageInstanceNode &sn : gpu_rt.instances) {
+            if (sn.func_id != src_id || sn.kind != StageInstanceKind::WrapEdge) continue;
+            if (sn.memory_tier == MemoryTierId::GPUShared) {
+                sh_inst_id = sn.instance_id;
+                PGAS_CHECK(sn.parent_staging_instance == -1 && sn.staging_index == 0);
+                PGAS_CHECK(sn.gpu_threads == (std::array<int, 3>{32, 8, 1}));
+            } else if (sn.memory_tier == MemoryTierId::Register) {
+                reg_inst_id = sn.instance_id;
+                PGAS_CHECK(sn.staging_index == 0);
+                PGAS_CHECK(sn.gpu_threads == (std::array<int, 3>{1, 1, 1}));
+                PGAS_CHECK(sn.compute_box == (std::vector<int64_t>{3, 3}));
+            }
+        }
+        PGAS_CHECK(sh_inst_id >= 0 && reg_inst_id >= 0);
+        PGAS_CHECK(gpu_rt.instances[static_cast<size_t>(reg_inst_id)].parent_staging_instance == sh_inst_id);
+
+        const FusionGroupNode *cons_group = gpu_rt.group_for_func(cons_id);
+        PGAS_CHECK(cons_group != nullptr && cons_group->uses_gpu);
+        PGAS_CHECK(cons_group->max_gpu_threads == (std::array<int, 3>{32, 8, 1}));
+        PGAS_CHECK(cons_group->peak_shared_bytes >= 1536);
+
+        bool saw_reg_edge = false;
+        for (const ResolvedEdgeNode &en : gpu_rt.edges) {
+            if (en.producer_func == src_id && en.consumer_func == cons_id) {
+                saw_reg_edge = true;
+                PGAS_CHECK(en.source_tier == MemoryTierId::Register);
+            }
+        }
+        PGAS_CHECK(saw_reg_edge);
+    }
+    return true;
+}
+
 }  // namespace

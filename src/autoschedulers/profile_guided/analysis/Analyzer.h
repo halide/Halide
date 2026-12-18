@@ -190,6 +190,9 @@ struct FuncGraphInfo {
     std::vector<Subgraph> subgraphs;
     int max_pyramid_depth = 0;
     std::vector<Argument> inferred_args;
+    std::map<std::string, Expr> estimate_substitutions;
+    std::map<std::string, int64_t> estimated_int_scalar_bounds;
+    FuncValueBounds estimated_func_value_bounds;
     std::set<std::string> structural_scalar_params;
     std::set<std::pair<std::string, int>> structural_buffer_dims;
     std::shared_ptr<BoxQueryCache> box_cache = std::make_shared<BoxQueryCache>();
@@ -235,6 +238,20 @@ struct FuncGraphInfo {
     // and `EdgeFootprint::{producer_idx, consumer_idx}` across `nodes` (idempotent).
     void rebuild_index_links();
 };
+
+// Builds variable-name -> typed estimate `Expr` substitutions from `inferred_args`
+// (`arg.name -> cast(arg.type, scalar_estimate)` for scalars with `scalar_estimate.defined()`,
+// and `arg.name + ".min." + d` / `".extent." + d -> cast<int>(...)` for buffer estimates).
+std::map<std::string, Expr> build_argument_estimate_substitutions(
+    const std::vector<Argument> &inferred_args);
+
+// Substitutes unshadowed matching-type `Variable`s from `subs` into `e`. Returns `e` untouched
+// (without calling `simplify`) when `e` references no unshadowed variable in `subs`; otherwise
+// alpha-renames any reused `Let` names in `e` before optionally calling `simplify`, preventing
+// `Simplify_Exprs` type assertions on deserialized IR with reused `Let` names.
+Expr substitute_argument_estimates_safe(const std::map<std::string, Expr> &subs,
+                                        const Expr &e,
+                                        bool simplify_if_changed = true);
 
 // Target- and hardware-independent static program analysis (Layer 1).
 // Extracts topological FuncNodes, root_bounds, StageAlgebra, AccessRelations, pyramid octaves,

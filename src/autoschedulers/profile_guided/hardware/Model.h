@@ -211,6 +211,28 @@ struct ExecutionHierarchy {
         return (std::max)(1, max_coalesced_load_bytes / eb);
     }
 
+    bool has_simt_workgroups() const {
+        return grid_annotation == LoopAnnotation::GPUBlock;
+    }
+
+    bool has_shared_scratchpad() const {
+        return fast_tile_tier == MemoryTierId::GPUShared;
+    }
+
+    bool supports_subgroup_lanes() const {
+        return (subgroup_annotation == LoopAnnotation::GPULane ||
+                lane_annotation == LoopAnnotation::GPULane) &&
+               subgroup_width >= 4;
+    }
+
+    bool supports_task_rings() const {
+        return supports_sliding_ring_folding && !requires_workgroup_barrier;
+    }
+
+    MemoryType fast_tile_memory_type() const {
+        return has_shared_scratchpad() ? MemoryType::GPUShared : MemoryType::Stack;
+    }
+
     int estimate_active_workgroups_per_unit(int workgroup_threads,
                                             uint64_t shared_bytes,
                                             int regs_per_thread,

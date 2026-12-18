@@ -71,6 +71,24 @@ struct CandidateRunResult {
     static CandidateRunResult deserialize_text(const std::string &text);
 };
 
+// Canonicalizes `candidate` into the schedule compiled for measurement: promotes safe
+// `ShiftInwards`/`Auto` tails to `RoundUp`, and when `compile_specializations` is false on GPU or
+// large CPU graphs, strips `.specialize()` branches, symbolic split expressions, and deep-CPU
+// `PartitionLoops`.
+ScheduleTree prepare_schedule_for_measurement(const ScheduleTree &candidate,
+                                              const FuncGraphInfo &dag,
+                                              const Target &base_target,
+                                              bool compile_specializations);
+
+// Resolves the concrete `Target` for compiling and measuring `candidate`, falling back to
+// `get_target_from_environment()` only when `target.has_unknowns()` is true, stripping AOT/trace
+// flags (`NoRuntime`, `NoBoundsQuery`, `Trace*`, `ProfileByTimer`), and enabling `Target::Profile`
+// only when `collect_profile_counters` is true and `candidate` uses no profiler-incompatible
+// features (e.g. ARM SME2 `.sme_streaming()`).
+Target resolve_measurement_target(const ScheduleTree &candidate,
+                                  const Target &target,
+                                  bool collect_profile_counters);
+
 // Direct in-process evaluation entry point (also invoked inside `halide_profile_guided_worker`).
 // When `on_compiled_wait_for_go` is non-null, invokes it immediately after `compile_jit`
 // completes and before warmup/timing epochs begin; returning false aborts execution cleanly.

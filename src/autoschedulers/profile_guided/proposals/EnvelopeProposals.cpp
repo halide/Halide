@@ -102,10 +102,11 @@ void decide_specialize_guards(const DecisionCursor &cursor) {
     std::set<std::string> mutated;
     const FuncNode *first_node = nullptr;
     for (size_t i = 0; i < ctx.dag.nodes.size() && i < guarded.funcs.size(); ++i) {
-        if (guarded.funcs[i].param_guards.size() == cursor.base.funcs[i].param_guards.size()) {
+        if (guarded.funcs[i].total_guard_atoms() == cursor.base.funcs[i].total_guard_atoms()) {
             continue;
         }
-        edits.push_back(SpecializeFuncOp{static_cast<int>(i), {}, guarded.funcs[i].param_guards, {}, true});
+        edits.push_back(
+            SpecializeFuncOp{static_cast<int>(i), guarded.funcs[i].stage_specializations, true});
         mutated.insert(ctx.dag.nodes[i].name);
         if (first_node == nullptr) {
             first_node = &ctx.dag.nodes[i];
@@ -139,8 +140,6 @@ void decide_polymorphic_envelope(const DecisionCursor &cursor) {
         // `Legalize` suppresses stage specializations on graphs with > 3 subgraphs during search;
         // keep only symbolic `WorkGatedParallel` split edits here and defer specializations to Phase 4b.
         for (size_t i = 0; i < enveloped.funcs.size() && i < cursor.base.funcs.size(); ++i) {
-            enveloped.funcs[i].specializations.clear();
-            enveloped.funcs[i].param_guards.clear();
             enveloped.funcs[i].stage_specializations.clear();
             for (size_t s = 0;
                  s < enveloped.funcs[i].stages.size() && s < cursor.base.funcs[i].stages.size();
@@ -181,20 +180,15 @@ void decide_polymorphic_envelope(const DecisionCursor &cursor) {
                 func_changed = true;
             }
         }
-        const bool specs_differ =
-            env_fs.stage_specializations.size() != orig_fs.stage_specializations.size() ||
-            env_fs.param_guards.size() != orig_fs.param_guards.size() ||
-            env_fs.specializations.size() != orig_fs.specializations.size();
-        if (specs_differ || !env_fs.stage_specializations.empty()) {
-            edits.push_back(SpecializeFuncOp{static_cast<int>(i), {}, {}, {}, true});
-            if (!env_fs.specializations.empty() || !env_fs.param_guards.empty() ||
-                !env_fs.stage_specializations.empty()) {
-                edits.push_back(SpecializeFuncOp{static_cast<int>(i),
-                                                 env_fs.specializations,
-                                                 env_fs.param_guards,
-                                                 env_fs.stage_specializations,
-                                                 true});
-            }
+        ScheduleTree sp_a, sp_b;
+        FuncScheduleSpec fa, fb;
+        fa.stage_specializations = orig_fs.stage_specializations;
+        fb.stage_specializations = env_fs.stage_specializations;
+        sp_a.funcs.push_back(std::move(fa));
+        sp_b.funcs.push_back(std::move(fb));
+        if (sp_a.structural_hash() != sp_b.structural_hash()) {
+            edits.push_back(
+                SpecializeFuncOp{static_cast<int>(i), env_fs.stage_specializations, true});
             func_changed = true;
         }
         if (func_changed) {

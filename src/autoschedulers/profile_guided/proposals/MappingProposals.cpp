@@ -63,8 +63,14 @@ MappingAlgebraKind classify_stage_algebra(const StageAnalysis &sa) {
 
 using ScanTransposePair = std::pair<const FuncNode *, const FuncNode *>;
 
+bool hierarchy_supports_subgroup_lanes(const ExecutionHierarchy &hierarchy) {
+    return hierarchy.supports_subgroup_lanes() ||
+           (hierarchy.subgroup_annotation == LoopAnnotation::GPULane &&
+            hierarchy.subgroup_width >= 4);
+}
+
 struct MappingWalkState {
-    bool is_gpu = false;
+    const ExecutionHierarchy &hierarchy;
     bool want_loops = false;
     bool want_tile_red = false;
     bool want_par_red = false;
@@ -77,11 +83,13 @@ struct MappingWalkState {
     std::vector<ScanTransposePair> scan_transpose_pairs;
 
     explicit MappingWalkState(const TacticContext &ctx)
-        : is_gpu(ctx.hw_model.caps.is_gpu), want_loops(ctx.matches_triggers(kTuneLoopsTriggers)),
+        : hierarchy(ctx.hw_model.hierarchy),
+          want_loops(ctx.matches_triggers(kTuneLoopsTriggers)),
           want_tile_red(ctx.matches_triggers(kTileReductionTriggers)),
           want_par_red(ctx.matches_triggers(kParallelizeReductionTriggers)),
-          target_par(is_gpu ? (std::max)(32, ctx.hw_model.hierarchy.subgroup_width * 2) :
-                              (std::max)(2, ctx.hw_model.hierarchy.parallel_units)),
+          target_par(hierarchy.has_simt_workgroups() ?
+                         (std::max)(32, hierarchy.subgroup_width * 2) :
+                         (std::max)(2, hierarchy.parallel_units)),
           l1_budget(tier_budget_bytes(ctx, MemoryTierId::L1D)),
           stack_budget(tier_budget_bytes(ctx, MemoryTierId::CPUStack)),
           shared_budget(tier_budget_bytes(ctx, MemoryTierId::GPUShared)) {
@@ -193,8 +201,9 @@ SetStagePlanOp make_stage_plan_op(int func_idx, StageScheduleSpec plan, int tile
 void decide_sliding_ring_fold(const DecisionCursor &cursor, const FuncNode &node,
                               const FuncScheduleSpec &orig) {
     const TacticContext &ctx = cursor.ctx;
-    if (ctx.hw_model.caps.is_gpu || node.is_output || node.root_bounds.size() < 2 ||
-        orig.placement != PlacementKind::StoreAtComputeAt || orig.has_lock(ScheduleLock::Storage)) {
+    if (!ctx.hw_model.hierarchy.supports_task_rings() || node.is_output ||
+        node.root_bounds.size() < 2 || orig.placement != PlacementKind::StoreAtComputeAt ||
+        orig.has_lock(ScheduleLock::Storage)) {
         return;
     }
     int64_t span_y = max_outgoing_stencil_span(ctx.dag, node, 1);
@@ -272,7 +281,7 @@ void decide_root_tile_or_coarsen(const DecisionCursor &cursor, MappingWalkState 
     }
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
 
-    if (!st.is_gpu) {
+    if (!st.hierarchy.has_simt_workgroups()) {
         if (st.cache_block_count >= 4) {
             return;
         }
@@ -289,26 +298,25 @@ void decide_root_tile_or_coarsen(const DecisionCursor &cursor, MappingWalkState 
                                      static_cast<int>((std::min<int64_t>)(64, ext_y / 2)));
 
         const bool currently_2d = (orig.tile_x > nat_v * 2 && orig.tile_y > 1);
-        CPUCandidateConfig ccfg;
-        ccfg.lattice_level = FusionDepth::OuterTileComputeAt;
-        ccfg.fuse_outer_parallel = true;
+        ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(st.hierarchy);
+        plan.lattice_level = FusionDepth::OuterTileComputeAt;
+        plan.fuse_outer_parallel = true;
         std::string rationale;
         if (!currently_2d && tx_l1 >= nat_v * 2 && ty_l1 >= 8) {
-            ccfg.tile_x = tx_l1;
-            ccfg.tile_y = ty_l1;
+            plan.tile_x = tx_l1;
+            plan.tile_y = ty_l1;
             rationale = "switched to " + std::to_string(tx_l1) + "x" + std::to_string(ty_l1) +
                         " 2D L1D-sized tile (" + format_bytes(static_cast<double>(st.l1_budget)) +
                         " budget)";
         } else if (currently_2d) {
-            ccfg.tile_x = 0;
-            ccfg.tile_y = (std::max)(8, ty_l1);
-            rationale = "switched to 1D " + std::to_string(ccfg.tile_y) +
+            plan.tile_x = 0;
+            plan.tile_y = (std::max)(8, ty_l1);
+            rationale = "switched to 1D " + std::to_string(plan.tile_y) +
                         "-row scanline strips for contiguous spatial streaming";
         } else {
             return;
         }
-        std::vector<EditOp> edits =
-            synthesize_stage_plan_edits(ctx, node, orig, ccfg, GPUCandidateConfig{});
+        std::vector<EditOp> edits = synthesize_stage_plan_edits(ctx, node, orig, plan);
         if (!edits.empty()) {
             cursor.emit("TuneLoops:CacheBlockTiling", node, node.subgraph_id,
                         -0.12 * stage_est_ns(ctx, node), std::move(rationale), std::move(edits),
@@ -322,25 +330,24 @@ void decide_root_tile_or_coarsen(const DecisionCursor &cursor, MappingWalkState 
     if (st.gpu_coarsen_count >= 4 || orig.unroll_factor > 1) {
         return;
     }
-    const int warp = (std::max)(16, ctx.hw_model.hierarchy.subgroup_width);
+    const int warp = (std::max)(16, st.hierarchy.subgroup_width);
     const int max_rdim = (std::max)(1, ctx.tuning.grammar.max_register_tile_dim);
     const int reg_cap = max_live_ssa_unroll(node, 0, ctx.hw_model,
                                             ctx.tuning.grammar.register_accum_utilization_cap);
     const int cxy = (std::min)({4, max_rdim, reg_cap >= 4 ? 2 : 1});
     const int bx = (std::min)(warp, 32);
-    const int by = (std::max)(1, (std::min)(8, ctx.hw_model.hierarchy.max_workgroup_threads / bx));
+    const int by = (std::max)(1, (std::min)(8, st.hierarchy.max_workgroup_threads / bx));
     if (cxy < 2 || ext_x < static_cast<int64_t>(bx) * cxy ||
         ext_y < static_cast<int64_t>(by) * cxy) {
         return;
     }
-    GPUCandidateConfig gcfg;
-    gcfg.bx = bx;
-    gcfg.by = by;
-    gcfg.coarsen_x = cxy;
-    gcfg.coarsen_y = cxy;
-    gcfg.lattice_level = FusionDepth::OuterTileComputeAt;
-    std::vector<EditOp> edits =
-        synthesize_stage_plan_edits(ctx, node, orig, CPUCandidateConfig{}, gcfg);
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(st.hierarchy);
+    plan.workgroup_x = bx;
+    plan.workgroup_y = by;
+    plan.micro_x = cxy;
+    plan.micro_y = cxy;
+    plan.lattice_level = FusionDepth::OuterTileComputeAt;
+    std::vector<EditOp> edits = synthesize_stage_plan_edits(ctx, node, orig, plan);
     if (!edits.empty()) {
         cursor.emit("TuneLoops:GpuThreadCoarsening", node, node.subgraph_id,
                     -0.15 * stage_est_ns(ctx, node),
@@ -356,11 +363,11 @@ void decide_root_tile_or_coarsen(const DecisionCursor &cursor, MappingWalkState 
 void decide_tlb_strip_split(const DecisionCursor &cursor, const FuncNode &node,
                             const FuncScheduleSpec &orig) {
     const TacticContext &ctx = cursor.ctx;
-    if (ctx.hw_model.caps.is_gpu || orig.placement != PlacementKind::ComputeRoot ||
-        orig.stages.empty() || orig.has_lock(ScheduleLock::Stages) ||
-        orig.has_lock(ScheduleLock::SplitFactors) || cursor.has_attached_producers(node) ||
-        node.stages.size() != 1 || !node.stages[0].is_pure || !node.stages[0].rvars.empty() ||
-        node.root_bounds.size() < 2) {
+    if (ctx.hw_model.hierarchy.has_simt_workgroups() ||
+        orig.placement != PlacementKind::ComputeRoot || orig.stages.empty() ||
+        orig.has_lock(ScheduleLock::Stages) || orig.has_lock(ScheduleLock::SplitFactors) ||
+        cursor.has_attached_producers(node) || node.stages.size() != 1 ||
+        !node.stages[0].is_pure || !node.stages[0].rvars.empty() || node.root_bounds.size() < 2) {
         return;
     }
     const CacheHierarchy &ch = ctx.hw_model.raw_profile.cache_hierarchy;
@@ -557,9 +564,10 @@ void decide_tlb_strip_split(const DecisionCursor &cursor, const FuncNode &node,
 void decide_invert_broadcast(const DecisionCursor &cursor, const FuncNode &rnode,
                              const FuncScheduleSpec &rs) {
     const TacticContext &ctx = cursor.ctx;
-    if (ctx.hw_model.caps.is_gpu || rnode.root_bounds.size() < 4 || rnode.stages.size() != 1 ||
-        !rnode.stages[0].is_pure || rs.placement != PlacementKind::ComputeRoot ||
-        rs.has_lock(ScheduleLock::Stages) || rs.stages.empty()) {
+    if (ctx.hw_model.hierarchy.has_simt_workgroups() || rnode.root_bounds.size() < 4 ||
+        rnode.stages.size() != 1 || !rnode.stages[0].is_pure ||
+        rs.placement != PlacementKind::ComputeRoot || rs.has_lock(ScheduleLock::Stages) ||
+        rs.stages.empty()) {
         return;
     }
     const int64_t y_ext = rnode.root_bounds[1].extent_est;
@@ -690,13 +698,15 @@ void maybe_record_scan_transpose_pair(const DecisionCursor &cursor, const FuncNo
 }
 
 bool append_transpose_scan_edits(const TacticContext &ctx, const ScheduleTree &base_tree,
-                                 const FuncNode &pnode, const FuncNode &cnode, bool is_gpu,
-                                 int mult, int warp, uint64_t shared_cap,
-                                 std::vector<EditOp> &edits, int *strip_y_out = nullptr) {
+                                 const FuncNode &pnode, const FuncNode &cnode,
+                                 const ExecutionHierarchy &hierarchy, int mult, int warp,
+                                 uint64_t shared_cap, std::vector<EditOp> &edits,
+                                 int *strip_y_out = nullptr) {
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
-    const int tx = is_gpu ? warp : std::clamp(natural_vector_lanes(cnode, hw), 4, 16);
-    const int p_vec = is_gpu ? warp : std::clamp(natural_vector_lanes(pnode, hw), 4, 16);
-    const int ty = is_gpu ? warp : (tx * mult);
+    const bool has_simt = hierarchy.has_simt_workgroups();
+    const int tx = has_simt ? warp : std::clamp(natural_vector_lanes(cnode, hw), 4, 16);
+    const int p_vec = has_simt ? warp : std::clamp(natural_vector_lanes(pnode, hw), 4, 16);
+    const int ty = has_simt ? warp : (tx * mult);
     if (cnode.root_bounds[0].extent_est < static_cast<int64_t>(tx) * 2 ||
         cnode.root_bounds[1].extent_est < static_cast<int64_t>(ty) * 2) {
         return false;
@@ -709,10 +719,10 @@ bool append_transpose_scan_edits(const TacticContext &ctx, const ScheduleTree &b
     StageScheduleSpec st_c;
     st_c.stage_index = 0;
     const TailStrategy cx_tail =
-        (!is_gpu && cnode.round_up_safe) ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
+        (!has_simt && cnode.round_up_safe) ? TailStrategy::RoundUp : TailStrategy::GuardWithIf;
     st_c.splits.push_back({cnode.root_bounds[0].var, "pg_ts_xo", "pg_ts_xi", tx, cx_tail, false});
     std::string anchor_var = "pg_ts_yo";
-    if (!is_gpu) {
+    if (!has_simt) {
         st_c.bindings.push_back({"pg_ts_xi", LoopAnnotation::Vectorize, false});
         if (mult > 1) {
             st_c.splits.push_back({cnode.root_bounds[1].var, "pg_ts_yo", "pg_ts_ym", ty,
@@ -753,7 +763,7 @@ bool append_transpose_scan_edits(const TacticContext &ctx, const ScheduleTree &b
     }
     edits.push_back(SetStagePlanOp{cnode.topo_index, std::move(st_c), tx, ty});
     edits.push_back(make_compute_at_op(pnode.topo_index, cnode.name, anchor_var,
-                                       is_gpu ? MemoryType::Heap : MemoryType::Auto));
+                                       has_simt ? MemoryType::Heap : MemoryType::Auto));
 
     const std::string &px = pnode.root_bounds[0].var;
     for (const StageAnalysis &sa : pnode.stages) {
@@ -761,20 +771,21 @@ bool append_transpose_scan_edits(const TacticContext &ctx, const ScheduleTree &b
         pst.stage_index = sa.stage_index;
         const bool active =
             stage_has_pure_var(sa, px) &&
-            (is_gpu ||
+            (has_simt ||
              (ty >= p_vec && (!sa.is_pure || sa.ops.total_alu_ops() > 0 || sa.ops.loads > 0)));
         if (active) {
-            const std::string pfx = (is_gpu || sa.is_pure) ? "pg_tsp" : "pg_tsu";
+            const std::string pfx = (has_simt || sa.is_pure) ? "pg_tsp" : "pg_tsu";
             pst.splits.push_back(
                 {px, pfx + "_xo", pfx + "_xi", p_vec, TailStrategy::GuardWithIf, false});
             pst.bindings.push_back(
-                {pfx + "_xi", is_gpu ? LoopAnnotation::GPULane : LoopAnnotation::Vectorize, false});
-            if (!is_gpu && !sa.is_pure && sa.has_sequential_self_dep && mult >= 2 && mult <= 4) {
+                {pfx + "_xi", has_simt ? LoopAnnotation::GPULane : LoopAnnotation::Vectorize,
+                 false});
+            if (!has_simt && !sa.is_pure && sa.has_sequential_self_dep && mult >= 2 && mult <= 4) {
                 pst.bindings.push_back({pfx + "_xo", LoopAnnotation::Unroll, false});
             }
             pst.reorder_vars = {pfx + "_xi", pfx + "_xo"};
             for (const DimBound &rv : sa.rvars) {
-                if (is_gpu && sa.has_sequential_self_dep && rv.extent_est >= 16) {
+                if (has_simt && sa.has_sequential_self_dep && rv.extent_est >= 16) {
                     pst.splits.push_back(
                         {rv.var, "pg_ts_ryo", "pg_ts_ryi", 8, TailStrategy::GuardWithIf, true});
                     pst.bindings.push_back({"pg_ts_ryi", LoopAnnotation::Unroll, true});
@@ -793,7 +804,7 @@ bool append_transpose_scan_edits(const TacticContext &ctx, const ScheduleTree &b
         edits.push_back(SetStagePlanOp{pnode.topo_index, std::move(pst)});
     }
 
-    if (is_gpu) {
+    if (hierarchy.has_shared_scratchpad()) {
         const uint64_t warp_tile_bytes =
             static_cast<uint64_t>(warp) * static_cast<uint64_t>(warp) *
             static_cast<uint64_t>((std::max)(1, pnode.bytes_per_point));
@@ -821,8 +832,10 @@ bool append_transpose_scan_edits(const TacticContext &ctx, const ScheduleTree &b
 
 void emit_scan_transpose_proposals(const DecisionCursor &cursor, const MappingWalkState &st) {
     const TacticContext &ctx = cursor.ctx;
-    if (st.scan_transpose_pairs.empty() || (st.is_gpu && (!ctx.hw_model.caps.supports_gpu_lanes ||
-                                                          ctx.hw_model.caps.warp_width < 16))) {
+    const bool has_simt = st.hierarchy.has_simt_workgroups();
+    const int warp = st.hierarchy.subgroup_width;
+    if (st.scan_transpose_pairs.empty() ||
+        (has_simt && (!hierarchy_supports_subgroup_lanes(st.hierarchy) || warp < 16))) {
         return;
     }
     double saved_ns = 0.0;
@@ -830,16 +843,15 @@ void emit_scan_transpose_proposals(const DecisionCursor &cursor, const MappingWa
         saved_ns += materialization_delta_ns(ctx, p->estimated_root_bytes, 1.0) -
                     0.25 * stage_est_ns(ctx, *c);
     }
-    const int warp = ctx.hw_model.caps.warp_width;
-    const std::vector<int> mults = st.is_gpu ? std::vector<int>{1} : std::vector<int>{4, 2, 1};
+    const std::vector<int> mults = has_simt ? std::vector<int>{1} : std::vector<int>{4, 2, 1};
     for (int mult : mults) {
         std::vector<EditOp> edits;
         std::set<std::string> mutated;
         const FuncNode *last_c = nullptr;
         int last_strip_y = 0;
         for (const auto &[p_ptr, cnode] : st.scan_transpose_pairs) {
-            if (append_transpose_scan_edits(ctx, cursor.base, *p_ptr, *cnode, st.is_gpu, mult, warp,
-                                            st.shared_budget, edits, &last_strip_y)) {
+            if (append_transpose_scan_edits(ctx, cursor.base, *p_ptr, *cnode, st.hierarchy, mult,
+                                            warp, st.shared_budget, edits, &last_strip_y)) {
                 mutated.insert(p_ptr->name);
                 mutated.insert(cnode->name);
                 last_c = cnode;
@@ -849,12 +861,12 @@ void emit_scan_transpose_proposals(const DecisionCursor &cursor, const MappingWa
             continue;
         }
         const std::string rationale =
-            st.is_gpu ? ("co-tiled GPU warp-lane scan(s) in Heap with " + std::to_string(warp) +
-                         "x" + std::to_string(warp) + " bank-conflict-free GPUShared transpose") :
-                        ("co-tiled sequential scan(s) inside " + std::to_string(last_strip_y) +
-                         "-row double-vectorized transpose strips");
+            has_simt ? ("co-tiled GPU warp-lane scan(s) in Heap with " + std::to_string(warp) +
+                        "x" + std::to_string(warp) + " bank-conflict-free GPUShared transpose") :
+                       ("co-tiled sequential scan(s) inside " + std::to_string(last_strip_y) +
+                        "-row double-vectorized transpose strips");
         const uint32_t locks = ScheduleLock::Placement | ScheduleLock::Stages |
-                               (st.is_gpu ? ScheduleLock::Storage : ScheduleLock::SplitFactors);
+                               (has_simt ? ScheduleLock::Storage : ScheduleLock::SplitFactors);
         cursor.emit("TuneLoops:TransposeScanTiling", *last_c, last_c->subgraph_id, saved_ns,
                     rationale, std::move(edits), /*clear_compute_with=*/false, locks,
                     std::move(mutated));
@@ -945,8 +957,8 @@ void decide_nd_gpu_matrix_tile(const DecisionCursor &cursor, const MappingWalkSt
                                const FuncNode &prod_node, const StageAnalysis &upd_sa,
                                const ComputeUnitSpec &unit) {
     const TacticContext &ctx = cursor.ctx;
-    if (!st.is_gpu || prod_node.root_bounds.size() != 3 || upd_sa.rvars.empty() ||
-        prod_node.consumers.size() != 1) {
+    if (!st.hierarchy.has_simt_workgroups() || prod_node.root_bounds.size() != 3 ||
+        upd_sa.rvars.empty() || prod_node.consumers.size() != 1) {
         return;
     }
     const int tn = unit.tile_n;
@@ -1190,7 +1202,8 @@ void decide_nd_gpu_matrix_tile(const DecisionCursor &cursor, const MappingWalkSt
 void decide_matrix_tile_unit(const DecisionCursor &cursor, const MappingWalkState &st,
                              const FuncNode &prod_node, const StageAnalysis &upd_sa,
                              const ComputeUnitSpec &unit) {
-    if (prod_node.root_bounds.size() == 3 && st.is_gpu) {
+    const bool has_simt = st.hierarchy.has_simt_workgroups();
+    if (prod_node.root_bounds.size() == 3 && has_simt) {
         decide_nd_gpu_matrix_tile(cursor, st, prod_node, upd_sa, unit);
         return;
     }
@@ -1198,14 +1211,16 @@ void decide_matrix_tile_unit(const DecisionCursor &cursor, const MappingWalkStat
     const FuncNode *epilogue = find_mma_epilogue_node(ctx.dag, prod_node, unit.tile_n, unit.tile_m);
     const FuncScheduleSpec *epi_spec = epilogue ? cursor.spec_for(*epilogue) : nullptr;
     if (!epilogue || !epi_spec || epi_spec->placement != PlacementKind::ComputeRoot ||
-        epi_spec->has_lock(ScheduleLock::Stages)) {
+        epi_spec->has_lock(ScheduleLock::Stages) || epilogue->root_bounds.size() < 2 ||
+        prod_node.root_bounds.size() < 2 || upd_sa.rvars.empty()) {
         return;
     }
     const int64_t ext_x = epilogue->root_bounds[0].extent_est;
+    const int64_t ext_y = epilogue->root_bounds[1].extent_est;
     const int64_t ext_k = upd_sa.rvars[0].extent_est;
 
     if (!epilogue->root_bounds[0].is_constant || !epilogue->root_bounds[1].is_constant ||
-        !upd_sa.rvars[0].is_constant || (epilogue->root_bounds[1].extent_est % unit.tile_m) != 0) {
+        !upd_sa.rvars[0].is_constant || (ext_y % unit.tile_m) != 0) {
         return;
     }
 
@@ -1213,10 +1228,9 @@ void decide_matrix_tile_unit(const DecisionCursor &cursor, const MappingWalkStat
     int eff_tile_k = unit.tile_k;
     int vnni_group = 0;
     const FuncNode *rhs_node = nullptr;
-    if (st.is_gpu) {
+    if (has_simt) {
         warps = (ext_x >= static_cast<int64_t>(unit.tile_n) * 2) ? 2 : 1;
-        if (ext_k < eff_tile_k || (ext_x % (unit.tile_n * warps)) != 0 ||
-            (ext_k % eff_tile_k) != 0) {
+        if (ext_k < eff_tile_k || (ext_k % eff_tile_k) != 0) {
             return;
         }
     } else {
@@ -1236,81 +1250,422 @@ void decide_matrix_tile_unit(const DecisionCursor &cursor, const MappingWalkStat
         }
     }
 
-    std::vector<EditOp> edits;
-    std::set<std::string> mutated{prod_node.name, epilogue->name};
     const std::string &ox = epilogue->root_bounds[0].var;
     const std::string &oy = epilogue->root_bounds[1].var;
-    StageScheduleSpec ost;
-    ost.stage_index = 0;
-    ost.bindings = {{"pg_mmxi", LoopAnnotation::Vectorize, false},
-                    {"pg_mmyi", LoopAnnotation::Vectorize, false}};
-    if (st.is_gpu) {
-        ost.splits.push_back(
-            {ox, "pg_bx", "pg_xi", unit.tile_n * warps, TailStrategy::GuardWithIf, false});
-        ost.splits.push_back(
-            {"pg_xi", "pg_xt", "pg_mmxi", unit.tile_n, TailStrategy::GuardWithIf, false});
-        ost.splits.push_back(
-            {oy, "pg_by", "pg_mmyi", unit.tile_m, TailStrategy::GuardWithIf, false});
-        ost.reorder_vars = {"pg_mmxi", "pg_mmyi", "pg_xt", "pg_bx", "pg_by"};
-        if (warps > 1) {
-            ost.bindings.push_back({"pg_xt", LoopAnnotation::GPUThread, false});
-        }
-        ost.bindings.push_back({"pg_bx", LoopAnnotation::GPUBlock, false});
-        ost.bindings.push_back({"pg_by", LoopAnnotation::GPUBlock, false});
-    } else {
-        ost.splits.push_back(
-            {ox, "pg_bx", "pg_mmxi", unit.tile_n, TailStrategy::GuardWithIf, false});
-        ost.splits.push_back(
-            {oy, "pg_by", "pg_mmyi", unit.tile_m, TailStrategy::GuardWithIf, false});
-        ost.reorder_vars = {"pg_mmxi", "pg_mmyi", "pg_by", "pg_bx"};
-        if (ctx.hw_model.caps.supports_cpu_threads &&
-            ext_x >= static_cast<int64_t>(unit.tile_n) * 2) {
-            ost.bindings.push_back({"pg_bx", LoopAnnotation::Parallel, false});
-        }
-    }
-    edits.push_back(SetStagePlanOp{epilogue->topo_index, std::move(ost)});
+    const std::string &px = prod_node.root_bounds[0].var;
+    const std::string &py = prod_node.root_bounds[1].var;
+    const double base_unit_delta = compute_unit_delta_ns(ctx, prod_node, unit);
 
-    if (rhs_node != nullptr && vnni_group > 0) {
-        edits.push_back(make_compute_at_op(rhs_node->topo_index, epilogue->name, "pg_bx"));
+    // 1x1 baseline matrix-tile candidate.
+    if (!has_simt || (ext_x % (unit.tile_n * warps)) == 0) {
+        std::vector<EditOp> edits;
+        std::set<std::string> mutated{prod_node.name, epilogue->name};
+        StageScheduleSpec ost;
+        ost.stage_index = 0;
+        ost.bindings = {{"pg_mmxi", LoopAnnotation::Vectorize, false},
+                        {"pg_mmyi", LoopAnnotation::Vectorize, false}};
+        if (has_simt) {
+            ost.splits.push_back(
+                {ox, "pg_bx", "pg_xi", unit.tile_n * warps, TailStrategy::GuardWithIf, false});
+            ost.splits.push_back(
+                {"pg_xi", "pg_xt", "pg_mmxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+            ost.splits.push_back(
+                {oy, "pg_by", "pg_mmyi", unit.tile_m, TailStrategy::GuardWithIf, false});
+            ost.reorder_vars = {"pg_mmxi", "pg_mmyi", "pg_xt", "pg_bx", "pg_by"};
+            if (warps > 1) {
+                ost.bindings.push_back({"pg_xt", LoopAnnotation::GPUThread, false});
+            }
+            ost.bindings.push_back({"pg_bx", LoopAnnotation::GPUBlock, false});
+            ost.bindings.push_back({"pg_by", LoopAnnotation::GPUBlock, false});
+        } else {
+            ost.splits.push_back(
+                {ox, "pg_bx", "pg_mmxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+            ost.splits.push_back(
+                {oy, "pg_by", "pg_mmyi", unit.tile_m, TailStrategy::GuardWithIf, false});
+            ost.reorder_vars = {"pg_mmxi", "pg_mmyi", "pg_by", "pg_bx"};
+            if (ctx.hw_model.caps.supports_cpu_threads &&
+                ext_x >= static_cast<int64_t>(unit.tile_n) * 2) {
+                ost.bindings.push_back({"pg_bx", LoopAnnotation::Parallel, false});
+            }
+        }
+        edits.push_back(SetStagePlanOp{epilogue->topo_index, std::move(ost)});
+
+        if (rhs_node != nullptr && vnni_group > 0) {
+            edits.push_back(make_compute_at_op(rhs_node->topo_index, epilogue->name, "pg_bx"));
+            const std::string &bx_var = rhs_node->root_bounds[0].var;
+            const std::string &bk_var = rhs_node->root_bounds[1].var;
+            StageScheduleSpec bst;
+            bst.stage_index = 0;
+            bst.splits = {
+                {bx_var, "pg_bxo", "pg_bxi", unit.tile_n, TailStrategy::GuardWithIf, false},
+                {bk_var, "pg_lko", "pg_lki", vnni_group, TailStrategy::GuardWithIf, false}};
+            bst.reorder_vars = {"pg_lki", "pg_bxi", "pg_bxo", "pg_lko"};
+            bst.bindings = {{"pg_lki", LoopAnnotation::Vectorize, false},
+                            {"pg_bxi", LoopAnnotation::Vectorize, false}};
+            edits.push_back(SetStagePlanOp{rhs_node->topo_index, std::move(bst)});
+            edits.push_back(make_func_dir_op(
+                rhs_node->topo_index,
+                TargetDirective{TargetDirectiveKind::VNNISplitStorage, bk_var, vnni_group}));
+            mutated.insert(rhs_node->name);
+        }
+        edits.push_back(make_compute_at_op(prod_node.topo_index, epilogue->name,
+                                           has_simt ? "pg_xt" : "pg_by", MemoryType::Tile));
+
+        auto [pst0, pst1] =
+            synthesize_mma_stages(px, py, upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, eff_tile_k);
+        edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst0)});
+        edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst1)});
+
+        cursor.emit("TileReduction:" + unit.id, prod_node, epilogue->subgraph_id, base_unit_delta,
+                    "mapped bilinear contraction to " + unit.id + " (" +
+                        std::to_string(unit.tile_m) + "x" + std::to_string(unit.tile_n) + "x" +
+                        std::to_string(eff_tile_k) +
+                        (has_simt ? ") MemoryType::Tile cooperative matrix unit" :
+                                    ") MemoryType::Tile with VNNI-packed RHS"),
+                    std::move(edits), /*clear_compute_with=*/false,
+                    ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages,
+                    std::move(mutated));
+    }
+
+    // Multi-tile 2D `MemoryType::Tile` blocking (SIMT `SelfWrapRoot` + `GPUShared` panels, or CPU `2x2` AMX).
+    const FuncScheduleSpec *prod_spec = cursor.spec_for(prod_node);
+    if (!prod_spec || prod_spec->has_lock(ScheduleLock::Placement) ||
+        prod_spec->has_lock(ScheduleLock::Storage) ||
+        prod_node.root_bounds[0].extent_est != ext_x ||
+        prod_node.root_bounds[1].extent_est != ext_y) {
+        return;
+    }
+
+    if (has_simt) {
+        if (epi_spec->has_lock(ScheduleLock::Placement) ||
+            epi_spec->has_lock(ScheduleLock::SplitFactors) ||
+            ext_x < static_cast<int64_t>(unit.tile_n) * 2 ||
+            ext_y < static_cast<int64_t>(unit.tile_m) * 2) {
+            return;
+        }
+        const int tn = unit.tile_n;
+        const int tm = unit.tile_m;
+        if (!ctx.target.has_feature(Target::Metal)) {
+            // CUDA WMMA (`ExtractWMMAOperations`): direct `ComputeAt(epilogue, "pg_xt", MemoryType::Tile)`
+            // with unrolled `(tiles_n x tiles_m)` Tensor Core subtiles per warp.
+            struct WmmaShape {
+                int tiles_n;
+                int tiles_m;
+                int warps;
+            };
+            int wmma_emitted = 0;
+            for (const WmmaShape &sh : std::vector<WmmaShape>{{2, 2, 2}, {2, 1, 2}, {2, 2, 1}}) {
+                if (wmma_emitted >= 2) {
+                    break;
+                }
+                const int warp_n = tn * sh.tiles_n;
+                const int block_x = warp_n * sh.warps;
+                const int block_y = tm * sh.tiles_m;
+                if (block_x > ext_x || (ext_x % block_x) != 0 || block_y > ext_y ||
+                    (ext_y % block_y) != 0) {
+                    continue;
+                }
+                StageScheduleSpec ost2;
+                ost2.stage_index = 0;
+                ost2.splits.push_back(
+                    {ox, "pg_bx", "pg_xi_blk", block_x, TailStrategy::GuardWithIf, false});
+                ost2.splits.push_back(
+                    {"pg_xi_blk", "pg_xt", "pg_xi", warp_n, TailStrategy::GuardWithIf, false});
+                ost2.splits.push_back(
+                    {"pg_xi", "pg_rxo_e", "pg_mmxi", tn, TailStrategy::GuardWithIf, false});
+                ost2.splits.push_back(
+                    {oy, "pg_by", "pg_yi", block_y, TailStrategy::GuardWithIf, false});
+                ost2.splits.push_back(
+                    {"pg_yi", "pg_ryo_e", "pg_mmyi", tm, TailStrategy::GuardWithIf, false});
+                ost2.reorder_vars = {
+                    "pg_mmxi", "pg_mmyi", "pg_rxo_e", "pg_ryo_e", "pg_xt", "pg_bx", "pg_by"};
+                ost2.bindings = {
+                    {"pg_mmxi", LoopAnnotation::Vectorize, false},
+                    {"pg_mmyi", LoopAnnotation::Vectorize, false},
+                    {"pg_rxo_e", LoopAnnotation::Unroll, false},
+                    {"pg_ryo_e", LoopAnnotation::Unroll, false},
+                    {"pg_bx", LoopAnnotation::GPUBlock, false},
+                    {"pg_by", LoopAnnotation::GPUBlock, false},
+                };
+                if (sh.warps > 1) {
+                    ost2.bindings.push_back({"pg_xt", LoopAnnotation::GPUThread, false});
+                }
+
+                std::vector<EditOp> wmma_edits;
+                wmma_edits.push_back(SetStagePlanOp{epilogue->topo_index, std::move(ost2)});
+                wmma_edits.push_back(
+                    make_compute_at_op(prod_node.topo_index, epilogue->name, "pg_xt", MemoryType::Tile));
+                auto [wp0, wp1] = synthesize_mma_stages(
+                    px, py, upd_sa.rvars[0].var, tn, tm, eff_tile_k, {}, {},
+                    /*unroll_subtiles=*/true, sh.tiles_n, sh.tiles_m);
+                wmma_edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(wp0)});
+                wmma_edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(wp1)});
+
+                cursor.emit("TileReduction:" + unit.id, prod_node, epilogue->subgraph_id,
+                            base_unit_delta * 1.15,
+                            "mapped 2D contraction onto " + unit.id + " (" + std::to_string(tm) +
+                                "x" + std::to_string(tn) + "x" + std::to_string(eff_tile_k) + ", " +
+                                std::to_string(sh.tiles_n) + "x" + std::to_string(sh.tiles_m) +
+                                " tiles/warp, " + std::to_string(sh.warps) +
+                                " warps) MemoryType::Tile cooperative matrix unit",
+                            std::move(wmma_edits), /*clear_compute_with=*/false,
+                            ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages,
+                            {prod_node.name, epilogue->name});
+                ++wmma_emitted;
+            }
+            return;
+        }
+        const int warp = (std::max)(1, st.hierarchy.subgroup_width);
+        const uint64_t hw_sh =
+            ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes > 0 ?
+                static_cast<uint64_t>(ctx.hw_model.raw_profile.gpu.threadgroup_memory_bytes) :
+                st.shared_budget;
+        const uint64_t max_sh = (std::max)(st.shared_budget, hw_sh);
+        std::vector<std::string> extra_rvars;
+        for (size_t ri = 1; ri < upd_sa.rvars.size(); ++ri) {
+            extra_rvars.push_back(upd_sa.rvars[ri].var);
+        }
+
+        struct TileShape {
+            int tiles_n;
+            int tiles_m;
+            int warps;
+        };
+        const std::vector<TileShape> candidates = {{4, 2, 4}, {2, 2, 4}, {2, 1, 4}, {2, 2, 2}};
+        int emitted = 0;
+        for (const TileShape &sh : candidates) {
+            if (emitted >= 2) {
+                break;
+            }
+            const int block_x = tn * sh.tiles_n * sh.warps;
+            const int block_y = tm * sh.tiles_m;
+            if (block_x > ext_x || (ext_x % block_x) != 0 || block_y > ext_y ||
+                (ext_y % block_y) != 0 || block_x < warp || (block_x % warp) != 0) {
+                continue;
+            }
+            const int cw = block_x / warp;
+            if ((cw < sh.warps && ((sh.warps % cw) != 0 || (block_y % (sh.warps / cw)) != 0)) ||
+                (cw > sh.warps && (cw % sh.warps) != 0)) {
+                continue;
+            }
+            const uint64_t bridge_bytes =
+                static_cast<uint64_t>(block_x) * static_cast<uint64_t>(block_y) *
+                static_cast<uint64_t>((std::max)(1, prod_node.bytes_per_point));
+            if (bridge_bytes == 0 || bridge_bytes > st.shared_budget) {
+                continue;
+            }
+
+            StageScheduleSpec ost;
+            ost.stage_index = 0;
+            ost.splits.push_back({ox, "pg_bx", "pg_xi", block_x, TailStrategy::ShiftInwards, false});
+            ost.splits.push_back(
+                {"pg_xi", "pg_xw", "pg_lane", warp, TailStrategy::ShiftInwards, false});
+            ost.splits.push_back({oy, "pg_by", "pg_yi", block_y, TailStrategy::ShiftInwards, false});
+            ost.bindings.push_back({"pg_lane", LoopAnnotation::GPULane, false});
+            if (cw == sh.warps) {
+                ost.reorder_vars = {"pg_yi", "pg_lane", "pg_xw"};
+                if (sh.warps > 1) {
+                    ost.bindings.push_back({"pg_xw", LoopAnnotation::GPUThread, false});
+                }
+            } else if (cw > sh.warps) {
+                ost.splits.push_back(
+                    {"pg_xw", "pg_xrem", "pg_xw2", sh.warps, TailStrategy::ShiftInwards, false});
+                ost.reorder_vars = {"pg_yi", "pg_xrem", "pg_lane", "pg_xw2"};
+                if (sh.warps > 1) {
+                    ost.bindings.push_back({"pg_xw2", LoopAnnotation::GPUThread, false});
+                }
+            } else {
+                ost.splits.push_back(
+                    {"pg_yi", "pg_yrem", "pg_yw", sh.warps / cw, TailStrategy::ShiftInwards, false});
+                if (cw > 1) {
+                    ost.reorder_vars = {"pg_yrem", "pg_lane", "pg_xw", "pg_yw"};
+                    ost.bindings.push_back({"pg_xw", LoopAnnotation::GPUThread, false});
+                } else {
+                    ost.reorder_vars = {"pg_yrem", "pg_xw", "pg_lane", "pg_yw"};
+                }
+                ost.bindings.push_back({"pg_yw", LoopAnnotation::GPUThread, false});
+            }
+            ost.reorder_vars.insert(ost.reorder_vars.end(), {"pg_bx", "pg_by"});
+            ost.bindings.insert(ost.bindings.end(), {{"pg_bx", LoopAnnotation::GPUBlock, false},
+                                                     {"pg_by", LoopAnnotation::GPUBlock, false}});
+
+            FuncScheduleSpec epi_scratch = *epi_spec;
+            epi_scratch.stages = {ost};
+            epi_scratch.tile_x = warp;
+            epi_scratch.tile_y = sh.warps;
+
+            std::vector<EditOp> edits;
+            std::set<std::string> mutated = {prod_node.name, epilogue->name};
+            edits.push_back(SetStagePlanOp{epilogue->topo_index, std::move(ost), warp, sh.warps});
+            edits.push_back(SetNeverPartitionOp{epilogue->topo_index, true});
+
+            edits.push_back(PlaceRootOp{prod_node.topo_index});
+            auto [pst0, pst1] = synthesize_mma_stages(
+                px, py, upd_sa.rvars[0].var, tn, tm, eff_tile_k, {}, extra_rvars,
+                /*unroll_subtiles=*/false);
+            edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst0)});
+            edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst1)});
+            edits.push_back(SetNeverPartitionOp{prod_node.topo_index, true});
+            edits.push_back(make_bounds_op(prod_node.topo_index, {}));
+
+            StagingSpec sw;
+            sw.kind = StagingKind::SelfWrapRoot;
+            sw.consumer_funcs = prod_node.consumers;
+            sw.anchor_func = epilogue->name;
+            sw.compute_at_var = "pg_bx";
+            sw.memory_type = MemoryType::Tile;
+            sw.bx = tn;
+            sw.by = tm;
+            sw.reg_unroll_x = sh.tiles_n;
+            sw.reg_unroll_y = sh.tiles_m;
+            sw.unroll_outer = sh.warps;
+            sw.est_bytes = bridge_bytes;
+            edits.push_back(
+                AddStagingOp{prod_node.topo_index, std::move(sw), /*replace_matching=*/true});
+
+            uint64_t used_sh = bridge_bytes;
+            uint64_t staged_op_bytes = 0;
+            if (ext_k <= 64) {
+                FuncBitSet seen_ops(ctx.dag.nodes.size());
+                for (const EdgeFootprint &ef : prod_node.incoming_edges) {
+                    if (ef.consumer_stage != 1) {
+                        continue;
+                    }
+                    const FuncNode *op_node = edge_producer_node(ctx.dag, ef);
+                    if (!op_node || is_extern_func(*op_node) || op_node->is_output ||
+                        op_node->root_bounds.size() != 2 || seen_ops.test(op_node->topo_index)) {
+                        continue;
+                    }
+                    seen_ops.set(op_node->topo_index);
+                    const FuncScheduleSpec *op_spec = cursor.spec_for(*op_node);
+                    const bool is_raw_wrap = op_node->is_wrapper && op_node->producers.empty();
+                    if (!op_spec || op_spec->has_lock(ScheduleLock::Placement) ||
+                        op_spec->has_lock(ScheduleLock::Storage) ||
+                        has_staging(*op_spec, StagingKind::WrapEdge) ||
+                        (!is_raw_wrap && op_spec->placement != PlacementKind::ComputeRoot)) {
+                        continue;
+                    }
+                    const std::vector<int64_t> op_box = compute_exact_producer_box_extents(
+                        ctx.dag, *op_node, prod_node,
+                        {static_cast<int64_t>(block_x), static_cast<int64_t>(block_y)});
+                    const uint64_t op_bytes = compute_box_bytes(*op_node, op_box);
+                    if (op_box.size() != 2 || op_bytes == 0 || used_sh + op_bytes > max_sh) {
+                        continue;
+                    }
+                    StagingSpec wrap = synthesize_edge_staging_spec(
+                        ctx.hw_model, ctx.target, ctx.tuning, *op_node, op_spec->placement,
+                        *epilogue, epi_scratch, {prod_node.name}, "pg_bx", op_box, op_bytes,
+                        MemoryType::GPUShared, /*adapt_gpu_threads=*/true,
+                        /*override_gpu_bx=*/warp, /*override_gpu_by=*/sh.warps);
+                    const int op_elem_bytes = (std::max)(1, widest_output_type(*op_node).bytes());
+                    if (wrap.align_modulus > 0) {
+                        const uint64_t padded_bytes = compute_box_bytes(
+                            *op_node, {(std::max<int64_t>)(op_box[0], wrap.align_modulus),
+                                       op_box[1]});
+                        if (((wrap.align_modulus * op_elem_bytes) % 16) != 0 ||
+                            used_sh + padded_bytes > max_sh) {
+                            wrap.align_modulus = 0;
+                        } else {
+                            wrap.est_bytes = padded_bytes;
+                        }
+                    }
+                    const uint64_t add_sh = (std::max)(op_bytes, wrap.est_bytes);
+                    if (used_sh + add_sh > max_sh) {
+                        continue;
+                    }
+                    used_sh += add_sh;
+                    staged_op_bytes += op_bytes;
+                    edits.push_back(AddStagingOp{op_node->topo_index, std::move(wrap),
+                                                 /*replace_matching=*/true});
+                    mutated.insert(op_node->name);
+                }
+            }
+
+            const double multi_delta =
+                base_unit_delta * 1.15 +
+                (staged_op_bytes > 0 ? tier_staging_delta_ns(ctx, staged_op_bytes, 3.0) : 0.0);
+            cursor.emit("TileReduction:" + unit.id, prod_node, epilogue->subgraph_id, multi_delta,
+                        "mapped 2D contraction onto " + unit.id + " (" + std::to_string(tm) + "x" +
+                            std::to_string(tn) + "x" + std::to_string(eff_tile_k) + ", " +
+                            std::to_string(sh.tiles_n) + "x" + std::to_string(sh.tiles_m) +
+                            " tiles/warp, " + std::to_string(sh.warps) +
+                            " warps) with fused GPUShared epilogue " + epilogue->name,
+                        std::move(edits), /*clear_compute_with=*/false,
+                        ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages |
+                            ScheduleLock::SplitFactors,
+                        std::move(mutated));
+            ++emitted;
+        }
+        return;
+    }
+
+    // CPU 2x2 multi-tile AMX candidate (4 C tiles + 2 A tiles + 2 B tiles = 8 AMX tile registers).
+    if (rhs_node != nullptr && vnni_group > 0 && (ext_x % (2 * unit.tile_n)) == 0 &&
+        (ext_y % (2 * unit.tile_m)) == 0) {
+        std::vector<EditOp> edits2;
+        std::set<std::string> mutated2{prod_node.name, epilogue->name, rhs_node->name};
+
+        StageScheduleSpec ost2;
+        ost2.stage_index = 0;
+        ost2.splits.push_back(
+            {ox, "pg_bx", "pg_xi", 2 * unit.tile_n, TailStrategy::GuardWithIf, false});
+        ost2.splits.push_back(
+            {"pg_xi", "pg_rxo_e", "pg_mmxi", unit.tile_n, TailStrategy::GuardWithIf, false});
+        ost2.splits.push_back(
+            {oy, "pg_by", "pg_yi", 2 * unit.tile_m, TailStrategy::GuardWithIf, false});
+        ost2.splits.push_back(
+            {"pg_yi", "pg_ryo_e", "pg_mmyi", unit.tile_m, TailStrategy::GuardWithIf, false});
+        ost2.reorder_vars = {"pg_mmxi", "pg_mmyi", "pg_rxo_e", "pg_ryo_e", "pg_by", "pg_bx"};
+        ost2.bindings = {{"pg_mmxi", LoopAnnotation::Vectorize, false},
+                         {"pg_mmyi", LoopAnnotation::Vectorize, false},
+                         {"pg_rxo_e", LoopAnnotation::Unroll, false},
+                         {"pg_ryo_e", LoopAnnotation::Unroll, false}};
+        if (ctx.hw_model.caps.supports_cpu_threads &&
+            ext_x >= static_cast<int64_t>(2 * unit.tile_n) * 2) {
+            ost2.bindings.push_back({"pg_bx", LoopAnnotation::Parallel, false});
+        }
+        edits2.push_back(SetStagePlanOp{epilogue->topo_index, std::move(ost2)});
+
+        edits2.push_back(make_compute_at_op(rhs_node->topo_index, epilogue->name, "pg_bx"));
         const std::string &bx_var = rhs_node->root_bounds[0].var;
         const std::string &bk_var = rhs_node->root_bounds[1].var;
-        StageScheduleSpec bst;
-        bst.stage_index = 0;
-        bst.splits = {{bx_var, "pg_bxo", "pg_bxi", unit.tile_n, TailStrategy::GuardWithIf, false},
-                      {bk_var, "pg_lko", "pg_lki", vnni_group, TailStrategy::GuardWithIf, false}};
-        bst.reorder_vars = {"pg_lki", "pg_bxi", "pg_bxo", "pg_lko"};
-        bst.bindings = {{"pg_lki", LoopAnnotation::Vectorize, false},
-                        {"pg_bxi", LoopAnnotation::Vectorize, false}};
-        edits.push_back(SetStagePlanOp{rhs_node->topo_index, std::move(bst)});
-        edits.push_back(make_func_dir_op(
+        StageScheduleSpec bst2;
+        bst2.stage_index = 0;
+        bst2.splits = {
+            {bx_var, "pg_bxo", "pg_bxi", 2 * unit.tile_n, TailStrategy::GuardWithIf, false},
+            {bk_var, "pg_lko", "pg_lki", vnni_group, TailStrategy::GuardWithIf, false}};
+        bst2.reorder_vars = {"pg_lki", "pg_bxi", "pg_bxo", "pg_lko"};
+        bst2.bindings = {{"pg_lki", LoopAnnotation::Vectorize, false},
+                         {"pg_bxi", LoopAnnotation::Vectorize, false}};
+        edits2.push_back(SetStagePlanOp{rhs_node->topo_index, std::move(bst2)});
+        edits2.push_back(make_func_dir_op(
             rhs_node->topo_index,
             TargetDirective{TargetDirectiveKind::VNNISplitStorage, bk_var, vnni_group}));
-        mutated.insert(rhs_node->name);
+
+        edits2.push_back(
+            make_compute_at_op(prod_node.topo_index, epilogue->name, "pg_by", MemoryType::Tile));
+        auto [pst0_2, pst1_2] = synthesize_mma_stages(
+            px, py, upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, eff_tile_k, {}, {},
+            /*unroll_subtiles=*/true);
+        edits2.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst0_2)});
+        edits2.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst1_2)});
+
+        cursor.emit("TileReduction:" + unit.id, prod_node, epilogue->subgraph_id,
+                    base_unit_delta * 1.15,
+                    "mapped 2x2 bilinear contraction onto " + unit.id + " (" +
+                        std::to_string(unit.tile_m) + "x" + std::to_string(unit.tile_n) + "x" +
+                        std::to_string(eff_tile_k) +
+                        ", 2x2 unrolled subtiles) MemoryType::Tile with VNNI-packed RHS",
+                    std::move(edits2), /*clear_compute_with=*/false,
+                    ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages,
+                    std::move(mutated2));
     }
-    edits.push_back(make_compute_at_op(prod_node.topo_index, epilogue->name,
-                                       st.is_gpu ? "pg_xt" : "pg_by", MemoryType::Tile));
-
-    auto [pst0, pst1] =
-        synthesize_mma_stages(prod_node.root_bounds[0].var, prod_node.root_bounds[1].var,
-                              upd_sa.rvars[0].var, unit.tile_n, unit.tile_m, eff_tile_k);
-    edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst0)});
-    edits.push_back(SetStagePlanOp{prod_node.topo_index, std::move(pst1)});
-
-    cursor.emit("TileReduction:" + unit.id, prod_node, epilogue->subgraph_id,
-                compute_unit_delta_ns(ctx, prod_node, unit),
-                "mapped bilinear contraction to " + unit.id + " (" + std::to_string(unit.tile_m) +
-                    "x" + std::to_string(unit.tile_n) + "x" + std::to_string(eff_tile_k) +
-                    (st.is_gpu ? ") MemoryType::Tile cooperative matrix unit" :
-                                 ") MemoryType::Tile with VNNI-packed RHS"),
-                std::move(edits), /*clear_compute_with=*/false,
-                ScheduleLock::Placement | ScheduleLock::Storage | ScheduleLock::Stages,
-                std::move(mutated));
 }
 
 void emit_cpu_coupled_rvar_cone_blocking(
     const DecisionCursor &cursor, const MappingWalkState &st, const FuncNode &node,
     const FuncNode &epi_node, const FuncScheduleSpec &ps_synth, const CpuMicroTileShape &mt,
-    const CPUCandidateConfig &ecfg, const std::string &xo_var, const std::vector<int64_t> &pbox,
+    const ScopeTilePlan &eplan, const std::string &xo_var, const std::vector<int64_t> &pbox,
     double base_delta, std::vector<EditOp> coupled_edits, std::set<std::string> coupled_mut) {
     if (ps_synth.stages.size() < 2) {
         return;
@@ -1373,10 +1728,10 @@ void emit_cpu_coupled_rvar_cone_blocking(
         r_scratch.compute_at_var = rvar_outer;
         r_scratch.memory_type = MemoryType::Stack;
         bind_sliced_extents(r_scratch, *rn, rbox, ctx.tuning.tactics.rvar_slice_max_bound_extent);
-        CPUCandidateConfig rcfg = ecfg;
-        rcfg.rvar_chunk = 0;
-        apply_stage_schedules(r_scratch, *rn, ctx.trace, ctx.target, ctx.hw_model, rcfg,
-                              GPUCandidateConfig{}, ctx.tuning.grammar, &rbox);
+        ScopeTilePlan rplan = eplan;
+        rplan.rvar_chunk = 0;
+        apply_stage_schedules(r_scratch, *rn, ctx.trace, ctx.target, ctx.hw_model, rplan,
+                              ctx.tuning.grammar, &rbox);
         append_stage_plan_ops(rn->topo_index, r_scratch, coupled_edits, kFullLock);
 
         used_stack += rbytes;
@@ -1425,7 +1780,7 @@ void emit_cpu_epilogue_coupled_blocking(const DecisionCursor &cursor, const Mapp
                                         const FuncNode &node, const FuncScheduleSpec &orig,
                                         const FuncNode &epi_node,
                                         const std::vector<int> &epilogue_hops,
-                                        const CpuMicroTileShape &mt, const CPUCandidateConfig &ccfg,
+                                        const CpuMicroTileShape &mt, const ScopeTilePlan &plan,
                                         const std::vector<std::string> &reuse_order,
                                         double base_delta) {
     const TacticContext &ctx = cursor.ctx;
@@ -1437,10 +1792,9 @@ void emit_cpu_epilogue_coupled_blocking(const DecisionCursor &cursor, const Mapp
     }
 
     FuncScheduleSpec es_scratch = *es_orig;
-    CPUCandidateConfig ecfg = ccfg;
-    ecfg.lattice_level = FusionDepth::InnerSubtileComputeAt;
-    apply_stage_schedules(es_scratch, epi_node, ctx.trace, ctx.target, ctx.hw_model, ecfg,
-                          GPUCandidateConfig{}, gtune);
+    ScopeTilePlan eplan = plan;
+    eplan.lattice_level = FusionDepth::InnerSubtileComputeAt;
+    apply_stage_schedules(es_scratch, epi_node, ctx.trace, ctx.target, ctx.hw_model, eplan, gtune);
     std::string xo_var;
     if (!es_scratch.stages.empty()) {
         const SimulatedStage esim = simulate_stage_loops(epi_node, ctx.trace, es_scratch.stages[0]);
@@ -1470,8 +1824,8 @@ void emit_cpu_epilogue_coupled_blocking(const DecisionCursor &cursor, const Mapp
     ps_scratch.compute_at_func = epi_node.name;
     ps_scratch.compute_at_var = xo_var;
     ps_scratch.memory_type = MemoryType::Stack;
-    apply_stage_schedules(ps_scratch, node, ctx.trace, ctx.target, ctx.hw_model, ecfg,
-                          GPUCandidateConfig{}, gtune, pbox.empty() ? nullptr : &pbox);
+    apply_stage_schedules(ps_scratch, node, ctx.trace, ctx.target, ctx.hw_model, eplan, gtune,
+                          pbox.empty() ? nullptr : &pbox);
 
     constexpr uint32_t kEpiLock =
         ScheduleLock::Placement | ScheduleLock::Stages | ScheduleLock::SplitFactors;
@@ -1559,7 +1913,7 @@ void emit_cpu_epilogue_coupled_blocking(const DecisionCursor &cursor, const Mapp
         });
     }
 
-    emit_cpu_coupled_rvar_cone_blocking(cursor, st, node, epi_node, ps_scratch, mt, ecfg, xo_var,
+    emit_cpu_coupled_rvar_cone_blocking(cursor, st, node, epi_node, ps_scratch, mt, eplan, xo_var,
                                         pbox, fused_delta, std::move(edits),
                                         std::move(epi_mutated));
 }
@@ -1593,7 +1947,7 @@ void decide_accumulator_blocking(const DecisionCursor &cursor, const MappingWalk
 
     const HardwareProfile &hw = ctx.hw_model.raw_profile;
     const GrammarConfig &gtune = ctx.tuning.grammar;
-    if (!st.is_gpu) {
+    if (!st.hierarchy.has_simt_workgroups()) {
         const int nat_v = (std::max)(2, natural_vector_lanes(node, hw));
         const bool channel_first =
             (node.preferred_reuse_lane_dim == 0 ||
@@ -1632,22 +1986,21 @@ void decide_accumulator_blocking(const DecisionCursor &cursor, const MappingWalk
             const double delta =
                 -stage_est_ns(ctx, node) * std::clamp(1.0 - 1.0 / reuse, 0.15, 0.70);
 
-            CPUCandidateConfig ccfg;
-            ccfg.lattice_level = FusionDepth::OuterTileComputeAt;
-            ccfg.unroll_c = mt.uc;
-            ccfg.unroll_x = mt.ux;
-            ccfg.unroll_y = mt.uy;
-            ccfg.prefer_reuse_axis = true;
-            ccfg.fuse_outer_parallel = true;
-            ccfg.rvar_chunk = (std::max)(nat_v * mt.uc, gtune.rvar_stage_chunk_size);
+            ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(st.hierarchy);
+            plan.lattice_level = FusionDepth::OuterTileComputeAt;
+            plan.micro_c = mt.uc;
+            plan.micro_x = mt.ux;
+            plan.micro_y = mt.uy;
+            plan.prefer_reuse_axis = true;
+            plan.fuse_outer_parallel = true;
+            plan.rvar_chunk = (std::max)(nat_v * mt.uc, gtune.rvar_stage_chunk_size);
 
             if (epi_node != nullptr && !orig.has_lock(ScheduleLock::Placement)) {
                 emit_cpu_epilogue_coupled_blocking(cursor, st, node, orig, *epi_node, epilogue_hops,
-                                                   mt, ccfg, reuse_order, delta);
+                                                   mt, plan, reuse_order, delta);
             }
             if (epi_node == nullptr || mt_idx == 0) {
-                std::vector<EditOp> edits =
-                    synthesize_stage_plan_edits(ctx, node, orig, ccfg, GPUCandidateConfig{});
+                std::vector<EditOp> edits = synthesize_stage_plan_edits(ctx, node, orig, plan);
                 if (!reuse_order.empty()) {
                     edits.push_back(make_storage_order_op(node.topo_index, reuse_order));
                 }
@@ -1664,7 +2017,7 @@ void decide_accumulator_blocking(const DecisionCursor &cursor, const MappingWalk
         return;
     }
 
-    const int warp = (std::max)(16, ctx.hw_model.hierarchy.subgroup_width);
+    const int warp = (std::max)(16, st.hierarchy.subgroup_width);
     const int max_rdim = (std::max)(2, gtune.max_register_tile_dim);
     const int reg_cap =
         max_live_ssa_unroll(node, 1, ctx.hw_model, gtune.register_accum_utilization_cap);
@@ -1672,18 +2025,17 @@ void decide_accumulator_blocking(const DecisionCursor &cursor, const MappingWalk
         synthesize_gpu_register_tiles(max_rdim, (std::max)(4, reg_cap * 2),
                                       ctx.tuning.tactics.accumulator_blocking_max_gpu_shapes);
     const int bx = (std::min)(warp, 16);
-    const int by = (std::max)(4, (std::min)(8, ctx.hw_model.hierarchy.max_workgroup_threads / bx));
+    const int by = (std::max)(4, (std::min)(8, st.hierarchy.max_workgroup_threads / bx));
     for (const GpuRegisterTileShape &rt : shapes) {
-        GPUCandidateConfig gcfg;
-        gcfg.bx = bx;
-        gcfg.by = by;
-        gcfg.coarsen_x = rt.cx;
-        gcfg.coarsen_y = rt.cy;
-        gcfg.lattice_level = FusionDepth::OuterTileComputeAt;
-        gcfg.stage_rvar_in_shared = true;
-        gcfg.rvar_chunk = gtune.rvar_stage_chunk_size;
-        std::vector<EditOp> edits =
-            synthesize_stage_plan_edits(ctx, node, orig, CPUCandidateConfig{}, gcfg);
+        ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(st.hierarchy);
+        plan.workgroup_x = bx;
+        plan.workgroup_y = by;
+        plan.micro_x = rt.cx;
+        plan.micro_y = rt.cy;
+        plan.lattice_level = FusionDepth::OuterTileComputeAt;
+        plan.stage_rvar_in_fast_tile = true;
+        plan.rvar_chunk = gtune.rvar_stage_chunk_size;
+        std::vector<EditOp> edits = synthesize_stage_plan_edits(ctx, node, orig, plan);
         const double reuse = static_cast<double>((std::max)(2, rt.cx * rt.cy));
         cursor.emit("TileReduction:AccumulatorBlocking", node, node.subgraph_id,
                     -stage_est_ns(ctx, node) * std::clamp(1.0 - 1.0 / reuse, 0.15, 0.70),
@@ -1698,7 +2050,7 @@ void decide_channel_inner_reg_tile(const DecisionCursor &cursor, const MappingWa
                                    const FuncNode &node, const FuncScheduleSpec &orig,
                                    const StageAnalysis &sa) {
     const TacticContext &ctx = cursor.ctx;
-    if (!st.is_gpu || node.stages.size() != 2 || sa.stage_index != 1 ||
+    if (!st.hierarchy.has_simt_workgroups() || node.stages.size() != 2 || sa.stage_index != 1 ||
         orig.memory_type == MemoryType::Tile || orig.has_lock(ScheduleLock::Stages) ||
         orig.has_lock(ScheduleLock::SplitFactors) || cursor.has_attached_producers(node) ||
         sa.pure_dims.size() < 3 || sa.rvars.empty()) {
@@ -1855,11 +2207,9 @@ void decide_rvar_chunking(const DecisionCursor &cursor, const FuncNode &node,
             }
         }
     }
-    CPUCandidateConfig ccfg;
-    ccfg.rvar_chunk = chunk;
-    GPUCandidateConfig gcfg;
-    gcfg.rvar_chunk = chunk;
-    std::vector<EditOp> edits = synthesize_rdom_update_edits(ctx, node, orig, ccfg, gcfg);
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(ctx.hw_model.hierarchy);
+    plan.rvar_chunk = chunk;
+    std::vector<EditOp> edits = synthesize_rdom_update_edits(ctx, node, orig, plan);
     if (!edits.empty()) {
         cursor.emit("TileReduction:RVarChunking", node, node.subgraph_id,
                     -0.12 * stage_est_ns(ctx, node),
@@ -2005,24 +2355,23 @@ void try_emit_block_register_config(const DecisionCursor &cursor, const MappingW
     const TacticContext &ctx = cursor.ctx;
     const GrammarConfig &gtune = ctx.tuning.grammar;
 
-    GPUCandidateConfig gcfg;
-    gcfg.bx = bx;
-    gcfg.by = by;
-    gcfg.coarsen_x = cx;
-    gcfg.coarsen_y = cy;
-    gcfg.prefer_reuse_axis = prefer_reuse;
-    gcfg.stage_rvar_in_shared = true;
-    gcfg.rvar_chunk = rchunk_override > 0 ? rchunk_override : gtune.rvar_stage_chunk_size;
-    gcfg.lattice_level = FusionDepth::OuterTileComputeAt;
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(st.hierarchy);
+    plan.workgroup_x = bx;
+    plan.workgroup_y = by;
+    plan.micro_x = cx;
+    plan.micro_y = cy;
+    plan.prefer_reuse_axis = prefer_reuse;
+    plan.stage_rvar_in_fast_tile = true;
+    plan.rvar_chunk = rchunk_override > 0 ? rchunk_override : gtune.rvar_stage_chunk_size;
+    plan.lattice_level = FusionDepth::OuterTileComputeAt;
 
     FuncScheduleSpec cs_scratch = cs_orig;
-    apply_stage_schedules(cs_scratch, cnode, ctx.trace, ctx.target, ctx.hw_model,
-                          CPUCandidateConfig{}, gcfg, gtune);
+    apply_stage_schedules(cs_scratch, cnode, ctx.trace, ctx.target, ctx.hw_model, plan, gtune);
     if (cs_scratch.stages.empty()) {
         return;
     }
     const SimulatedStage csim = simulate_stage_loops(cnode, ctx.trace, cs_scratch.stages[0]);
-    const std::string block_var = find_simulated_loop(csim, LoopAnnotation::GPUBlock, false);
+    const std::string block_var = find_simulated_loop(csim, st.hierarchy.grid_annotation, false);
     if (block_var.empty()) {
         return;
     }
@@ -2048,7 +2397,7 @@ void try_emit_block_register_config(const DecisionCursor &cursor, const MappingW
             sp.tail = TailStrategy::ShiftInwards;
         }
     }
-    const auto [eff_bx, eff_by] = extract_effective_gpu_threads(cs_scratch, gcfg);
+    const auto [eff_bx, eff_by] = extract_effective_gpu_threads(cs_scratch, plan);
     const uint64_t n_thr =
         static_cast<uint64_t>((std::max)(1, eff_bx)) * static_cast<uint64_t>((std::max)(1, eff_by));
     if (!prefer_reuse &&
@@ -2070,15 +2419,15 @@ void try_emit_block_register_config(const DecisionCursor &cursor, const MappingW
         ps_scratch.bound_extents.push_back(
             BoundExtentSpec{p_args[d], static_cast<int>((std::max<int64_t>)(1, pbox[d]))});
     }
-    GPUCandidateConfig eff_gcfg = gcfg;
-    eff_gcfg.bx = eff_bx;
-    eff_gcfg.by = eff_by;
+    ScopeTilePlan eff_plan = plan;
+    eff_plan.workgroup_x = eff_bx;
+    eff_plan.workgroup_y = eff_by;
     if (!prefer_reuse && eff_bx > 0 && eff_by > 0) {
-        eff_gcfg.coarsen_x = static_cast<int>((std::max<int64_t>)(1, pbox[0] / eff_bx));
-        eff_gcfg.coarsen_y = static_cast<int>((std::max<int64_t>)(1, pbox[1] / eff_by));
+        eff_plan.micro_x = static_cast<int>((std::max<int64_t>)(1, pbox[0] / eff_bx));
+        eff_plan.micro_y = static_cast<int>((std::max<int64_t>)(1, pbox[1] / eff_by));
     }
-    apply_stage_schedules(ps_scratch, node, ctx.trace, ctx.target, ctx.hw_model,
-                          CPUCandidateConfig{}, eff_gcfg, gtune, &pbox);
+    apply_stage_schedules(ps_scratch, node, ctx.trace, ctx.target, ctx.hw_model, eff_plan, gtune,
+                          &pbox);
 
     std::vector<EditOp> base_edits;
     std::set<std::string> base_mut = {node.name, cnode.name};
@@ -2137,11 +2486,11 @@ void try_emit_block_register_config(const DecisionCursor &cursor, const MappingW
 void decide_block_register_accumulator(const DecisionCursor &cursor, const MappingWalkState &st,
                                        const FuncNode &node, const FuncScheduleSpec &orig) {
     const TacticContext &ctx = cursor.ctx;
-    if (!st.is_gpu || node.is_output || node.stages.size() < 2 || node.consumers.size() != 1 ||
-        node.root_bounds.size() < 2 || orig.memory_type == MemoryType::Register ||
-        orig.memory_type == MemoryType::Tile || orig.has_lock(ScheduleLock::Placement) ||
-        orig.has_lock(ScheduleLock::Storage) || orig.has_lock(ScheduleLock::Stages) ||
-        !is_spatially_thread_private(ctx.dag, node)) {
+    if (!st.hierarchy.has_simt_workgroups() || node.is_output || node.stages.size() < 2 ||
+        node.consumers.size() != 1 || node.root_bounds.size() < 2 ||
+        orig.memory_type == MemoryType::Register || orig.memory_type == MemoryType::Tile ||
+        orig.has_lock(ScheduleLock::Placement) || orig.has_lock(ScheduleLock::Storage) ||
+        orig.has_lock(ScheduleLock::Stages) || !is_spatially_thread_private(ctx.dag, node)) {
         return;
     }
     std::vector<int> epilogue_hops;
@@ -2198,11 +2547,11 @@ void decide_reg_chunked_col_reduction(const DecisionCursor &cursor, const Mappin
                                       const FuncNode &node, const FuncScheduleSpec &orig,
                                       const StageAnalysis &sa) {
     const TacticContext &ctx = cursor.ctx;
-    if (st.is_gpu || node.stages.size() != 2 || sa.stage_index != 1 || sa.pure_dims.empty() ||
-        sa.rvars.empty() || sa.has_sequential_self_dep || sa.has_scatter_store ||
-        sa.preferred_stride1_dim != 0 || orig.placement != PlacementKind::ComputeRoot ||
-        orig.memory_type == MemoryType::Tile || orig.has_lock(ScheduleLock::Stages) ||
-        orig.has_lock(ScheduleLock::SplitFactors)) {
+    if (st.hierarchy.has_simt_workgroups() || node.stages.size() != 2 || sa.stage_index != 1 ||
+        sa.pure_dims.empty() || sa.rvars.empty() || sa.has_sequential_self_dep ||
+        sa.has_scatter_store || sa.preferred_stride1_dim != 0 ||
+        orig.placement != PlacementKind::ComputeRoot || orig.memory_type == MemoryType::Tile ||
+        orig.has_lock(ScheduleLock::Stages) || orig.has_lock(ScheduleLock::SplitFactors)) {
         return;
     }
     const StageScheduleSpec *orig_st1 = find_stage_spec(orig, 1);
@@ -2345,10 +2694,11 @@ void decide_starved_rfactor_stage(const DecisionCursor &cursor, const MappingWal
         sa.has_sequential_self_dep) {
         return;
     }
+    const bool has_simt = st.hierarchy.has_simt_workgroups();
     const StageScheduleSpec *orig_st = find_stage_spec(orig, sa.stage_index);
     const bool already_factored_or_atomic =
         (orig_st != nullptr && (orig_st->rfactor.enabled || orig_st->use_atomic));
-    const bool can_try_unified_split = st.is_gpu && ctx.hw_model.raw_profile.gpu.unified_memory &&
+    const bool can_try_unified_split = has_simt && ctx.hw_model.raw_profile.gpu.unified_memory &&
                                        !has_staging(orig, StagingKind::FactorReduction);
     if (already_factored_or_atomic && !can_try_unified_split) {
         return;
@@ -2370,7 +2720,7 @@ void decide_starved_rfactor_stage(const DecisionCursor &cursor, const MappingWal
     // leaves `pure_parallelism_est / c < target_par`).
     int hwc_chan_idx = -1;
     int64_t hwc_chan_ext = 1;
-    if (!st.is_gpu) {
+    if (!has_simt) {
         for (size_t d = 0; d < sa.pure_dims.size(); ++d) {
             if (sa.pure_dims[d].is_constant && sa.pure_dims[d].extent_est >= 2 &&
                 sa.pure_dims[d].extent_est <= 4) {
@@ -2403,7 +2753,7 @@ void decide_starved_rfactor_stage(const DecisionCursor &cursor, const MappingWal
                                                           sa.pure_parallelism_est * f);
                 propose_rfactor_func(
                     cursor.out, "ParallelizeReduction:RFactor", node, sa.stage_index, rv_name, f,
-                    /*vectorize_intermediate=*/!st.is_gpu, delta,
+                    /*vectorize_intermediate=*/!has_simt, delta,
                     "factored associative reduction over " + rv_name + " by " + std::to_string(f) +
                         "x (.rfactor) to expose parallelism (" +
                         std::to_string(sa.pure_parallelism_est) + " pure pts < " +
@@ -2416,7 +2766,7 @@ void decide_starved_rfactor_stage(const DecisionCursor &cursor, const MappingWal
         // `warp_width` partials on the host CPU without a second GPU kernel launch!
         if (can_try_unified_split && node.stages.size() == 2 && sa.stage_index == 1 &&
             check_update_associativity(node, sa.stage_index).associative) {
-            const int warp_w = std::clamp(ctx.hw_model.caps.warp_width, 4, 64);
+            const int warp_w = std::clamp(st.hierarchy.subgroup_width, 4, 64);
             const int rf_factor =
                 (best_ext >= warp_w) ? warp_w : (std::max)(2, static_cast<int>(best_ext / 2));
             const int64_t pure_pts = (std::max<int64_t>)(1, sa.pure_parallelism_est);
@@ -2480,7 +2830,7 @@ void decide_starved_rfactor_stage(const DecisionCursor &cursor, const MappingWal
 
     // CPU `HWC` Row `rfactor`: keep small constant channel dim (`2..4`) unrolled on `node`'s
     // update stage while factoring starved `rx` across parallel lanes.
-    if (!st.is_gpu && hwc_chan_idx >= 0 && eff_non_chan_par < st.target_par &&
+    if (!has_simt && hwc_chan_idx >= 0 && eff_non_chan_par < st.target_par &&
         check_update_associativity(node, sa.stage_index).associative) {
         const std::vector<int> hwc_splits =
             synthesize_rfactor_splits(best_ext, eff_non_chan_par, st.target_par, natural_v);
@@ -2508,11 +2858,12 @@ void decide_atomic_stage(const DecisionCursor &cursor, const MappingWalkState &s
                          const FuncNode &node, const FuncScheduleSpec &orig,
                          const StageAnalysis &sa) {
     const TacticContext &ctx = cursor.ctx;
+    const bool has_simt = st.hierarchy.has_simt_workgroups();
     if (orig.placement != PlacementKind::ComputeRoot || orig.memory_type == MemoryType::Tile ||
         orig.has_lock(ScheduleLock::Stages) || orig.has_lock(ScheduleLock::SplitFactors) ||
         sa.rvars.empty() || sa.has_sequential_self_dep ||
-        (!st.is_gpu && sa.pure_parallelism_est >= st.target_par) ||
-        (st.is_gpu && !sa.has_scatter_store && sa.pure_parallelism_est >= st.target_par) ||
+        (!has_simt && sa.pure_parallelism_est >= st.target_par) ||
+        (has_simt && !sa.has_scatter_store && sa.pure_parallelism_est >= st.target_par) ||
         !ctx.hw_model.caps.supports_atomic(widest_output_type(node))) {
         return;
     }
@@ -2524,12 +2875,10 @@ void decide_atomic_stage(const DecisionCursor &cursor, const MappingWalkState &s
     if (!assoc.associative || !assoc.commutative || assoc.lhs_self_referential) {
         return;
     }
-    CPUCandidateConfig ccfg;
-    ccfg.rdom_strategy = RDomStrategy::AtomicParallel;
-    GPUCandidateConfig gcfg;
-    gcfg.rdom_strategy = RDomStrategy::AtomicParallel;
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(st.hierarchy);
+    plan.rdom_strategy = RDomStrategy::AtomicParallel;
     std::vector<EditOp> edits =
-        synthesize_rdom_update_edits(ctx, node, orig, ccfg, gcfg, sa.stage_index);
+        synthesize_rdom_update_edits(ctx, node, orig, plan, sa.stage_index);
     if (!edits.empty()) {
         cursor.emit("ParallelizeReduction:Atomic", node, node.subgraph_id,
                     parallelism_delta_ns(ctx, node, sa.pure_parallelism_est, st.target_par),
@@ -2547,10 +2896,11 @@ void decide_atomic_stage(const DecisionCursor &cursor, const MappingWalkState &s
 void decide_scatter_privatization(const DecisionCursor &cursor, const MappingWalkState &st,
                                   const FuncNode &node, const FuncScheduleSpec &spec) {
     const TacticContext &ctx = cursor.ctx;
+    const bool has_simt = st.hierarchy.has_simt_workgroups();
     if (node.is_output || spec.placement != PlacementKind::ComputeRoot ||
         spec.has_lock(ScheduleLock::Placement) || spec.stages.empty() ||
         has_staging(spec, StagingKind::SelfWrapRoot) ||
-        (st.is_gpu && node.root_bounds.size() > 2)) {
+        (has_simt && node.root_bounds.size() > 2)) {
         return;
     }
     const SimulatedStage sim = simulate_stage_loops(node, ctx.trace, spec.stages[0]);
@@ -2568,18 +2918,20 @@ void decide_scatter_privatization(const DecisionCursor &cursor, const MappingWal
     if (outer_var.empty()) {
         return;
     }
-    const MemoryType mem = st.is_gpu ? MemoryType::GPUShared : MemoryType::Stack;
+    const MemoryType mem = st.hierarchy.fast_tile_memory_type();
     const int vlanes = natural_vector_lanes(node, ctx.hw_model.raw_profile);
     const double delta = parallelism_delta_ns(ctx, node, 1, st.target_par);
 
-    propose_self_wrapper_func(cursor.out, "ParallelizeReduction:ScatterPrivatization", node,
-                              outer_var, mem, vlanes, delta,
-                              "privatized scatter updates per " + outer_var + " in " +
-                                  (st.is_gpu ? std::string("GPUShared") : std::string("Stack")) +
-                                  " via SelfWrapRoot");
+    propose_self_wrapper_func(
+        cursor.out, "ParallelizeReduction:ScatterPrivatization", node, outer_var, mem, vlanes,
+        delta,
+        "privatized scatter updates per " + outer_var + " in " +
+            (st.hierarchy.has_shared_scratchpad() ? std::string("GPUShared") :
+                                                    std::string("Stack")) +
+            " via SelfWrapRoot");
 
     const StageScheduleSpec *st1 = find_stage_spec(spec, 1);
-    if (st.is_gpu || st1 == nullptr || node.root_bounds.size() < 2) {
+    if (has_simt || st1 == nullptr || node.root_bounds.size() < 2) {
         return;
     }
     std::string row_var;
@@ -2650,9 +3002,9 @@ void decide_warp_lane_scatter_stage(const DecisionCursor &cursor, const MappingW
                                     const FuncNode &node, const FuncScheduleSpec &orig,
                                     const StageAnalysis &sa) {
     const TacticContext &ctx = cursor.ctx;
-    const int warp = ctx.hw_model.caps.warp_width;
-    if (!st.is_gpu || !ctx.hw_model.caps.supports_gpu_lanes || warp < 16 ||
-        node.root_bounds.size() > 2 || orig.placement != PlacementKind::ComputeRoot ||
+    const int warp = st.hierarchy.subgroup_width;
+    if (!st.hierarchy.has_simt_workgroups() || !hierarchy_supports_subgroup_lanes(st.hierarchy) ||
+        warp < 16 || node.root_bounds.size() > 2 || orig.placement != PlacementKind::ComputeRoot ||
         orig.memory_type == MemoryType::Tile || orig.has_lock(ScheduleLock::Stages) ||
         orig.has_lock(ScheduleLock::SplitFactors) || sa.rvars.empty() ||
         sa.has_sequential_self_dep ||
@@ -2763,7 +3115,7 @@ void decide_injective_scatter_stage(const DecisionCursor &cursor, const MappingW
     }
     const bool has_serial_outer_rvar = !serial_outer_rvars.empty();
 
-    if (st.is_gpu) {
+    if (st.hierarchy.has_simt_workgroups()) {
         // Halide forbids `GPUBlock` loops nested inside an outer `Serial` `piece` RVar; only emit
         // GPU `GPUBlock + GPUThread` when all RVars are injective (`!has_serial_outer_rvar`).
         if (has_serial_outer_rvar || sa.rvars.size() > 3) {
@@ -2776,7 +3128,7 @@ void decide_injective_scatter_stage(const DecisionCursor &cursor, const MappingW
             ust.reorder_vars.push_back(pd.var);
         }
 
-        const int warp = std::clamp(ctx.hw_model.caps.warp_width, 8, 64);
+        const int warp = std::clamp(st.hierarchy.subgroup_width, 8, 64);
         int64_t par_gain_pts = 1;
         for (size_t ri : active_inj) {
             par_gain_pts = saturating_mul_i64(par_gain_pts, sa.rvars[ri].extent_est);
@@ -2931,7 +3283,7 @@ void decide_cegar_utilization_and_locality(const DecisionCursor &cursor, const F
                                            const FuncScheduleSpec &orig,
                                            const FuncProfileMetrics &metrics) {
     const TacticContext &ctx = cursor.ctx;
-    if (node.is_extern || ctx.hw_model.caps.is_gpu ||
+    if (node.is_extern || ctx.hw_model.hierarchy.has_simt_workgroups() ||
         orig.placement == PlacementKind::ComputeInline || orig.stages.empty()) {
         return;
     }
@@ -3115,8 +3467,9 @@ void decide_cegar_tile_and_unroll(const DecisionCursor &cursor, const FuncNode &
                                   const FuncScheduleSpec &orig) {
     const TacticContext &ctx = cursor.ctx;
     const HardwareModel &hw_model = ctx.hw_model;
+    const ExecutionHierarchy &hierarchy = hw_model.hierarchy;
     const TacticsConfig &ttune = ctx.tuning.tactics;
-    const bool is_gpu = hw_model.caps.is_gpu;
+    const bool has_simt = hierarchy.has_simt_workgroups();
     if (orig.placement == PlacementKind::ComputeInline || orig.stages.empty() ||
         orig.has_lock(ScheduleLock::SplitFactors) || orig.has_lock(ScheduleLock::Stages) ||
         node.stages.empty() || node.stages[0].pure_dims.empty()) {
@@ -3125,8 +3478,8 @@ void decide_cegar_tile_and_unroll(const DecisionCursor &cursor, const FuncNode &
 
     const double base_delta = -0.08 * stage_est_ns(ctx, node);
     const int natural_v = natural_output_lanes(node, hw_model);
-    bool has_gpu_block_reg_link = is_gpu && orig.memory_type == MemoryType::Register;
-    if (is_gpu && !has_gpu_block_reg_link && cursor.has_attached_producers(node)) {
+    bool has_gpu_block_reg_link = has_simt && orig.memory_type == MemoryType::Register;
+    if (has_simt && !has_gpu_block_reg_link && cursor.has_attached_producers(node)) {
         has_gpu_block_reg_link = std::any_of(
             cursor.base.funcs.begin(), cursor.base.funcs.end(), [&](const FuncScheduleSpec &fs) {
                 return fs.placement == PlacementKind::ComputeAt &&
@@ -3165,14 +3518,14 @@ void decide_cegar_tile_and_unroll(const DecisionCursor &cursor, const FuncNode &
                 (is_x_axis && inner_min > 1 && (new_f % inner_min) != 0)) {
                 continue;
             }
-            if (is_gpu && inner_ann == LoopAnnotation::GPULane &&
-                new_f > hw_model.caps.warp_width) {
+            if (has_simt && inner_ann == LoopAnnotation::GPULane &&
+                new_f > hierarchy.subgroup_width) {
                 continue;
             }
-            if (is_gpu &&
+            if (has_simt &&
                 (inner_ann == LoopAnnotation::GPUThread || inner_ann == LoopAnnotation::GPULane) &&
-                new_f * cross > (std::max)(ttune.min_gpu_threads_per_block,
-                                           hw_model.caps.max_gpu_workgroup_threads)) {
+                new_f * cross >
+                    (std::max)(ttune.min_gpu_threads_per_block, hierarchy.max_workgroup_threads)) {
                 continue;
             }
             StageScheduleSpec mst = st0;
@@ -3324,7 +3677,8 @@ void decide_node_mapping(const DecisionCursor &cursor, MappingWalkState &st, con
                     } else if (unit->kind == ComputeUnitKind::MatrixTile && sa.stage_index == 1 &&
                                node.stages.size() == 2 &&
                                ((sa.pure_dims.size() == 2 && sa.rvars.size() == 1) ||
-                                (st.is_gpu && sa.pure_dims.size() == 3 && !sa.rvars.empty()))) {
+                                (st.hierarchy.has_simt_workgroups() && sa.pure_dims.size() == 3 &&
+                                 !sa.rvars.empty()))) {
                         decide_matrix_tile_unit(cursor, st, node, sa, *unit);
                     }
                 }

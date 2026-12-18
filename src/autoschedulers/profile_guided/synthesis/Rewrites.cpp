@@ -448,33 +448,15 @@ bool apply_staging_spec(ScheduleTree &tree,
 
 bool specialize_func(ScheduleTree &tree,
                      int func_idx,
-                     const std::vector<DimSpecializationSpec> &dim_specs,
-                     const std::vector<ParamGuardSpec> &param_guards,
                      const std::vector<StageSpecialization> &stage_specs,
-                     bool replace) {
+                     bool replace_existing) {
     FuncScheduleSpec *spec = unlocked_spec(tree, func_idx, ScheduleLock::Stages);
     if (spec == nullptr) {
         return false;
     }
-    if (replace) {
-        if (dim_specs.empty() && param_guards.empty() && stage_specs.empty()) {
-            spec->specializations.clear();
-            spec->param_guards.clear();
-            spec->stage_specializations.clear();
-            return true;
-        }
-        if (!dim_specs.empty()) {
-            spec->specializations = dim_specs;
-        }
-        if (!param_guards.empty()) {
-            spec->param_guards = param_guards;
-        }
-        if (!stage_specs.empty()) {
-            spec->stage_specializations = stage_specs;
-        }
+    if (replace_existing) {
+        spec->stage_specializations = stage_specs;
     } else {
-        spec->specializations.insert(spec->specializations.end(), dim_specs.begin(), dim_specs.end());
-        spec->param_guards.insert(spec->param_guards.end(), param_guards.begin(), param_guards.end());
         spec->stage_specializations.insert(spec->stage_specializations.end(),
                                            stage_specs.begin(), stage_specs.end());
     }

@@ -223,11 +223,16 @@ PGAS_TEST(footprint_invariant_hoisting_and_boundary_clamp_amortization) {
             saw_staged_clamp = true;
         }
         const FuncScheduleSpec *out_s = pgas_test::find_func_named(cand, "out_isp");
-        if (out_s && !out_s->specializations.empty() &&
-            out_s->specializations[0].dim_index == 2 &&
-            out_s->specializations[0].extent_val == 3) {
-            saw_specialized_out = true;
-            spec_cand_idx = ci;
+        if (out_s != nullptr) {
+            for (const StageSpecialization &ss : out_s->stage_specializations) {
+                for (const GuardAtom &ga : ss.guards) {
+                    if (ga.kind == GuardKind::DimEq && ga.param_name.empty() &&
+                        ga.dim_index == 2 && ga.value == 3) {
+                        saw_specialized_out = true;
+                        spec_cand_idx = ci;
+                    }
+                }
+            }
         }
     }
     PGAS_CHECK(saw_hoisted_lut);
@@ -295,13 +300,13 @@ PGAS_TEST(multi_consumer_cone_splitting_with_clone_in) {
     Pipeline p_multi({out_a, out_b});
     FuncGraphInfo dag_m = analyze_func_graph(p_multi, cpu_t, cpu_hw);
     ScheduleTree baseline_m = generate_baseline_schedule(dag_m, cpu_t, cpu_hw);
-    CPUCandidateConfig ccfg;
-    ccfg.lattice_level = FusionDepth::AllRoot;
-    ccfg.tile_y = 16;
+    ScopeTilePlan plan;
+    plan.lattice_level = FusionDepth::AllRoot;
+    plan.tile_y = 16;
     for (const FuncNode &n : dag_m.nodes) {
         if (n.is_output) {
             if (FuncScheduleSpec *fs = baseline_m.find_func(n.name)) {
-                apply_stage_schedules(*fs, n, nullptr, cpu_t, cpu_hw, ccfg, GPUCandidateConfig{}, GrammarConfig{});
+                apply_stage_schedules(*fs, n, nullptr, cpu_t, cpu_hw, plan, GrammarConfig{});
             }
         }
     }
@@ -702,9 +707,10 @@ PGAS_TEST(cheap_single_tap_conversion_inlines_across_subgraphs) {
     red4.set_estimates({{0, 256}, {0, 256}, {0, 7}, {0, 7}});
     FuncGraphInfo dr4 = analyze_func_graph(Pipeline(red4), cuda_t, gpu_hw);
     FuncScheduleSpec sr4 = build_safe_root_func_spec(*dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw);
-    GPUCandidateConfig gcfg;
+    const HardwareModel gpu_hm = HardwareModel::from_profile(cuda_t, gpu_hw);
+    ScopeTilePlan gplan = ScopeTilePlan::for_hierarchy(gpu_hm.hierarchy);
     apply_stage_schedules(
-        sr4, *dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hw, CPUCandidateConfig{}, gcfg, GrammarConfig{});
+        sr4, *dr4.find_node(red4.name()), nullptr, cuda_t, gpu_hm, gplan, GrammarConfig{});
     bool b_is_block = false;
     for (const LoopBinding &lb : sr4.stages[0].bindings) {
         if (lb.annotation == LoopAnnotation::GPUBlock && lb.var.find("pg_bz") == 0) {

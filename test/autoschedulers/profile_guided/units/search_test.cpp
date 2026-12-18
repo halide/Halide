@@ -768,7 +768,7 @@ PGAS_TEST(wrap_edge_gpu_threadgroup_cap_clamped_against_3d_host) {
     const Subgraph &sg = dag.subgraphs[0];
     const FuncNode *out_n = dag.find_node(out.name());
     const FuncNode *pw_n = dag.find_node(pw.name());
-    const FuncNode *filt_n = dag.find_node("we_filt_im");
+    const FuncNode *filt_n = pgas_test::find_node_named(dag, "we_filt_im");
     PGAS_CHECK(out_n != nullptr && pw_n != nullptr && filt_n != nullptr);
 
     ScheduleTree cand = safe_root_schedule(dag, gpu_t, gpu_hw);

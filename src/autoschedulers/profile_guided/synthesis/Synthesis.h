@@ -6,6 +6,7 @@
 
 #include "Config.h"
 #include "analysis/Dataflow.h"
+#include "hardware/Model.h"
 #include "hardware/Profile.h"
 #include "schedule/Schedule.h"
 
@@ -32,47 +33,55 @@ enum class RDomStrategy {
     AtomicParallel = 2,
 };
 
-struct CPUCandidateConfig {
+// Unified, device-agnostic tile, residency, and reduction plan parameterized over `ExecutionHierarchy`.
+struct ScopeTilePlan {
+    // Shared topology & reduction policy across all execution hierarchies
     FusionDepth lattice_level = FusionDepth::OuterTileComputeAt;
     bool allow_inline = true;
-    int vec_width_mult = 1;  // Multiplier k in k * natural_vector_size(T_stage)
-    int tile_x = 0;          // 0 = 1D scanline; >0 = outer X-tile synthesized from F_outer(x)
-    int tile_y = 32;         // Outer Y-strip/tile synthesized from F_outer(y)
-    int unroll_x = 1;        // Bounded by Live-SSA / accumulator register cap
-    int unroll_y = 1;        // Bounded by Live-SSA / accumulator register cap
-    int unroll_c = 1;        // Third-axis register accumulator tile factor
-    int phase_y = 1;         // Subgraph modular Y phase period (e.g. Bayer/interleave `y % 2`)
-    int rvar_chunk = 0;      // >0 splits dominant RVar into (ro, ri, rvar_chunk) for tile staging
+    RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
+    int rvar_chunk = 0;     // >0 splits dominant RVar into (ro, ri, rvar_chunk) for tile staging
+    int rfactor_split = 4;  // Parallel slices for RFactorParallel
+
+    // Scope-indexed spatial, workgroup, SIMD, and register blocking:
+    // - Host/CPU hierarchies (`!hierarchy.has_simt_workgroups()`):
+    //   `tile_x`, `tile_y` = outer cache/task tile (0 = 1D scanline on x);
+    //   `vec_width_mult` = SIMD lane multiplier `k * V`;
+    //   `micro_x`, `micro_y`, `micro_c` = per-lane register unroll factors.
+    // - SIMT workgroup hierarchies (`hierarchy.has_simt_workgroups()`):
+    //   `workgroup_x`, `workgroup_y` = threadgroup shape `(bx, by)`;
+    //   `micro_x`, `micro_y` = per-thread coarsening factors `(coarsen_x, coarsen_y)`.
+    int tile_x = 0;
+    int tile_y = 32;
+    int workgroup_x = 16;
+    int workgroup_y = 16;
+    int vec_width_mult = 1;
+    int micro_x = 1;
+    int micro_y = 1;
+    int micro_c = 1;
+    int phase_y = 1;
+
+    // Residency, staging, and loop-lowering modifiers
     bool inner_permute_non_stride1 = false;
     bool transpose_tile_l1 = false;
     bool fuse_outer_parallel = true;
     bool enable_explicit_fold = false;
     bool enable_async_ring = false;
     bool enable_prefetch = false;
+    bool stage_rvar_in_fast_tile = false;
+    bool use_async_copy_engine = false;
+    bool use_subgroup_lanes = false;
     bool prefer_reuse_axis = false;
-    bool enable_compute_with = false;
-    bool self_wrap_scatter = false;
-    RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
-    int rfactor_split = 4;
-};
-
-struct GPUCandidateConfig {
-    int bx = 16;
-    int by = 16;
-    int coarsen_x = 1;
-    int coarsen_y = 1;
-    int rvar_chunk = 0;
-    bool stage_rvar_in_shared = false;
-    bool use_async_shared_copy = false;
-    bool prefer_reuse_axis = false;
-    bool use_gpu_lanes = false;
     bool enable_compute_with = false;
     bool self_wrap_scatter = false;
     bool allow_round_up_outer = false;
-    FusionDepth lattice_level = FusionDepth::OuterTileComputeAt;
-    bool allow_inline = true;
-    RDomStrategy rdom_strategy = RDomStrategy::RegisterAccum;
-    int rfactor_split = 8;
+
+    static ScopeTilePlan for_hierarchy(const ExecutionHierarchy &h) {
+        ScopeTilePlan p;
+        if (h.has_simt_workgroups()) {
+            p.rfactor_split = 8;
+        }
+        return p;
+    }
 };
 
 // Prefixes of loop names that placement matches in consumer scope paths: the outer loop of a

@@ -253,15 +253,13 @@ void append_stage_plan_ops(int func_idx,
 std::vector<EditOp> synthesize_stage_plan_edits(const TacticContext &ctx,
                                                 const FuncNode &node,
                                                 const FuncScheduleSpec &orig,
-                                                const CPUCandidateConfig &ccfg,
-                                                const GPUCandidateConfig &gcfg,
+                                                const ScopeTilePlan &plan,
                                                 const std::vector<int64_t> *box = nullptr);
 
 std::vector<EditOp> synthesize_rdom_update_edits(const TacticContext &ctx,
                                                  const FuncNode &node,
                                                  const FuncScheduleSpec &orig,
-                                                 const CPUCandidateConfig &ccfg,
-                                                 const GPUCandidateConfig &gcfg,
+                                                 const ScopeTilePlan &plan,
                                                  int required_atomic_stage = -1);
 
 // Physics-grounded analytical `estimated_delta_ns` estimators (negative = faster than `base_tree`).

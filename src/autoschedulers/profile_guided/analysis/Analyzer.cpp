@@ -84,13 +84,78 @@ std::optional<int64_t> try_eval_const_i64(const Expr &e) {
     return std::nullopt;
 }
 
-std::optional<int64_t> try_eval_estimated_i64(const Expr &e,
-                                              const Scope<Interval> &scope,
-                                              bool take_upper) {
+struct ActiveEstimateSubs {
+    std::map<std::string, Expr> owned;
+    const std::map<std::string, Expr> *ptr = nullptr;
+
+    const std::map<std::string, Expr> &get() const {
+        return ptr != nullptr ? *ptr : owned;
+    }
+
+    bool empty() const {
+        return get().empty();
+    }
+
+    Expr apply_and_simplify(const Expr &e) const {
+        if (!e.defined() || empty()) {
+            return e;
+        }
+        return substitute_argument_estimates_safe(get(), e, /*simplify_if_changed=*/true);
+    }
+};
+
+ActiveEstimateSubs make_active_estimate_subs(
+    const std::map<std::string, Expr> &estimate_subs,
+    const std::vector<std::string> &pure_args,
+    const Definition *def = nullptr) {
+    ActiveEstimateSubs out;
+    if (estimate_subs.empty()) {
+        out.ptr = &estimate_subs;
+        return out;
+    }
+    bool any_collision = false;
+    for (const std::string &a : pure_args) {
+        if (estimate_subs.find(a) != estimate_subs.end()) {
+            any_collision = true;
+            break;
+        }
+    }
+    if (!any_collision && def != nullptr && def->defined()) {
+        for (const ReductionVariable &rv : def->schedule().rvars()) {
+            if (estimate_subs.find(rv.var) != estimate_subs.end()) {
+                any_collision = true;
+                break;
+            }
+        }
+    }
+    if (!any_collision) {
+        out.ptr = &estimate_subs;
+        return out;
+    }
+    out.owned = estimate_subs;
+    for (const std::string &a : pure_args) {
+        out.owned.erase(a);
+    }
+    if (def != nullptr && def->defined()) {
+        for (const ReductionVariable &rv : def->schedule().rvars()) {
+            out.owned.erase(rv.var);
+        }
+    }
+    return out;
+}
+
+std::optional<int64_t> try_eval_estimated_i64(
+    const Expr &e,
+    const Scope<Interval> &scope,
+    bool take_upper,
+    const std::map<std::string, Expr> *estimate_subs = nullptr) {
     if (!e.defined()) {
         return std::nullopt;
     }
-    Expr s = simplify(substitute_var_estimates(e));
+    Expr sub_e = (estimate_subs != nullptr && !estimate_subs->empty()) ?
+                     substitute_argument_estimates_safe(*estimate_subs, e, /*simplify_if_changed=*/true) :
+                     e;
+    Expr s = substitute_var_estimates(sub_e);
     if (auto v = try_eval_const_i64(s)) {
         return v;
     }
@@ -99,7 +164,10 @@ std::optional<int64_t> try_eval_estimated_i64(const Expr &e,
     if (!target_bound.defined()) {
         return std::nullopt;
     }
-    return try_eval_const_i64(substitute_var_estimates(target_bound));
+    Expr sub_b = (estimate_subs != nullptr && !estimate_subs->empty()) ?
+                     substitute_argument_estimates_safe(*estimate_subs, target_bound, /*simplify_if_changed=*/true) :
+                     target_bound;
+    return try_eval_const_i64(substitute_var_estimates(sub_b));
 }
 
 bool is_channel_dim_name(const std::string &var) {
@@ -150,10 +218,24 @@ Interval make_scalar_param_interval(const Parameter &p) {
 
 Scope<Interval> build_parameter_scope(const std::vector<Function> &outputs,
                                       const std::vector<Stmt> &requirements,
-                                      const FuncGraphConfig &dtune) {
+                                      const FuncGraphConfig &dtune,
+                                      const std::map<std::string, Expr> &estimate_subs) {
     Scope<Interval> scope;
     Stmt req_stmt = requirements.empty() ? Stmt() : Block::make(requirements);
     std::vector<InferredArgument> inferred = Halide::Internal::infer_arguments(req_stmt, outputs);
+
+    // Bind scalar parameters first so buffer constraints/estimates referencing scalar Params resolve.
+    for (const InferredArgument &ia : inferred) {
+        if (ia.arg.name == "__user_context" || !ia.param.defined() || ia.param.is_buffer()) {
+            continue;
+        }
+        const Parameter &p = ia.param;
+        if (auto it = estimate_subs.find(p.name()); it != estimate_subs.end() && it->second.defined()) {
+            scope.push(p.name(), Interval(it->second, it->second));
+        } else {
+            scope.push(p.name(), make_scalar_param_interval(p));
+        }
+    }
 
     for (const InferredArgument &ia : inferred) {
         if (ia.arg.name == "__user_context") {
@@ -162,35 +244,34 @@ Scope<Interval> build_parameter_scope(const std::vector<Function> &outputs,
         if (ia.param.defined()) {
             const Parameter &p = ia.param;
             if (!p.is_buffer()) {
-                scope.push(p.name(), make_scalar_param_interval(p));
-            } else {
-                int dims = p.dimensions();
-                Buffer<> bound = p.buffer();
-                for (int d = 0; d < dims; ++d) {
-                    int64_t min_v = 0;
-                    int64_t ext_v = (d == 2 && dims == 3) ?
-                                        (std::max)(1, dtune.default_channel_extent) :
-                                        (std::max)(1, dtune.default_spatial_extent);
-                    if (bound.defined()) {
-                        min_v = bound.dim(d).min();
-                        ext_v = bound.dim(d).extent();
-                    } else {
-                        if (auto cm = try_eval_estimated_i64(p.min_constraint(d), scope, false)) {
-                            min_v = *cm;
-                        } else if (auto em = try_eval_estimated_i64(p.min_constraint_estimate(d), scope, false)) {
-                            min_v = *em;
-                        }
-                        if (auto ce = try_eval_estimated_i64(p.extent_constraint(d), scope, true)) {
-                            ext_v = std::max<int64_t>(1, *ce);
-                        } else if (auto ee = try_eval_estimated_i64(p.extent_constraint_estimate(d), scope, true)) {
-                            ext_v = std::max<int64_t>(1, *ee);
-                        }
+                continue;
+            }
+            int dims = p.dimensions();
+            Buffer<> bound = p.buffer();
+            for (int d = 0; d < dims; ++d) {
+                int64_t min_v = 0;
+                int64_t ext_v = (d == 2 && dims == 3) ?
+                                    (std::max)(1, dtune.default_channel_extent) :
+                                    (std::max)(1, dtune.default_spatial_extent);
+                if (bound.defined()) {
+                    min_v = bound.dim(d).min();
+                    ext_v = bound.dim(d).extent();
+                } else {
+                    if (auto cm = try_eval_estimated_i64(p.min_constraint(d), scope, false, &estimate_subs)) {
+                        min_v = *cm;
+                    } else if (auto em = try_eval_estimated_i64(p.min_constraint_estimate(d), scope, false, &estimate_subs)) {
+                        min_v = *em;
                     }
-                    Expr min_e = clamp_i32_expr(min_v);
-                    Expr ext_e = clamp_i32_expr(std::max<int64_t>(1, ext_v));
-                    scope.push(p.name() + ".min." + std::to_string(d), Interval(min_e, min_e));
-                    scope.push(p.name() + ".extent." + std::to_string(d), Interval(ext_e, ext_e));
+                    if (auto ce = try_eval_estimated_i64(p.extent_constraint(d), scope, true, &estimate_subs)) {
+                        ext_v = std::max<int64_t>(1, *ce);
+                    } else if (auto ee = try_eval_estimated_i64(p.extent_constraint_estimate(d), scope, true, &estimate_subs)) {
+                        ext_v = std::max<int64_t>(1, *ee);
+                    }
                 }
+                Expr min_e = clamp_i32_expr(min_v);
+                Expr ext_e = clamp_i32_expr(std::max<int64_t>(1, ext_v));
+                scope.push(p.name() + ".min." + std::to_string(d), Interval(min_e, min_e));
+                scope.push(p.name() + ".extent." + std::to_string(d), Interval(ext_e, ext_e));
             }
         } else if (ia.buffer.defined()) {
             const Buffer<> &b = ia.buffer;
@@ -227,6 +308,86 @@ FuncValueBounds build_safe_func_value_bounds(const std::vector<std::string> &ord
         }
     }
     return fb;
+}
+
+// Refines `base_fb` with `estimate_subs` (and extracts finite integer intervals on pure integer
+// Funcs such as clamped sample-offset tables even when `order.size() > max_dag_nodes`), writing
+// constant-only integer value bounds to `const_int_fb_out` for `Dataflow` box queries.
+FuncValueBounds build_estimated_func_value_bounds(const std::vector<std::string> &order,
+                                                  const std::map<std::string, Function> &env,
+                                                  const FuncValueBounds &base_fb,
+                                                  const std::map<std::string, Expr> &estimate_subs,
+                                                  FuncValueBounds &const_int_fb_out) {
+    const_int_fb_out.clear();
+    if (estimate_subs.empty()) {
+        return base_fb;
+    }
+
+    FuncValueBounds est_fb = base_fb;
+    for (auto &[key, iv] : est_fb) {
+        if (iv.has_lower_bound()) {
+            iv.min = substitute_argument_estimates_safe(estimate_subs, iv.min, /*simplify_if_changed=*/true);
+        }
+        if (iv.has_upper_bound()) {
+            iv.max = substitute_argument_estimates_safe(estimate_subs, iv.max, /*simplify_if_changed=*/true);
+        }
+        auto lo = iv.has_lower_bound() ? try_eval_const_i64(iv.min) : std::nullopt;
+        auto hi = iv.has_upper_bound() ? try_eval_const_i64(iv.max) : std::nullopt;
+        if (lo && hi && *hi >= *lo && *lo >= -kMaxScopeI32 && *hi <= kMaxScopeI32) {
+            Type val_t = iv.min.type().element_of();
+            const_int_fb_out[key] = Interval(simplify(cast(val_t, clamp_i32_expr(*lo))),
+                                             simplify(cast(val_t, clamp_i32_expr(*hi))));
+        }
+    }
+
+    for (const std::string &fname : order) {
+        auto it = env.find(fname);
+        if (it == env.end()) {
+            continue;
+        }
+        const Function &f = it->second;
+        if (!f.is_pure() || f.has_extern_definition() || !f.definition().specializations().empty()) {
+            continue;
+        }
+        const auto &types = f.output_types();
+        const auto &vals = f.definition().values();
+        bool any_int_output = false;
+        for (size_t j = 0; j < types.size() && j < vals.size(); ++j) {
+            Type t = types[j].element_of();
+            if ((t.is_int() || t.is_uint()) && !t.is_handle() &&
+                const_int_fb_out.find({f.name(), static_cast<int>(j)}) == const_int_fb_out.end()) {
+                any_int_output = true;
+                break;
+            }
+        }
+        if (!any_int_output) {
+            continue;
+        }
+        Scope<Interval> arg_scope;
+        for (const std::string &a : f.args()) {
+            arg_scope.push(a, Interval::everything());
+        }
+        ActiveEstimateSubs f_subs = make_active_estimate_subs(estimate_subs, f.args(), &f.definition());
+        for (size_t j = 0; j < types.size() && j < vals.size(); ++j) {
+            Type t = types[j].element_of();
+            std::pair<std::string, int> key{f.name(), static_cast<int>(j)};
+            if ((!t.is_int() && !t.is_uint()) || t.is_handle() ||
+                const_int_fb_out.find(key) != const_int_fb_out.end() || !vals[j].defined()) {
+                continue;
+            }
+            Expr v_est = f_subs.apply_and_simplify(vals[j]);
+            Interval iv = bounds_of_expr_in_scope(v_est, arg_scope, const_int_fb_out);
+            auto lo = iv.has_lower_bound() ? try_eval_const_i64(iv.min) : std::nullopt;
+            auto hi = iv.has_upper_bound() ? try_eval_const_i64(iv.max) : std::nullopt;
+            if (lo && hi && *hi >= *lo && *lo >= -kMaxScopeI32 && *hi <= kMaxScopeI32) {
+                Interval tight(simplify(cast(t, clamp_i32_expr(*lo))),
+                               simplify(cast(t, clamp_i32_expr(*hi))));
+                est_fb[key] = tight;
+                const_int_fb_out[key] = tight;
+            }
+        }
+    }
+    return est_fb;
 }
 
 void merge_box_map(std::map<std::string, Box> &dst, const std::map<std::string, Box> &src) {
@@ -731,6 +892,7 @@ struct PartialDimBound {
 void bound_from_schedule(const Function &fn,
                          const std::string &var,
                          const Scope<Interval> &param_scope,
+                         const std::map<std::string, Expr> &estimate_subs,
                          PartialDimBound &b) {
     const auto &sched_bounds = fn.schedule().bounds();
     auto sb_it = sched_bounds.find(var);
@@ -740,13 +902,13 @@ void bound_from_schedule(const Function &fn,
     if (auto cm = try_eval_const_i64(sb_it->second.min)) {
         b.min = *cm;
         b.min_is_const = true;
-    } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false)) {
+    } else if (auto em = try_eval_estimated_i64(sb_it->second.min, param_scope, false, &estimate_subs)) {
         b.min = *em;
     }
     if (auto ce = try_eval_const_i64(sb_it->second.extent)) {
         b.extent = std::max<int64_t>(1, *ce);
         b.extent_is_const = true;
-    } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true)) {
+    } else if (auto ee = try_eval_estimated_i64(sb_it->second.extent, param_scope, true, &estimate_subs)) {
         b.extent = std::max<int64_t>(1, *ee);
     }
 }
@@ -755,6 +917,7 @@ void bound_from_schedule(const Function &fn,
 void bound_from_output_buffer(const Function &fn,
                               int d,
                               const Scope<Interval> &param_scope,
+                              const std::map<std::string, Expr> &estimate_subs,
                               PartialDimBound &b) {
     const auto &out_bufs = fn.output_buffers();
     if (out_bufs.empty() || d >= out_bufs[0].dimensions()) {
@@ -773,14 +936,14 @@ void bound_from_output_buffer(const Function &fn,
             b.min = *cm;
             b.min_is_const = true;
         } else {
-            b.min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false);
+            b.min = try_eval_estimated_i64(ob.min_constraint(d), param_scope, false, &estimate_subs);
         }
     }
     if (!b.extent) {
         if (auto ce = try_eval_const_i64(ob.extent_constraint(d))) {
             b.extent = std::max<int64_t>(1, *ce);
             b.extent_is_const = true;
-        } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true)) {
+        } else if (auto ee = try_eval_estimated_i64(ob.extent_constraint(d), param_scope, true, &estimate_subs)) {
             b.extent = std::max<int64_t>(1, *ee);
         }
     }
@@ -791,6 +954,7 @@ void bound_from_estimates(const Function &fn,
                           const std::string &var,
                           int d,
                           const Scope<Interval> &param_scope,
+                          const std::map<std::string, Expr> &estimate_subs,
                           PartialDimBound &b) {
     const auto &sched_estimates = fn.schedule().estimates();
     for (int e_idx = static_cast<int>(sched_estimates.size()) - 1; e_idx >= 0; --e_idx) {
@@ -798,10 +962,10 @@ void bound_from_estimates(const Function &fn,
             continue;
         }
         if (!b.min && sched_estimates[e_idx].min.defined()) {
-            b.min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false);
+            b.min = try_eval_estimated_i64(sched_estimates[e_idx].min, param_scope, false, &estimate_subs);
         }
         if (!b.extent && sched_estimates[e_idx].extent.defined()) {
-            if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true)) {
+            if (auto ee = try_eval_estimated_i64(sched_estimates[e_idx].extent, param_scope, true, &estimate_subs)) {
                 b.extent = std::max<int64_t>(1, *ee);
             }
         }
@@ -813,10 +977,10 @@ void bound_from_estimates(const Function &fn,
     if (!b.complete() && !out_bufs.empty() && d < out_bufs[0].dimensions()) {
         const Parameter &ob = out_bufs[0];
         if (!b.min) {
-            b.min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false);
+            b.min = try_eval_estimated_i64(ob.min_constraint_estimate(d), param_scope, false, &estimate_subs);
         }
         if (!b.extent) {
-            if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true)) {
+            if (auto ee = try_eval_estimated_i64(ob.extent_constraint_estimate(d), param_scope, true, &estimate_subs)) {
                 b.extent = std::max<int64_t>(1, *ee);
             }
         }
@@ -880,9 +1044,12 @@ void bound_from_const_required_box(const Function &fn,
 }
 
 // A symbolic interval (propagated requirement or update write), when it evaluates to a sane range.
-void bound_from_interval(const Interval &iv, const Scope<Interval> &param_scope, PartialDimBound &b) {
-    auto bmin = try_eval_estimated_i64(iv.min, param_scope, false);
-    auto bmax = try_eval_estimated_i64(iv.max, param_scope, true);
+void bound_from_interval(const Interval &iv,
+                         const Scope<Interval> &param_scope,
+                         const std::map<std::string, Expr> &estimate_subs,
+                         PartialDimBound &b) {
+    auto bmin = try_eval_estimated_i64(iv.min, param_scope, false, &estimate_subs);
+    auto bmax = try_eval_estimated_i64(iv.max, param_scope, true, &estimate_subs);
     if (bmin && bmax && *bmax >= *bmin && (*bmax - *bmin + 1) <= kMaxSaneDimExtent) {
         if (!b.min) {
             b.min = *bmin;
@@ -902,25 +1069,26 @@ DimBound resolve_func_dim_bound(const Function &fn,
                                 int dims,
                                 const FuncGraphConfig &dtune,
                                 const Scope<Interval> &param_scope,
+                                const std::map<std::string, Expr> &estimate_subs,
                                 const Box *propagated_req_box,
                                 const Box &update_provided_box,
                                 const Box *const_req_box,
                                 const Box &const_update_box) {
     const std::string &var = fn.args()[d];
     PartialDimBound b;
-    bound_from_schedule(fn, var, param_scope, b);
-    bound_from_output_buffer(fn, d, param_scope, b);
+    bound_from_schedule(fn, var, param_scope, estimate_subs, b);
+    bound_from_output_buffer(fn, d, param_scope, estimate_subs, b);
     if (!b.complete()) {
-        bound_from_estimates(fn, var, d, param_scope, b);
+        bound_from_estimates(fn, var, d, param_scope, estimate_subs, b);
     }
     if (!is_output && !b.complete() && const_req_box != nullptr) {
         bound_from_const_required_box(fn, d, *const_req_box, const_update_box, b);
     }
     if (!b.complete() && propagated_req_box != nullptr && static_cast<size_t>(d) < propagated_req_box->size()) {
-        bound_from_interval((*propagated_req_box)[d], param_scope, b);
+        bound_from_interval((*propagated_req_box)[d], param_scope, estimate_subs, b);
     }
     if (!b.complete() && static_cast<size_t>(d) < update_provided_box.size()) {
-        bound_from_interval(update_provided_box[d], param_scope, b);
+        bound_from_interval(update_provided_box[d], param_scope, estimate_subs, b);
     }
 
     DimBound db;
@@ -938,9 +1106,11 @@ DimBound resolve_func_dim_bound(const Function &fn,
 void propagate_root_bounds_backward(const std::vector<std::string> &order,
                                     const FuncGraphConfig &dtune,
                                     const Scope<Interval> &param_scope,
-                                    const FuncValueBounds &func_val_bounds,
+                                    const FuncValueBounds &const_func_val_bounds,
+                                    const FuncValueBounds &est_func_val_bounds,
                                     FuncGraphInfo &dag) {
     const int num_nodes = static_cast<int>(dag.nodes.size());
+    const std::map<std::string, Expr> &estimate_subs = dag.estimate_substitutions;
     std::map<std::string, Box> required_boxes;
     std::map<std::string, Box> const_required_boxes;
 
@@ -966,13 +1136,14 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
         Box const_update_box;
         if (!node.is_extern && !fn.updates().empty()) {
             for (const Definition &upd : fn.updates()) {
+                ActiveEstimateSubs upd_subs = make_active_estimate_subs(estimate_subs, fn.args(), &upd);
                 Scope<Interval> upd_scope;
                 Scope<Interval> const_upd_scope;
                 upd_scope.set_containing_scope(&param_scope);
                 for (const ReductionVariable &rv : upd.schedule().rvars()) {
-                    int64_t rmin = try_eval_estimated_i64(rv.min, param_scope, false).value_or(0);
+                    int64_t rmin = try_eval_estimated_i64(rv.min, param_scope, false, &upd_subs.get()).value_or(0);
                     int64_t rext = std::max<int64_t>(
-                        1, try_eval_estimated_i64(rv.extent, param_scope, true)
+                        1, try_eval_estimated_i64(rv.extent, param_scope, true, &upd_subs.get())
                                .value_or(dtune.default_high_dim_extent));
                     push_dim_interval(upd_scope, rv.var, rmin, rext);
                     auto crmin = try_eval_const_i64(rv.min);
@@ -984,18 +1155,20 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
                 Box b(upd.args().size());
                 Box cb(upd.args().size());
                 for (size_t d = 0; d < upd.args().size(); ++d) {
-                    b[d] = bounds_of_expr_in_scope(upd.args()[d], upd_scope, func_val_bounds);
-                    cb[d] = bounds_of_expr_in_scope(upd.args()[d], const_upd_scope, func_val_bounds);
+                    Expr lhs_est = upd_subs.apply_and_simplify(upd.args()[d]);
+                    b[d] = bounds_of_expr_in_scope(lhs_est, upd_scope, est_func_val_bounds);
+                    cb[d] = bounds_of_expr_in_scope(upd.args()[d], const_upd_scope, const_func_val_bounds);
                 }
                 merge_boxes(update_provided_box, b);
                 merge_boxes(const_update_box, cb);
             }
         }
 
+        ActiveEstimateSubs pure_subs = make_active_estimate_subs(estimate_subs, fn.args(), nullptr);
         int64_t pts = 1;
         for (int d = 0; d < dims; ++d) {
             node.root_bounds[d] = resolve_func_dim_bound(
-                fn, node.is_output, d, dims, dtune, param_scope,
+                fn, node.is_output, d, dims, dtune, param_scope, pure_subs.get(),
                 req_box_ptr, update_provided_box, creq_box_ptr, const_update_box);
             pts = saturating_mul_i64_half_max(pts, std::max<int64_t>(1, node.root_bounds[d].extent_est));
         }
@@ -1015,12 +1188,14 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
 
         if (node.is_extern) {
             if (fn.extern_definition_proxy_expr().defined()) {
+                Expr proxy_est = pure_subs.apply_and_simplify(fn.extern_definition_proxy_expr());
                 merge_box_map(required_boxes,
-                              boxes_required(fn.extern_definition_proxy_expr(), pure_scope, func_val_bounds));
+                              boxes_required(proxy_est, pure_scope, est_func_val_bounds));
             }
             for (const ExternFuncArgument &ext_arg : fn.extern_arguments()) {
                 if (ext_arg.is_expr() && ext_arg.expr.defined()) {
-                    merge_box_map(required_boxes, boxes_required(ext_arg.expr, pure_scope, func_val_bounds));
+                    Expr arg_est = pure_subs.apply_and_simplify(ext_arg.expr);
+                    merge_box_map(required_boxes, boxes_required(arg_est, pure_scope, est_func_val_bounds));
                 } else if (ext_arg.is_func() && ext_arg.func.defined() &&
                            !fn.extern_definition_proxy_expr().defined()) {
                     Function prod_fn(ext_arg.func);
@@ -1046,14 +1221,15 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
             if (!def.defined()) {
                 return;
             }
+            ActiveEstimateSubs st_subs = make_active_estimate_subs(estimate_subs, fn.args(), &def);
             Scope<Interval> stage_scope;
             Scope<Interval> const_stage_scope;
             stage_scope.set_containing_scope(&pure_scope);
             const_stage_scope.set_containing_scope(&const_pure_scope);
             for (const ReductionVariable &rv : def.schedule().rvars()) {
-                int64_t rmin = try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
+                int64_t rmin = try_eval_estimated_i64(rv.min, stage_scope, false, &st_subs.get()).value_or(0);
                 int64_t rext = std::max<int64_t>(
-                    1, try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(kDefaultRVarExtent));
+                    1, try_eval_estimated_i64(rv.extent, stage_scope, true, &st_subs.get()).value_or(kDefaultRVarExtent));
                 push_dim_interval(stage_scope, rv.var, rmin, rext);
                 auto crmin = try_eval_const_i64(rv.min);
                 auto crext = try_eval_const_i64(rv.extent);
@@ -1063,19 +1239,22 @@ void propagate_root_bounds_backward(const std::vector<std::string> &order,
             }
             for (const Expr &v : def.values()) {
                 if (v.defined()) {
-                    merge_box_map(required_boxes, boxes_required(v, stage_scope, func_val_bounds));
-                    merge_box_map(const_required_boxes, boxes_required(v, const_stage_scope, func_val_bounds));
+                    merge_box_map(required_boxes,
+                                  boxes_required(st_subs.apply_and_simplify(v), stage_scope, est_func_val_bounds));
+                    merge_box_map(const_required_boxes, boxes_required(v, const_stage_scope, const_func_val_bounds));
                 }
             }
             for (const Expr &a : def.args()) {
                 if (a.defined()) {
-                    merge_box_map(required_boxes, boxes_required(a, stage_scope, func_val_bounds));
-                    merge_box_map(const_required_boxes, boxes_required(a, const_stage_scope, func_val_bounds));
+                    merge_box_map(required_boxes,
+                                  boxes_required(st_subs.apply_and_simplify(a), stage_scope, est_func_val_bounds));
+                    merge_box_map(const_required_boxes, boxes_required(a, const_stage_scope, const_func_val_bounds));
                 }
             }
             if (def.predicate().defined()) {
-                merge_box_map(required_boxes, boxes_required(def.predicate(), stage_scope, func_val_bounds));
-                merge_box_map(const_required_boxes, boxes_required(def.predicate(), const_stage_scope, func_val_bounds));
+                merge_box_map(required_boxes,
+                              boxes_required(st_subs.apply_and_simplify(def.predicate()), stage_scope, est_func_val_bounds));
+                merge_box_map(const_required_boxes, boxes_required(def.predicate(), const_stage_scope, const_func_val_bounds));
             }
         };
 
@@ -1684,6 +1863,7 @@ void partition_func_graph_into_subgraphs(const TuningConfig &tuning, FuncGraphIn
 struct GraphAnalysisInputs {
     const Scope<Interval> &param_scope;
     const FuncValueBounds &func_val_bounds;
+    const std::map<std::string, Expr> &estimate_subs;
     const FuncGraphConfig &dtune;
     const std::unordered_map<std::string, int> &lookup_index;
 };
@@ -1832,8 +2012,11 @@ std::vector<DimBound> build_stage_pure_dims(const std::vector<std::string> &f_ar
 
 // RVar bounds of a stage, estimated with the Func's root bounds in scope.
 std::vector<DimBound> build_stage_rvars(const Definition &def,
+                                        const std::vector<std::string> &f_args,
                                         const std::vector<DimBound> &root_bounds,
-                                        const Scope<Interval> &param_scope) {
+                                        const Scope<Interval> &param_scope,
+                                        const std::map<std::string, Expr> &estimate_subs) {
+    ActiveEstimateSubs st_subs = make_active_estimate_subs(estimate_subs, f_args, &def);
     Scope<Interval> stage_scope;
     stage_scope.set_containing_scope(&param_scope);
     for (const DimBound &db : root_bounds) {
@@ -1843,8 +2026,8 @@ std::vector<DimBound> build_stage_rvars(const Definition &def,
     for (const ReductionVariable &rv : def.schedule().rvars()) {
         auto cmin = try_eval_const_i64(rv.min);
         auto cext = try_eval_const_i64(rv.extent);
-        int64_t rmin = cmin ? *cmin : try_eval_estimated_i64(rv.min, stage_scope, false).value_or(0);
-        int64_t rext = cext ? *cext : try_eval_estimated_i64(rv.extent, stage_scope, true).value_or(kDefaultRVarExtent);
+        int64_t rmin = cmin ? *cmin : try_eval_estimated_i64(rv.min, stage_scope, false, &st_subs.get()).value_or(0);
+        int64_t rext = cext ? *cext : try_eval_estimated_i64(rv.extent, stage_scope, true, &st_subs.get()).value_or(kDefaultRVarExtent);
         rext = std::clamp<int64_t>(rext, 1, kMaxSaneDimExtent);
 
         DimBound rdb;
@@ -1920,9 +2103,22 @@ struct ProbeBoxes {
 };
 
 ProbeBoxes compute_probe_boxes(const Definition &def,
+                               const std::vector<std::string> &f_args,
                                const std::vector<DimBound> &root_bounds,
                                const std::vector<DimBound> &rvars,
                                const GraphAnalysisInputs &in) {
+    ActiveEstimateSubs st_subs = make_active_estimate_subs(in.estimate_subs, f_args, &def);
+    std::vector<Expr> est_values;
+    est_values.reserve(def.values().size());
+    for (const Expr &v : def.values()) {
+        est_values.push_back(st_subs.apply_and_simplify(v));
+    }
+    std::vector<Expr> est_args;
+    est_args.reserve(def.args().size());
+    for (const Expr &a : def.args()) {
+        est_args.push_back(st_subs.apply_and_simplify(a));
+    }
+
     auto make_point_scope = [&](int shift_dim, int64_t shift_amount) {
         Scope<Interval> pt_scope;
         pt_scope.set_containing_scope(&in.param_scope);
@@ -1954,12 +2150,12 @@ ProbeBoxes compute_probe_boxes(const Definition &def,
 
     auto boxes_at = [&](const Scope<Interval> &pt_scope) {
         std::map<std::string, Box> res;
-        for (const Expr &v : def.values()) {
+        for (const Expr &v : est_values) {
             if (v.defined()) {
                 merge_box_map(res, boxes_required(v, pt_scope, in.func_val_bounds));
             }
         }
-        for (const Expr &a : def.args()) {
+        for (const Expr &a : est_args) {
             if (a.defined()) {
                 merge_box_map(res, boxes_required(a, pt_scope, in.func_val_bounds));
             }
@@ -2078,9 +2274,10 @@ int64_t producer_extent(const FuncGraphInfo &dag, const TargetCallGroup &grp, in
 }
 
 AccessRelation edge_access_relation(const FuncGraphInfo &dag,
+                                    const StageEdgeInputs &se,
                                     const TargetCallGroup &grp,
-                                    const StageAnalysis &sa,
-                                    int max_let_nodes) {
+                                    const StageAnalysis &sa) {
+    const int max_let_nodes = se.max_let_nodes;
     std::vector<std::string> stage_pure_names;
     stage_pure_names.reserve(sa.pure_dims.size());
     for (const DimBound &pd_b : sa.pure_dims) {
@@ -2102,7 +2299,106 @@ AccessRelation edge_access_relation(const FuncGraphInfo &dag,
             prod_exts.push_back(pb.extent_est);
         }
     }
-    return analyze_multi_site_access(stage_pure_names, stage_rvar_names, site_arg_lists, prod_exts, max_let_nodes);
+    AccessRelation rel =
+        analyze_multi_site_access(stage_pure_names, stage_rvar_names, site_arg_lists, prod_exts, max_let_nodes);
+
+    // Refine `UnboundedGather` -> `BoundedGather` using `estimate_subs` (e.g. `clamp(..., -rad, rad)`
+    // or `x + sample_locations(x, y, s)[0]` where `rad` depends on estimated scalar Params), without
+    // altering non-gather dimensions or marking symbolic bounds as compile-time constants.
+    bool has_unbounded_gather = false;
+    for (const DimRelation &dr : rel.dims) {
+        if (dr.kind == CoordKind::UnboundedGather) {
+            has_unbounded_gather = true;
+            break;
+        }
+    }
+    if (!has_unbounded_gather || (se.in.estimate_subs.empty() && se.in.func_val_bounds.empty())) {
+        return rel;
+    }
+
+    std::vector<std::string> all_loop_vars = se.f_args;
+    all_loop_vars.insert(all_loop_vars.end(), stage_rvar_names.begin(), stage_rvar_names.end());
+    ActiveEstimateSubs st_subs = make_active_estimate_subs(se.in.estimate_subs, all_loop_vars, nullptr);
+
+    std::vector<std::vector<Expr>> est_site_args = site_arg_lists;
+    if (!st_subs.empty()) {
+        for (std::vector<Expr> &args : est_site_args) {
+            for (Expr &a : args) {
+                a = st_subs.apply_and_simplify(a);
+            }
+        }
+    }
+    AccessRelation est_rel =
+        analyze_multi_site_access(stage_pure_names, stage_rvar_names, est_site_args, prod_exts, max_let_nodes);
+
+    for (size_t d = 0; d < rel.dims.size(); ++d) {
+        if (rel.dims[d].kind != CoordKind::UnboundedGather) {
+            continue;
+        }
+        if (d < est_rel.dims.size() && est_rel.dims[d].kind == CoordKind::BoundedGather) {
+            rel.dims[d].kind = CoordKind::BoundedGather;
+            rel.dims[d].min_offset = est_rel.dims[d].min_offset;
+            rel.dims[d].max_offset = est_rel.dims[d].max_offset;
+            continue;
+        }
+
+        const int64_t p_ext = (d < prod_exts.size()) ? prod_exts[d] : 0;
+        auto try_bound_delta = [&](const std::string &base_var, int64_t &out_lo, int64_t &out_hi) -> bool {
+            int64_t min_lo = std::numeric_limits<int64_t>::max();
+            int64_t max_hi = std::numeric_limits<int64_t>::min();
+            bool any_site = false;
+            for (const std::vector<Expr> &args : est_site_args) {
+                if (d >= args.size() || !args[d].defined()) {
+                    return false;
+                }
+                Expr delta = args[d];
+                if (!base_var.empty()) {
+                    Type dt = delta.type().element_of();
+                    if (!dt.is_int() && !dt.is_uint()) {
+                        return false;
+                    }
+                    delta = simplify(delta - Variable::make(dt, base_var));
+                }
+                Interval iv = bounds_of_expr_in_scope(
+                    delta, Scope<Interval>::empty_scope(), se.in.func_val_bounds);
+                auto lo = iv.has_lower_bound() ? try_eval_const_i64(iv.min) : std::nullopt;
+                auto hi = iv.has_upper_bound() ? try_eval_const_i64(iv.max) : std::nullopt;
+                if (!lo || !hi || *hi < *lo || *lo < -kMaxScopeI32 || *hi > kMaxScopeI32) {
+                    return false;
+                }
+                min_lo = (std::min)(min_lo, *lo);
+                max_hi = (std::max)(max_hi, *hi);
+                any_site = true;
+            }
+            if (!any_site || max_hi < min_lo) {
+                return false;
+            }
+            const int64_t span = max_hi - min_lo + 1;
+            if (p_ext > 0 && span >= p_ext) {
+                return false;
+            }
+            out_lo = min_lo;
+            out_hi = max_hi;
+            return true;
+        };
+
+        int64_t lo = 0, hi = 0;
+        bool bounded = try_bound_delta("", lo, hi);
+        if (!bounded && d < stage_pure_names.size()) {
+            bounded = try_bound_delta(stage_pure_names[d], lo, hi);
+        }
+        for (size_t pv_i = 0; !bounded && pv_i < stage_pure_names.size(); ++pv_i) {
+            if (pv_i != d) {
+                bounded = try_bound_delta(stage_pure_names[pv_i], lo, hi);
+            }
+        }
+        if (bounded) {
+            rel.dims[d].kind = CoordKind::BoundedGather;
+            rel.dims[d].min_offset = lo;
+            rel.dims[d].max_offset = hi;
+        }
+    }
+    return rel;
 }
 
 // Syntactic offset/scale analysis across call sites: stencil spans, integer up/downsampling,
@@ -2210,6 +2506,7 @@ void apply_shift_probe(const StageEdgeInputs &se,
                        EdgeAxisFlags &axes) {
     const ProbeBoxes &probes = se.probes;
     const Scope<Interval> &param_scope = se.in.param_scope;
+    const std::map<std::string, Expr> &estimate_subs = se.in.estimate_subs;
     auto b_it = probes.base.find(grp.name);
     if (b_it == probes.base.end()) {
         return;
@@ -2217,8 +2514,8 @@ void apply_shift_probe(const StageEdgeInputs &se,
     const Box &b0 = b_it->second;
     int bounded_shifting_spatial_dims = 0;
     for (int pd = 0; pd < pdims && static_cast<size_t>(pd) < b0.size(); ++pd) {
-        auto mn0 = try_eval_estimated_i64(b0[pd].min, param_scope, false);
-        auto mx0 = try_eval_estimated_i64(b0[pd].max, param_scope, true);
+        auto mn0 = try_eval_estimated_i64(b0[pd].min, param_scope, false, &estimate_subs);
+        auto mx0 = try_eval_estimated_i64(b0[pd].max, param_scope, true, &estimate_subs);
         if (!mn0 || !mx0 || *mx0 < *mn0) {
             continue;
         }
@@ -2230,7 +2527,7 @@ void apply_shift_probe(const StageEdgeInputs &se,
             if (sit == sboxes.end() || static_cast<size_t>(pd) >= sit->second.size()) {
                 return;
             }
-            auto mns = try_eval_estimated_i64(sit->second[pd].min, param_scope, false);
+            auto mns = try_eval_estimated_i64(sit->second[pd].min, param_scope, false, &estimate_subs);
             if (!mns) {
                 return;
             }
@@ -2269,6 +2566,42 @@ void apply_shift_probe(const StageEdgeInputs &se,
     }
 }
 
+// Peels pure-variable-invariant outer `Min`/`Max` clamps and `likely` tags so unit-stride
+// boundary wrappers (`BoundaryConditions::repeat_edge`) are never mistaken for sublinear upsamples.
+Expr peel_pure_invariant_clamps(Expr e, const std::set<std::string> &pure_var_set) {
+    while (e.defined()) {
+        if (const Call *c = e.as<Call>()) {
+            if ((c->is_intrinsic(Call::likely) || c->is_intrinsic(Call::likely_if_innermost)) &&
+                c->args.size() == 1) {
+                e = c->args[0];
+                continue;
+            }
+        }
+        if (const Min *mn = e.as<Min>()) {
+            if (!expr_uses_any_var(mn->b, pure_var_set)) {
+                e = mn->a;
+                continue;
+            }
+            if (!expr_uses_any_var(mn->a, pure_var_set)) {
+                e = mn->b;
+                continue;
+            }
+        }
+        if (const Max *mx = e.as<Max>()) {
+            if (!expr_uses_any_var(mx->b, pure_var_set)) {
+                e = mx->a;
+                continue;
+            }
+            if (!expr_uses_any_var(mx->a, pure_var_set)) {
+                e = mx->b;
+                continue;
+            }
+        }
+        break;
+    }
+    return e;
+}
+
 // Finite-difference sublinear test: if the required producer span barely grows between the
 // narrow and wide consumer windows, the edge is an upsample by roughly the extent ratio.
 void apply_sublinear_probe(const StageEdgeInputs &se,
@@ -2282,6 +2615,7 @@ void apply_sublinear_probe(const StageEdgeInputs &se,
         return;
     }
     const Scope<Interval> &param_scope = se.in.param_scope;
+    const std::map<std::string, Expr> &estimate_subs = se.in.estimate_subs;
     auto probe_sublinear_dim = [&](int cons_dim,
                                    const std::map<std::string, Box> &narrow_map,
                                    const std::map<std::string, Box> &wide_map,
@@ -2302,21 +2636,29 @@ void apply_sublinear_probe(const StageEdgeInputs &se,
                          static_cast<size_t>(pd) < it_w->second.size();
              ++pd) {
             bool dep_on_cons = false;
+            bool all_clamped_unit_stride = !grp.sites.empty();
             for (const CollectedCallSite *cs : grp.sites) {
-                if (!cs->any_arg_has_load &&
-                    static_cast<size_t>(pd) < cs->unfolded_args.size() &&
-                    expr_uses_any_var(cs->unfolded_args[static_cast<size_t>(pd)], cvar_set)) {
+                if (static_cast<size_t>(pd) >= cs->unfolded_args.size()) {
+                    all_clamped_unit_stride = false;
+                    continue;
+                }
+                const Expr &raw_a = cs->unfolded_args[static_cast<size_t>(pd)];
+                if (!cs->any_arg_has_load && expr_uses_any_var(raw_a, cvar_set)) {
                     dep_on_cons = true;
-                    break;
+                }
+                LinearCoordPattern peeled_pat =
+                    match_linear_coord(peel_pure_invariant_clamps(raw_a, se.pure_var_set), se.pure_var_set);
+                if (!peeled_pat.matched || peeled_pat.div_factor != 1) {
+                    all_clamped_unit_stride = false;
                 }
             }
-            if (!dep_on_cons) {
+            if (!dep_on_cons || all_clamped_unit_stride) {
                 continue;
             }
-            auto lo_n = try_eval_estimated_i64(it_n->second[pd].min, param_scope, false);
-            auto hi_n = try_eval_estimated_i64(it_n->second[pd].max, param_scope, true);
-            auto lo_w = try_eval_estimated_i64(it_w->second[pd].min, param_scope, false);
-            auto hi_w = try_eval_estimated_i64(it_w->second[pd].max, param_scope, true);
+            auto lo_n = try_eval_estimated_i64(it_n->second[pd].min, param_scope, false, &estimate_subs);
+            auto hi_n = try_eval_estimated_i64(it_n->second[pd].max, param_scope, true, &estimate_subs);
+            auto lo_w = try_eval_estimated_i64(it_w->second[pd].min, param_scope, false, &estimate_subs);
+            auto hi_w = try_eval_estimated_i64(it_w->second[pd].max, param_scope, true, &estimate_subs);
             if (!lo_n || !hi_n || !lo_w || !hi_w || *hi_n < *lo_n || *hi_w < *lo_w) {
                 continue;
             }
@@ -2403,7 +2745,7 @@ void analyze_edge(const StageEdgeInputs &se,
         }
     }
     record_gather_dims(grp.sites, pdims, ef);
-    ef.relation = edge_access_relation(dag, grp, sa, se.max_let_nodes);
+    ef.relation = edge_access_relation(dag, se, grp, sa);
 
     EdgeAxisFlags axes;
     apply_syntactic_coords(se, grp, pdims, node, sa, stride1_votes, ef, axes);
@@ -2486,7 +2828,7 @@ void analyze_func_stage(const GraphAnalysisInputs &in,
     sa.stage_index = s;
     sa.is_pure = (s == 0);
     sa.pure_dims = build_stage_pure_dims(f_args, def, sa.is_pure, pure_bound_by_name);
-    sa.rvars = build_stage_rvars(def, node.root_bounds, in.param_scope);
+    sa.rvars = build_stage_rvars(def, f_args, node.root_bounds, in.param_scope, in.estimate_subs);
     std::set<std::string> rvar_set;
     for (const DimBound &rv : sa.rvars) {
         rvar_set.insert(rv.var);
@@ -2522,7 +2864,7 @@ void analyze_func_stage(const GraphAnalysisInputs &in,
             node_idx, def, f_args, rvar_set, call_sites, in.lookup_index, node, sa);
     }
 
-    const ProbeBoxes probes = compute_probe_boxes(def, node.root_bounds, sa.rvars, in);
+    const ProbeBoxes probes = compute_probe_boxes(def, f_args, node.root_bounds, sa.rvars, in);
     const std::vector<TargetCallGroup> groups =
         group_call_sites_by_target(call_sites, node_idx, in.lookup_index, dag);
     std::vector<int> stride1_votes = seed_stride1_votes(fn, def, sa);
@@ -2667,8 +3009,59 @@ void fold_phase_periods_into_align_quanta(FuncNode &node) {
 }
 
 // Records scalar parameters and buffer `.extent.` symbols that govern loop trip counts,
-// coordinate divisions/moduli, or predicates so `GuardSynthesizer` never traverses ASTs.
+// coordinate divisions/moduli, or predicates so `GuardSynthesizer` never traverses ASTs, plus
+// `estimated_int_scalar_bounds` for integer scalar Params in `RDom` or `clamp` bounds.
 void collect_structural_params(FuncGraphInfo &dag) {
+    std::map<std::string, int64_t> int_scalar_est_by_name;
+    for (const Argument &arg : dag.inferred_args) {
+        if (arg.name.empty() || arg.name == "__user_context" || arg.is_buffer() ||
+            (!arg.type.is_int() && !arg.type.is_uint()) || arg.type.is_bool() ||
+            !arg.argument_estimates.scalar_estimate.defined()) {
+            continue;
+        }
+        auto sub_it = dag.estimate_substitutions.find(arg.name);
+        const Expr &est_e = (sub_it != dag.estimate_substitutions.end()) ?
+                                sub_it->second :
+                                arg.argument_estimates.scalar_estimate;
+        if (auto v = try_eval_const_i64(est_e)) {
+            int_scalar_est_by_name[arg.name] = *v;
+        }
+    }
+
+    auto record_estimated_scalar_var = [&](const Variable *v) {
+        if (!v || !v->param.defined() || v->param.is_buffer()) {
+            return;
+        }
+        auto it = int_scalar_est_by_name.find(v->param.name());
+        if (it != int_scalar_est_by_name.end()) {
+            dag.estimated_int_scalar_bounds[v->param.name()] = it->second;
+        }
+    };
+    auto record_estimated_scalars_in_expr = [&](const Expr &e) {
+        if (!e.defined() || int_scalar_est_by_name.empty()) {
+            return;
+        }
+        std::unordered_set<const IRNode *> seen;
+        visit_with(
+            e,
+            [&](auto *, const Variable *v) { record_estimated_scalar_var(v); },
+            [&](auto *self, const Let *lt) {
+                if (seen.insert(lt).second) {
+                    self->visit_base(lt);
+                }
+            });
+    };
+    auto is_pure_param_bound_expr = [&](const Expr &e, const std::set<std::string> &loop_vars) {
+        if (!e.defined()) {
+            return false;
+        }
+        if (expr_uses_any_var(e, loop_vars)) {
+            return false;
+        }
+        Scope<int> let_loads;
+        return !expr_has_data_load(e, let_loads);
+    };
+
     auto record_var = [&](const Variable *v) {
         if (!v || !v->param.defined()) {
             return;
@@ -2688,7 +3081,7 @@ void collect_structural_params(FuncGraphInfo &dag) {
             }
         }
     };
-    auto scan_expr = [&](const Expr &root, bool in_rdom_or_div) {
+    auto scan_expr = [&](const Expr &root, bool in_rdom_or_div, const std::set<std::string> &loop_vars) {
         if (!root.defined()) {
             return;
         }
@@ -2710,6 +3103,44 @@ void collect_structural_params(FuncGraphInfo &dag) {
                 visit_with(op->b, [&](auto *, const Variable *v) { record_var(v); });
                 self->visit_base(op);
             },
+            [&](auto *self, const Min *op) {
+                if (!visited.insert(op).second) return;
+                if (!int_scalar_est_by_name.empty() && (op->type.is_int() || op->type.is_uint())) {
+                    if (const Max *mx = op->a.as<Max>()) {
+                        for (const Expr &cand : {mx->a, mx->b, op->b}) {
+                            if (is_pure_param_bound_expr(cand, loop_vars)) {
+                                record_estimated_scalars_in_expr(cand);
+                            }
+                        }
+                    } else if (const Max *mx2 = op->b.as<Max>()) {
+                        for (const Expr &cand : {op->a, mx2->a, mx2->b}) {
+                            if (is_pure_param_bound_expr(cand, loop_vars)) {
+                                record_estimated_scalars_in_expr(cand);
+                            }
+                        }
+                    }
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Max *op) {
+                if (!visited.insert(op).second) return;
+                if (!int_scalar_est_by_name.empty() && (op->type.is_int() || op->type.is_uint())) {
+                    if (const Min *mn = op->a.as<Min>()) {
+                        for (const Expr &cand : {mn->a, mn->b, op->b}) {
+                            if (is_pure_param_bound_expr(cand, loop_vars)) {
+                                record_estimated_scalars_in_expr(cand);
+                            }
+                        }
+                    } else if (const Min *mn2 = op->b.as<Min>()) {
+                        for (const Expr &cand : {op->a, mn2->a, mn2->b}) {
+                            if (is_pure_param_bound_expr(cand, loop_vars)) {
+                                record_estimated_scalars_in_expr(cand);
+                            }
+                        }
+                    }
+                }
+                self->visit_base(op);
+            },
             [&](auto *self, const Let *op) {
                 if (!visited.insert(op).second) return;
                 self->visit_base(op);
@@ -2719,20 +3150,27 @@ void collect_structural_params(FuncGraphInfo &dag) {
         if (!fn.func.get_contents().defined() || fn.is_extern) {
             continue;
         }
+        const auto &f_args = fn.func.args();
         auto scan_def = [&](const Definition &def) {
             if (!def.defined()) return;
+            std::set<std::string> loop_vars(f_args.begin(), f_args.end());
             for (const ReductionVariable &rv : def.schedule().rvars()) {
-                scan_expr(rv.min, true);
-                scan_expr(rv.extent, true);
+                loop_vars.insert(rv.var);
+            }
+            for (const ReductionVariable &rv : def.schedule().rvars()) {
+                scan_expr(rv.min, true, loop_vars);
+                scan_expr(rv.extent, true, loop_vars);
+                record_estimated_scalars_in_expr(rv.min);
+                record_estimated_scalars_in_expr(rv.extent);
             }
             for (const Expr &v : def.values()) {
-                scan_expr(v, false);
+                scan_expr(v, false, loop_vars);
             }
             for (const Expr &a : def.args()) {
-                scan_expr(a, false);
+                scan_expr(a, false, loop_vars);
             }
             if (def.predicate().defined()) {
-                scan_expr(def.predicate(), true);
+                scan_expr(def.predicate(), true, loop_vars);
             }
         };
         scan_def(fn.func.definition());
@@ -2842,6 +3280,145 @@ const char *to_string(CutReason r) {
     return "";
 }
 
+Expr substitute_argument_estimates_safe(const std::map<std::string, Expr> &subs,
+                                        const Expr &e,
+                                        bool simplify_if_changed) {
+    if (!e.defined() || subs.empty()) {
+        return e;
+    }
+
+    Scope<> shadowed_lets;
+    int shadowed_depth = 0;
+    std::unordered_set<const IRNode *> clean_subtrees;
+    std::function<bool(const Expr &)> uses_unshadowed_sub = [&](const Expr &cur) -> bool {
+        if (!cur.defined()) {
+            return false;
+        }
+        if (shadowed_depth == 0 && clean_subtrees.find(cur.get()) != clean_subtrees.end()) {
+            return false;
+        }
+        bool hit = false;
+        visit_with(
+            cur,
+            [&](auto *, const Let *op) {
+                if (uses_unshadowed_sub(op->value)) {
+                    hit = true;
+                    return;
+                }
+                ScopedBinding<> bind(shadowed_lets, op->name);
+                ++shadowed_depth;
+                if (uses_unshadowed_sub(op->body)) {
+                    hit = true;
+                }
+                --shadowed_depth;
+            },
+            [&](auto *, const Variable *op) {
+                if (!shadowed_lets.contains(op->name)) {
+                    auto it = subs.find(op->name);
+                    if (it != subs.end() && it->second.defined() && it->second.type() == op->type) {
+                        hit = true;
+                    }
+                }
+            },
+            [&](auto *self, const auto *op) {
+                if (!hit) {
+                    self->visit_base(op);
+                }
+            });
+        if (!hit && shadowed_depth == 0) {
+            clean_subtrees.insert(cur.get());
+        }
+        return hit;
+    };
+
+    if (!uses_unshadowed_sub(e)) {
+        return e;
+    }
+
+    std::unordered_set<std::string> seen_let_names;
+    Scope<std::string> let_renames;
+    int rename_uid = 0;
+    std::function<Expr(const Expr &)> rewrite = [&](const Expr &cur) -> Expr {
+        if (!cur.defined()) {
+            return cur;
+        }
+        return mutate_with(
+            cur,
+            [&](auto *, const Let *op) -> Expr {
+                Expr new_val = rewrite(op->value);
+                std::string new_name = op->name;
+                if (!seen_let_names.insert(new_name).second || subs.find(new_name) != subs.end()) {
+                    do {
+                        new_name = op->name + "__pg" + std::to_string(++rename_uid);
+                    } while (!seen_let_names.insert(new_name).second ||
+                             subs.find(new_name) != subs.end());
+                }
+                ScopedBinding<std::string> bind(let_renames, op->name, new_name);
+                Expr new_body = rewrite(op->body);
+                if (new_name == op->name && new_val.same_as(op->value) && new_body.same_as(op->body)) {
+                    return Expr(op);
+                }
+                return Let::make(new_name, std::move(new_val), std::move(new_body));
+            },
+            [&](auto *, const Variable *op) -> Expr {
+                if (let_renames.contains(op->name)) {
+                    const std::string &rn = let_renames.get(op->name);
+                    return (rn == op->name) ?
+                               Expr(op) :
+                               Variable::make(op->type, rn, op->image, op->param, op->reduction_domain);
+                }
+                auto it = subs.find(op->name);
+                if (it != subs.end() && it->second.defined() && it->second.type() == op->type) {
+                    return it->second;
+                }
+                return Expr(op);
+            });
+    };
+
+    Expr out = rewrite(e);
+    return (simplify_if_changed && !out.same_as(e)) ? simplify(out) : out;
+}
+
+std::map<std::string, Expr> build_argument_estimate_substitutions(
+    const std::vector<Argument> &inferred_args) {
+    std::map<std::string, Expr> subs;
+    for (const Argument &arg : inferred_args) {
+        if (arg.name.empty() || arg.name == "__user_context" || arg.is_buffer()) {
+            continue;
+        }
+        const Expr &est = arg.argument_estimates.scalar_estimate;
+        if (!est.defined() || arg.type.is_handle()) {
+            continue;
+        }
+        if (arg.type.is_int() || arg.type.is_uint() || arg.type.is_float() ||
+            arg.type.is_bfloat() || arg.type.is_bool()) {
+            subs[arg.name] = simplify(cast(arg.type, est));
+        }
+    }
+    if (!subs.empty()) {
+        for (auto &[_, val] : subs) {
+            val = substitute_argument_estimates_safe(subs, val, /*simplify_if_changed=*/true);
+        }
+    }
+    for (const Argument &arg : inferred_args) {
+        if (arg.name.empty() || arg.name == "__user_context" || !arg.is_buffer()) {
+            continue;
+        }
+        const Region &buf_ests = arg.argument_estimates.buffer_estimates;
+        for (size_t d = 0; d < buf_ests.size(); ++d) {
+            if (buf_ests[d].min.defined()) {
+                Expr m = substitute_argument_estimates_safe(subs, buf_ests[d].min, /*simplify_if_changed=*/true);
+                subs[arg.name + ".min." + std::to_string(d)] = simplify(cast<int>(m));
+            }
+            if (buf_ests[d].extent.defined()) {
+                Expr e = substitute_argument_estimates_safe(subs, buf_ests[d].extent, /*simplify_if_changed=*/true);
+                subs[arg.name + ".extent." + std::to_string(d)] = simplify(cast<int>(e));
+            }
+        }
+    }
+    return subs;
+}
+
 FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
                                     const FuncGraphConfig &dtune) {
     user_assert(pipeline.defined()) << "analyze_program_graph: pipeline is undefined\n";
@@ -2849,6 +3426,7 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
     FuncGraphInfo dag;
     Pipeline mutable_pipe = pipeline;
     dag.inferred_args = mutable_pipe.infer_arguments();
+    dag.estimate_substitutions = build_argument_estimate_substitutions(dag.inferred_args);
 
     std::vector<Function> outputs;
     std::set<std::string> output_names;
@@ -2868,13 +3446,18 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
     std::unordered_map<std::string, int> lookup_index;
     initialize_topological_nodes(order, env, output_names, dag, lookup_index);
 
-    Scope<Interval> param_scope = build_parameter_scope(outputs, pipeline.requirements(), dtune);
-    FuncValueBounds func_val_bounds =
+    Scope<Interval> param_scope =
+        build_parameter_scope(outputs, pipeline.requirements(), dtune, dag.estimate_substitutions);
+    FuncValueBounds const_func_val_bounds =
         build_safe_func_value_bounds(order, env, dtune.value_bounds_max_func_graph_nodes);
+    FuncValueBounds est_func_val_bounds = build_estimated_func_value_bounds(
+        order, env, const_func_val_bounds, dag.estimate_substitutions, dag.estimated_func_value_bounds);
 
-    propagate_root_bounds_backward(order, dtune, param_scope, func_val_bounds, dag);
+    propagate_root_bounds_backward(
+        order, dtune, param_scope, const_func_val_bounds, est_func_val_bounds, dag);
 
-    const GraphAnalysisInputs in{param_scope, func_val_bounds, dtune, lookup_index};
+    const GraphAnalysisInputs in{
+        param_scope, est_func_val_bounds, dag.estimate_substitutions, dtune, lookup_index};
     std::vector<std::pair<int, int>> node_octaves_xy(num_nodes, {0, 0});
     std::vector<std::vector<EdgeAxisFlags>> edge_axes(num_nodes);
 
@@ -2905,7 +3488,7 @@ FuncGraphInfo analyze_program_graph(const Pipeline &pipeline,
         propagate_pyramid_octave(i, edge_axes[i], node_octaves_xy, dag);
     }
 
-    mark_round_up_safe_funcs(param_scope, func_val_bounds, dag);
+    mark_round_up_safe_funcs(param_scope, const_func_val_bounds, dag);
     collect_structural_params(dag);
     populate_resolved_graph_indices(dag);
     return dag;

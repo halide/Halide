@@ -36,18 +36,19 @@ namespace {
 void populate_output_specializations(FuncScheduleSpec &spec,
                                      const FuncNode &node,
                                      const GrammarConfig &gtune) {
-    spec.specializations.clear();
+    spec.clear_baseline_guards();
     if (!node.is_output || is_extern_func(node) || node.has_user_specializations ||
         !spec.compute_with_func.empty() || gtune.specialize_max_const_extent <= 0) {
         return;
     }
+    int added = 0;
     for (size_t d = 0; d < node.root_bounds.size(); ++d) {
         const DimBound &db = node.root_bounds[d];
         if (!db.is_constant && db.extent_est >= 1 &&
             db.extent_est <= gtune.specialize_max_const_extent) {
-            spec.specializations.push_back(DimSpecializationSpec{
-                static_cast<int>(d), db.min_est, db.extent_est, 0});
-            if (spec.specializations.size() >= 2) {
+            spec.add_baseline_guard(
+                GuardAtom::output_dim_eq(static_cast<int>(d), db.min_est, db.extent_est));
+            if (++added >= 2) {
                 break;
             }
         }
@@ -60,8 +61,7 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
                             const TraceReport *trace,
                             const Target &target,
                             const HardwareModel &hw_model,
-                            const CPUCandidateConfig &cpu_cfg,
-                            const GPUCandidateConfig &gpu_cfg,
+                            const ScopeTilePlan &plan,
                             const GrammarConfig &gtune,
                             const std::vector<int64_t> *compute_box_extents) {
     spec.stages.clear();
@@ -73,7 +73,7 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
         return;
     }
 
-    if (hw_model.caps.is_gpu) {
+    if (hw_model.hierarchy.has_simt_workgroups()) {
         // Prevent PartitionLoops from splitting any GPU stage (ComputeRoot, GPUShared, or Register)
         // around boundary-clamp conditions before FuseGPUThreadLoops injects `gpu_thread_barrier()`,
         // which otherwise creates thread-divergent barriers and exponential NVPTX loop duplication.
@@ -97,12 +97,12 @@ void apply_canonical_tiling(FuncScheduleSpec &spec,
     StageScheduleSpec st;
     st.stage_index = 0;
 
-    if (hw_model.caps.is_gpu) {
+    if (hw_model.hierarchy.has_simt_workgroups()) {
         apply_gpu_canonical_tiling(
-            spec, st, node, dims, hw_model, gpu_cfg, gtune, compute_box_extents, used_vars);
+            spec, st, node, dims, hw_model, plan, gtune, compute_box_extents, used_vars);
     } else {
         apply_cpu_canonical_tiling(
-            spec, st, node, dims, trace, target, hw_model, cpu_cfg, gtune, compute_box_extents, used_vars);
+            spec, st, node, dims, trace, target, hw_model, plan, gtune, compute_box_extents, used_vars);
     }
 
     if (!st.splits.empty() || !st.reorder_vars.empty() || !st.fuses.empty() || !st.bindings.empty()) {
@@ -150,12 +150,11 @@ void apply_stage_schedules(FuncScheduleSpec &spec,
                            const TraceReport *trace,
                            const Target &target,
                            const HardwareModel &hw_model,
-                           const CPUCandidateConfig &cpu_cfg,
-                           const GPUCandidateConfig &gpu_cfg,
+                           const ScopeTilePlan &plan,
                            const GrammarConfig &gtune,
                            const std::vector<int64_t> *compute_box_extents) {
-    apply_canonical_tiling(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
-    apply_rdom_decomposition(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    apply_canonical_tiling(spec, node, trace, target, hw_model, plan, gtune, compute_box_extents);
+    apply_rdom_decomposition(spec, node, trace, target, hw_model, plan, gtune, compute_box_extents);
 }
 
 void apply_stage_schedules(FuncScheduleSpec &spec,
@@ -163,14 +162,13 @@ void apply_stage_schedules(FuncScheduleSpec &spec,
                            const TraceReport *trace,
                            const Target &target,
                            const HardwareProfile &hw,
-                           const CPUCandidateConfig &cpu_cfg,
-                           const GPUCandidateConfig &gpu_cfg,
+                           const ScopeTilePlan &plan,
                            const GrammarConfig &gtune,
                            const std::vector<int64_t> *compute_box_extents) {
     TuningConfig model_tuning;
     model_tuning.grammar = gtune;
     const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
-    apply_stage_schedules(spec, node, trace, target, hw_model, cpu_cfg, gpu_cfg, gtune, compute_box_extents);
+    apply_stage_schedules(spec, node, trace, target, hw_model, plan, gtune, compute_box_extents);
 }
 
 int align_up_quantum(int val, int quantum) {
@@ -226,7 +224,7 @@ int stage_register_accumulator_cap(const HardwareModel &hw_model,
                                    int max_acc) {
     const double util = reg_utilization_cap > 0.0 ? reg_utilization_cap : gtune.register_accum_utilization_cap;
     int avail_regs = 16;
-    if (hw_model.caps.is_gpu) {
+    if (hw_model.hierarchy.has_simt_workgroups()) {
         const int raw_regs = hw_model.raw_profile.gpu.max_registers_per_thread > 0 ?
                                  hw_model.hierarchy.registers_per_lane :
                                  (max_gpu_regs >= 96 ? 64 : 32);
@@ -466,10 +464,12 @@ void retile_attached_func(FuncScheduleSpec &spec,
                           const GrammarConfig &gtune,
                           FusionDepth level,
                           const std::vector<int64_t> *compute_box) {
-    CPUCandidateConfig ccfg;
-    ccfg.lattice_level = level;
-    apply_stage_schedules(spec, node, trace, target, hw, ccfg,
-                          GPUCandidateConfig{}, gtune, compute_box);
+    TuningConfig model_tuning;
+    model_tuning.grammar = gtune;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+    plan.lattice_level = level;
+    apply_stage_schedules(spec, node, trace, target, hw_model, plan, gtune, compute_box);
 }
 
 void retile_attached_gpu_shared_func(FuncScheduleSpec &spec,
@@ -481,27 +481,30 @@ void retile_attached_gpu_shared_func(FuncScheduleSpec &spec,
                                      const GrammarConfig &gtune,
                                      const std::vector<int64_t> &compute_box,
                                      const FuncScheduleSpec *host_spec) {
-    GPUCandidateConfig gcfg;
-    gcfg.bx = ttune.shared_merge_block_x;
-    gcfg.by = ttune.shared_merge_block_y;
+    TuningConfig model_tuning;
+    model_tuning.tactics = ttune;
+    model_tuning.grammar = gtune;
+    const HardwareModel hw_model = HardwareModel::from_profile(target, hw, model_tuning);
+    ScopeTilePlan plan = ScopeTilePlan::for_hierarchy(hw_model.hierarchy);
+    plan.workgroup_x = ttune.shared_merge_block_x;
+    plan.workgroup_y = ttune.shared_merge_block_y;
     if (host_spec != nullptr) {
-        const auto [hbx, hby] = extract_effective_gpu_threads(*host_spec, gcfg);
-        gcfg.bx = hbx;
-        gcfg.by = hby;
+        const auto [hbx, hby] = extract_effective_gpu_threads(*host_spec, plan);
+        plan.workgroup_x = hbx;
+        plan.workgroup_y = hby;
         for (const StageScheduleSpec &hst : host_spec->stages) {
             for (const LoopBinding &lb : hst.bindings) {
                 if (lb.annotation == LoopAnnotation::GPULane) {
-                    gcfg.use_gpu_lanes = true;
+                    plan.use_subgroup_lanes = true;
                     break;
                 }
             }
-            if (gcfg.use_gpu_lanes) {
+            if (plan.use_subgroup_lanes) {
                 break;
             }
         }
     }
-    apply_stage_schedules(spec, node, trace, target, hw,
-                          CPUCandidateConfig{}, gcfg, gtune, &compute_box);
+    apply_stage_schedules(spec, node, trace, target, hw_model, plan, gtune, &compute_box);
 }
 
 }  // namespace ProfileGuided
