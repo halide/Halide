@@ -281,10 +281,11 @@ struct work_queue_t {
     // The number threads created. Read atomically without the lock.
     int threads_created;
 
-    // The number of worker threads currently allowed to take work (indices
-    // 0 .. workers_active - 1). Bounded by desired_threads_working - 1 unless
-    // more are needed for threads_promised or min_threads, and raised to
-    // threads_created on shutdown. Read atomically without the lock.
+    // The number of workers allowed to take work (workers 1 .. workers_active).
+    // Bounded by desired_threads_working - 1 unless more are needed for
+    // threads_promised or min_threads, and raised to threads_created on
+    // shutdown. The rest park on wake_excess the next time they take the lock.
+    // Read atomically without the lock.
     int workers_active;
 
     // How many more idle workers should be woken while there are unclaimed
@@ -301,6 +302,9 @@ struct work_queue_t {
     // semaphore releases and returned reservations wake only the threads that
     // care.
     halide_cond_with_spinning wake_blocked;
+
+    // Workers numbered above workers_active sleep on this.
+    halide_cond_with_spinning wake_excess;
 
     // The number of sleeping owners. An over-estimate - a waking-up thread may
     // not have decremented this yet. Changed atomically, so that a thread
@@ -386,18 +390,10 @@ ALWAYS_INLINE void hand_off(int i, work *job, int task) {
 // LLVM's OpenMP runtime also wake their workers in a tree.
 WEAK void wake_owed_workers(int start) {
     int n;
-    bool shutdown;
-    Synchronization::atomic_load_relaxed(&work_queue.shutdown, &shutdown);
-    if (shutdown) {
-        Synchronization::atomic_load_relaxed(&work_queue.threads_created, &n);
-    } else {
-        Synchronization::atomic_load_acquire(&work_queue.workers_active, &n);
-    }
-    if (n <= 0) {
-        return;
-    }
+    Synchronization::atomic_load_relaxed(&work_queue.threads_created, &n);
     for (int c = 0; c < 2; c++) {
         int pending;
+        bool shutdown;
         Synchronization::atomic_load_relaxed(&jobs_with_unclaimed_tasks, &pending);
         Synchronization::atomic_load_relaxed(&work_queue.shutdown, &shutdown);
         if (!pending && !shutdown) {
@@ -448,6 +444,9 @@ ALWAYS_INLINE void update_workers_active_already_locked(int extra_min_threads = 
         needed = work_queue.threads_reserved + extra_min_threads - 1;
     }
     int active = max(0, min(needed, work_queue.threads_created));
+    if (active > work_queue.workers_active) {
+        work_queue.wake_excess.broadcast();
+    }
     Synchronization::atomic_store_release(&work_queue.workers_active, &active);
 }
 
@@ -618,16 +617,21 @@ WEAK void worker_thread_idle(int me) {
         }
         run_simple_tasks(job, w->handoff_task);
 
+        Synchronization::atomic_load_relaxed(&work_queue.workers_active, &active);
+        if (me > active) {
+            release_simple_job(job);
+            break;
+        }
+
         // Go idle again, before releasing the job, so that its owner can
         // hand us more work as soon as it's done. Whoever enqueues work next
         // will see that, unless we see the work here.
         Synchronization::atomic_store_sequentially_consistent(&w->idle, &idle);
         release_simple_job(job);
         Synchronization::atomic_thread_fence_sequentially_consistent();
-        int pending, active_after;
+        int pending;
         Synchronization::atomic_load_relaxed(&jobs_with_unclaimed_tasks, &pending);
-        Synchronization::atomic_load_acquire(&work_queue.workers_active, &active_after);
-        if (pending && me <= active_after && !woken()) {
+        if (pending && !woken()) {
             halide_mutex_lock(&work_queue.mutex);
             if (claim_worker(w)) {
                 return;
@@ -653,8 +657,7 @@ WEAK int wake_idle_workers_already_locked(work *jobs, int num_jobs, int workers_
     int sleepers = 0;
     int j = 0;
     int i = 0;
-    int limit = work_queue.shutdown ? work_queue.threads_created : work_queue.workers_active;
-    for (; i < limit && workers_to_wake > 0; i++) {
+    for (; i < work_queue.threads_created && workers_to_wake > 0; i++) {
         worker_t *w = &work_queue.workers[i];
         handoffs[i] = nullptr;
         bool idle;
@@ -695,7 +698,7 @@ WEAK int wake_idle_workers_already_locked(work *jobs, int num_jobs, int workers_
         int owed, more;
         Synchronization::atomic_load_relaxed(&work_queue.wakes_owed, &owed);
         do {
-            more = min(owed + sleepers, limit);
+            more = min(owed + sleepers, work_queue.threads_created);
         } while (!Synchronization::atomic_cas_weak_relacq_relaxed(&work_queue.wakes_owed, &owed, &more));
         wake_owed_workers(0);
     }
@@ -713,10 +716,11 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
 
     while (owned_job ? owned_job->running() : !work_queue.shutdown) {
         if (!owned_job && me > work_queue.workers_active) {
+            // Pass on any wake meant for a worker that could take the work.
             if (work_queue.jobs != nullptr) {
                 wake_idle_workers_already_locked(nullptr, 0, 1, 0);
             }
-            worker_thread_idle(me);
+            work_queue.wake_excess.wait(&work_queue.mutex, false);
             continue;
         }
         work *job = work_queue.jobs;
@@ -1188,6 +1192,7 @@ WEAK void halide_shutdown_thread_pool() {
         bool shutdown = true;
         Synchronization::atomic_store_release(&work_queue.shutdown, &shutdown);
         Synchronization::atomic_store_release(&work_queue.workers_active, &work_queue.threads_created);
+        work_queue.wake_excess.broadcast();
         work_queue.wake_owners.broadcast();
         work_queue.wake_blocked.broadcast();
         // Workers that go idle without the lock check for shutdown after
