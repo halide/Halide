@@ -389,8 +389,6 @@ ALWAYS_INLINE void hand_off(int i, work *job, int task) {
 // and workers woken after the work is all claimed wake no more. oneTBB and
 // LLVM's OpenMP runtime also wake their workers in a tree.
 WEAK void wake_owed_workers(int start) {
-    int n;
-    Synchronization::atomic_load_relaxed(&work_queue.threads_created, &n);
     for (int c = 0; c < 2; c++) {
         int pending;
         bool shutdown;
@@ -410,6 +408,10 @@ WEAK void wake_owed_workers(int start) {
                 break;
             }
         } while (true);
+        // Load after taking the token so we see every worker that existed
+        // when the wake was owed (including on shutdown).
+        int n;
+        Synchronization::atomic_load_acquire(&work_queue.threads_created, &n);
         int t = 0;
         for (; t < n; t++) {
             int i = (start + c + t) % n;
@@ -444,10 +446,11 @@ ALWAYS_INLINE void update_workers_active_already_locked(int extra_min_threads = 
         needed = work_queue.threads_reserved + extra_min_threads - 1;
     }
     int active = max(0, min(needed, work_queue.threads_created));
-    if (active > work_queue.workers_active) {
+    bool grew = active > work_queue.workers_active;
+    Synchronization::atomic_store_release(&work_queue.workers_active, &active);
+    if (grew) {
         work_queue.wake_excess.broadcast();
     }
-    Synchronization::atomic_store_release(&work_queue.workers_active, &active);
 }
 
 WEAK int default_desired_num_threads() {
@@ -995,7 +998,7 @@ WEAK int enqueue_work_already_locked(int num_jobs, work *jobs, work *task_parent
                 work_queue.threads_created + 1 < work_queue.threads_promised)) {
             int n = work_queue.threads_created + 1;
             work_queue.workers[n - 1].thread = halide_spawn_thread(worker_thread, (void *)(uintptr_t)n);
-            Synchronization::atomic_store_relaxed(&work_queue.threads_created, &n);
+            Synchronization::atomic_store_release(&work_queue.threads_created, &n);
         }
         update_workers_active_already_locked(min_threads);
     }
