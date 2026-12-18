@@ -102,14 +102,6 @@ uint64_t vk_buf_to_u64(VkBuffer b) {
 #endif
 }
 
-VkBuffer u64_to_vk_buf(uint64_t b) {
-#if HALIDE_VULKAN_USE_64_BIT_PTR_DEFINES
-    return reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(b));
-#else
-    return static_cast<VkBuffer>(b);
-#endif
-}
-
 VkDebugUtilsMessengerEXT u64_to_vk_messenger(uint64_t m) {
 #if HALIDE_VULKAN_USE_64_BIT_PTR_DEFINES
     return reinterpret_cast<VkDebugUtilsMessengerEXT>(static_cast<uintptr_t>(m));

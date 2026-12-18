@@ -47,12 +47,12 @@ add_halide_library(
 )
 
 add_executable(vulkan_vma runner.cpp)
-target_include_directories(vulkan_vma PRIVATE "${VulkanHpp_INCLUDE_DIR}")
+target_include_directories(vulkan_vma SYSTEM PRIVATE "${VulkanHpp_INCLUDE_DIR}")
 target_link_libraries(vulkan_vma PRIVATE vulkan_vma_pipeline Halide::Runtime Vulkan::Vulkan)
 if (TARGET GPUOpen::VulkanMemoryAllocator)
     target_link_libraries(vulkan_vma PRIVATE GPUOpen::VulkanMemoryAllocator)
 elseif (VMA_INCLUDE_DIR)
-    target_include_directories(vulkan_vma PRIVATE "${VMA_INCLUDE_DIR}")
+    target_include_directories(vulkan_vma SYSTEM PRIVATE "${VMA_INCLUDE_DIR}")
 endif ()
 
 add_test(NAME vulkan_vma COMMAND vulkan_vma)
