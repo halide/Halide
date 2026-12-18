@@ -32,6 +32,7 @@ jobs:
             echo "number=$(jq -r '.number' /tmp/pre-commit-fixes/pr-metadata.json)"
             echo "head-repo=$(jq -r '.head_repo' /tmp/pre-commit-fixes/pr-metadata.json)"
             echo "head-ref=$(jq -r '.head_ref' /tmp/pre-commit-fixes/pr-metadata.json)"
+            echo "head-sha=$(jq -r '.head_sha // empty' /tmp/pre-commit-fixes/pr-metadata.json)"
             echo "maintainer-can-modify=$(jq -r '.maintainer_can_modify' /tmp/pre-commit-fixes/pr-metadata.json)"
           } >> "$GITHUB_OUTPUT"
 
@@ -64,12 +65,23 @@ jobs:
           repository: ${{ steps.pr.outputs.head-repo }}
           ref: ${{ steps.pr.outputs.head-ref }}
           token: ${{ steps.app-token.outputs.token }}
+          allow-unsafe-pr-checkout: true
 
       - name: Apply and push fixes
         if: steps.download.outcome == 'success' && env.skip != 'true'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          EXPECTED_HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          USER_ID: ${{ steps.get-user-id.outputs.user-id }}
         run: |
-          git config user.name "${{ steps.app-token.outputs.app-slug }}[bot]"
-          git config user.email "${{ steps.get-user-id.outputs.user-id }}+${{ steps.app-token.outputs.app-slug }}[bot]@users.noreply.github.com"
+          if [ -n "$EXPECTED_HEAD_SHA" ] && [ "$(git rev-parse HEAD)" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "::warning::PR #${PR_NUMBER} moved since pre-commit ran (expected ${EXPECTED_HEAD_SHA}, at $(git rev-parse HEAD)). Skipping stale auto-fixes."
+            exit 0
+          fi
+
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
 
           if [ "$(git log -1 --format='%ae')" = "$(git config user.email)" ]; then
             echo "::error::pre-commit auto-fixes were not idempotent. Please fix manually."
