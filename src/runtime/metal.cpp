@@ -291,9 +291,7 @@ WEAK void *nsarray_first_object(objc_id arr) {
 WEAK mtl_device *get_default_mtl_device() {
     mtl_device *device = (mtl_device *)MTLCreateSystemDefaultDevice();
     if (device == nullptr) {
-        // We assume Metal.framework is already loaded
-        // (call dlsym directly, rather than halide_get_symbol, as we
-        // currently don't provide halide_get_symbol for iOS, only OSX)
+        // We assume Metal.framework is already loaded.
         void *handle = dlsym(RTLD_DEFAULT, "MTLCopyAllDevices");
         if (handle != nullptr) {
             typedef objc_id (*mtl_copy_all_devices_method)();
@@ -1036,7 +1034,11 @@ WEAK int halide_metal_run(void *user_context,
         debug(user_context) << "Total args size is " << (uint64_t)total_args_size << " and with padding, size is " << (uint64_t)padded_args_size << "\n";
         halide_debug_assert(user_context, padded_args_size >= total_args_size);
 
-        if (padded_args_size < 4096 && metal_api_supports_set_bytes) {
+        // The fill below and the dispatch after it must agree on which buffer
+        // holds the arguments, so decide once.
+        const bool use_small_args_buffer = padded_args_size < sizeof(small_args_buffer) &&
+                                           metal_api_supports_set_bytes;
+        if (use_small_args_buffer) {
             args_ptr = (char *)small_args_buffer;
         } else {
             args_buffer = new_buffer(metal_context.device, padded_args_size);
@@ -1057,7 +1059,7 @@ WEAK int halide_metal_run(void *user_context,
             }
         }
         halide_debug_assert(user_context, offset == total_args_size);
-        if (total_args_size < 4096 && metal_api_supports_set_bytes) {
+        if (use_small_args_buffer) {
             set_input_buffer_from_bytes(encoder, small_args_buffer,
                                         padded_args_size, buffer_index);
         } else {

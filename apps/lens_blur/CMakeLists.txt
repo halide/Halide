@@ -55,7 +55,7 @@ if (EXISTS ${IMAGE})
         # threads per block because of the register pressure in lens_blur's GPU kernel.
         message ("Pipeline lens_blur_auto_schedule skipped for target host-metal")
     else ()
-        add_test(NAME lens_blur_filter COMMAND lens_blur_filter ${IMAGE} 32 13 0.5 32 3 out.png)
+        add_test(NAME lens_blur_filter COMMAND lens_blur_filter ${IMAGE} 32 13 0.5 32 out.png)
         set_tests_properties(
             lens_blur_filter
             PROPERTIES

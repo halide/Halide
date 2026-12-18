@@ -54,7 +54,9 @@ void fill(Buffer<> buf) {
     for (int y = 0; y < buf.height(); y++) {
         for (int x = 0; x < buf.width(); x++) {
             int v = rand() & 3;
-            if (t == Float(16)) {
+            if (t == Float(32)) {
+                buf.as<float>()(x, y) = (float)v;
+            } else if (t == Float(16)) {
                 buf.as<float16_t>()(x, y) = float16_t((float)v);
             } else if (t == BFloat(16)) {
                 buf.as<bfloat16_t>()(x, y) = bfloat16_t((float)v);
@@ -224,9 +226,9 @@ bool test(const Params &p) {
 // The accumulators can also live outside the loop over warps, which is what
 // lets the reduction loop sit above it, so that the operand panels can be
 // staged into shared memory once per block and reused by every warp.
-bool test_block_level_accumulator() {
+bool test_block_level_accumulator(int tile) {
     const int M = 128, N = 128, K = 128;
-    const int tile = 16, tiles_x = 2, tiles_y = 2, warps = 2, bk = 32;
+    const int tiles_x = 2, tiles_y = 2, warps = 2, bk = 32;
     const int block_x = tile * tiles_x * warps, block_y = tile * tiles_y;
 
     Buffer<float16_t> A(K, M), B(N, K);
@@ -291,7 +293,7 @@ bool test_block_level_accumulator() {
 
     As.compute_at(prod, ko)
         .store_in(MemoryType::GPUShared)
-        .split(kk, kko, kki, 8)
+        .split(kk, kko, kki, tile / 2)
         .fuse(kko, yy, t)
         .split(t, t, ti, 32)
         .split(t, to, tw, warps)
@@ -300,7 +302,7 @@ bool test_block_level_accumulator() {
         .vectorize(kki);
     Bs.compute_at(prod, ko)
         .store_in(MemoryType::GPUShared)
-        .split(xx, xxo, xxi, 8)
+        .split(xx, xxo, xxi, tile / 2)
         .fuse(xxo, kk, t)
         .split(t, t, ti, 32)
         .split(t, to, tw, warps)
@@ -332,9 +334,9 @@ bool test_block_level_accumulator() {
 // Stage the operand tiles into fragment registers, so that each fragment
 // loaded feeds several multiplies. Where each staging happens says how much
 // reuse we get out of it.
-bool test_staged_operands(Type operand, int tile_m, int tile_n) {
+bool test_staged_operands(Type operand, int tile_m, int tile_n, int tile_k) {
     const int M = 128, N = 128, K = 64;
-    const int tile_k = 16, tiles_x = 2, tiles_y = 2, bk = 32;
+    const int tiles_x = 2, tiles_y = 2, bk = 32;
     const Type acc = operand.is_float() ? Float(32) : Int(32);
 
     Buffer<> A(operand, K, M), B(operand, N, K);
@@ -437,9 +439,8 @@ bool test_staged_operands(Type operand, int tile_m, int tile_n) {
 // fragments only need loading once for the whole batch, which is what staging
 // them outside the loop over the batch does. The loop isn't unrolled, so
 // nothing downstream of here could hoist them out of it.
-bool test_operand_hoisted_out_of_loop() {
-    const int M = 32, N = 32, K = 16, batch = 4;
-    const int tile = 16;
+bool test_operand_hoisted_out_of_loop(int tile) {
+    const int M = 32, N = 32, K = tile, batch = 4;
 
     Buffer<float16_t> A(K, M), B(N, K, batch);
     fill(A);
@@ -526,11 +527,14 @@ bool test_operand_hoisted_out_of_loop() {
 
 int main(int argc, char **argv) {
     Target target = get_jit_target_from_environment();
-    if (!target.has_feature(Target::CUDA)) {
-        printf("[SKIP] WMMA matrix multiplies require CUDA.\n");
+    // On Metal the same schedules use simdgroup matrices, which are 8x8x8 and
+    // multiply floats or halves.
+    const bool metal = target.has_feature(Target::Metal);
+    if (!target.has_feature(Target::CUDA) && !metal) {
+        printf("[SKIP] WMMA matrix multiplies require CUDA or Metal.\n");
         return 0;
     }
-    if (target.get_cuda_capability_lower_bound() < 70) {
+    if (!metal && target.get_cuda_capability_lower_bound() < 70) {
         printf("[SKIP] WMMA matrix multiplies require CUDA compute capability 7.0 or above.\n");
         return 0;
     }
@@ -539,7 +543,11 @@ int main(int argc, char **argv) {
     // Halide rounds up to 7.5, and brain floats need 8.0.
     const int capability = target.get_cuda_capability_lower_bound();
     auto supported = [&](Type operand) {
-        if (operand == BFloat(16)) {
+        if (metal) {
+            return operand == Float(16) || operand == Float(32);
+        } else if (operand == Float(32)) {
+            return false;
+        } else if (operand == BFloat(16)) {
             return capability >= 80;
         } else if (operand.is_int_or_uint()) {
             return capability >= 75;
@@ -584,7 +592,7 @@ int main(int argc, char **argv) {
     // The other operand types the hardware multiplies. Brain floats accumulate
     // into single precision, and eight-bit integers into 32-bit ones, which is
     // the interesting case for imaging.
-    for (Type t : {BFloat(16), Int(8), UInt(8)}) {
+    for (Type t : {BFloat(16), Int(8), UInt(8), Float(32)}) {
         params.push_back(make_params([&](Params &p) { p.operand = t; }));
         params.push_back(make_params([&](Params &p) { p.operand = t; p.tile_m = 32; p.tile_n = 8; }));
         params.push_back(make_params([&](Params &p) { p.operand = t; p.tile_m = 8; p.tile_n = 32; }));
@@ -620,7 +628,13 @@ int main(int argc, char **argv) {
     // matrices that aren't square.
     params.push_back(make_params([&](Params &p) { p.M = 32; p.N = 128; p.K = 256; }));
 
-    for (const Params &p : params) {
+    for (Params p : params) {
+        if (metal) {
+            if (p.tile_m != p.tile_n) {
+                continue;
+            }
+            p.tile_m = p.tile_n = p.tile_k = 8;
+        }
         if (supported(p.operand) && !test(p)) {
             printf("Failed!\n");
             return 1;
@@ -628,16 +642,25 @@ int main(int argc, char **argv) {
     }
 
     auto staged_operands = [&](Type operand, int tile_m, int tile_n) {
-        return !supported(operand) || test_staged_operands(operand, tile_m, tile_n);
+        if (metal) {
+            if (tile_m != tile_n) {
+                return true;
+            }
+            tile_m = tile_n = 8;
+        }
+        return !supported(operand) ||
+               test_staged_operands(operand, tile_m, tile_n, metal ? 8 : 16);
     };
 
-    if (!test_block_level_accumulator() ||
+    const int tile = metal ? 8 : 16;
+    if (!test_block_level_accumulator(tile) ||
         !staged_operands(Float(16), 16, 16) ||
+        !staged_operands(Float(32), 16, 16) ||
         // Fragments of packed bytes, including one that is a single register.
         !staged_operands(UInt(8), 16, 16) ||
         !staged_operands(Int(8), 8, 32) ||
         !staged_operands(BFloat(16), 32, 8) ||
-        !test_operand_hoisted_out_of_loop()) {
+        !test_operand_hoisted_out_of_loop(tile)) {
         printf("Failed!\n");
         return 1;
     }

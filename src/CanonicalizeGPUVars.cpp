@@ -88,7 +88,7 @@ class CountGPUBlocksThreads : public IRVisitor {
         // allocation in loops over the lanes of a warp, so count it as a lane
         // dimension.
         const bool wmma = op->memory_type == MemoryType::Tile &&
-                          device_api == DeviceAPI::CUDA;
+                          (device_api == DeviceAPI::CUDA || device_api == DeviceAPI::Metal);
         int dl = wmma && !in_lanes;
         ScopedValue<bool> old_in_lanes(in_lanes, in_lanes || wmma);
         nl += dl;
@@ -140,7 +140,7 @@ class CanonicalizeGPUVars : public IRMutator {
         ScopedValue<bool> old(in_wmma_alloc,
                               in_wmma_alloc ||
                                   (op->memory_type == MemoryType::Tile &&
-                                   device_api == DeviceAPI::CUDA));
+                                   (device_api == DeviceAPI::CUDA || device_api == DeviceAPI::Metal)));
         return IRMutator::visit(op);
     }
 
