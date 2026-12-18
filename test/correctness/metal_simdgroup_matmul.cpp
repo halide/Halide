@@ -527,6 +527,23 @@ bool test_codegen() {
         std::cerr << "Expected 4 simdgroup_multiply_accumulate calls, found " << count << "\n";
         return false;
     }
+    // Operands are staged through threadgroup memory inside the reduction loop,
+    // so both the RAW barrier before simdgroup_load and the loop-end WAR
+    // barrier must fence threadgroup memory even with a single SIMD-group.
+    size_t barriers = 0;
+    for (size_t pos = src.find("threadgroup_barrier(mem_flags::mem_threadgroup);"); pos != std::string::npos;
+         pos = src.find("threadgroup_barrier(mem_flags::mem_threadgroup);", pos + 1)) {
+        barriers++;
+    }
+    if (barriers != 2) {
+        std::cerr << "Expected 2 threadgroup_barrier(mem_flags::mem_threadgroup) calls, found "
+                  << barriers << " in " << file << "\n";
+        return false;
+    }
+    if (src.find("mem_flags::mem_none") != std::string::npos) {
+        std::cerr << "Unexpected mem_flags::mem_none in " << file << "\n";
+        return false;
+    }
     return true;
 }
 
