@@ -1198,6 +1198,73 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    // Part AO: reverse mode through the multi-way branch and through a branch
+    // whose condition is loop invariant. The two-way data-dependent case is
+    // covered above; a multi-way branch nests a branch inside an arm, and a
+    // condition that is a scalar parameter makes the branch loop invariant, so
+    // each routes the adjoint through a different shape of IR.
+    {
+        auto multiway_grad = [&](bool use_branch) -> float {
+            Param<float> p("mwp");
+            p.set(2.0f);
+            Var xx("xx");
+            Expr a = p * cast<float>(xx);  // da/dp = x
+            Expr b = p * p;                // db/dp = 2p
+            Expr c = p * p * p;            // dc/dp = 3p^2
+            Func f(use_branch ? "mwb" : "mws");
+            if (use_branch) {
+                f(xx) = branch(xx < 2, a, xx < 4, b, c);
+            } else {
+                f(xx) = select(xx < 2, a, xx < 4, b, c);
+            }
+            f.compute_root();
+            RDom r(0, 6);
+            Func loss(use_branch ? "mwlb" : "mwls");
+            loss() = sum(f(r));
+            return Buffer<float>(propagate_adjoints(loss)(p).realize())();
+        };
+
+        // sum over x in [0, 6) of d/dp: (0 + 1) + 2 * 2p + 2 * 3p^2 = 33 at p = 2.
+        float gb = multiway_grad(true), gs = multiway_grad(false);
+        if (std::abs(gb - 33.0f) > 1e-3f || std::abs(gb - gs) > 1e-3f) {
+            printf("multi-way branch adjoint is %f, select %f, expected 33\\n", gb, gs);
+            return 1;
+        }
+
+        auto param_cond_grad = [&](bool use_branch, int mode) -> float {
+            Param<float> p("pcp");
+            Param<int> m("pcm");
+            p.set(2.0f);
+            m.set(mode);
+            Var xx("xx");
+            Expr a = p * cast<float>(xx);  // da/dp = x
+            Expr b = p * p;                // db/dp = 2p
+            Func f(use_branch ? "pcb" : "pcs");
+            if (use_branch) {
+                f(xx) = branch(m == 0, a, b);
+            } else {
+                f(xx) = select(m == 0, a, b);
+            }
+            f.compute_root();
+            RDom r(0, 6);
+            Func loss(use_branch ? "pclb" : "pcls");
+            loss() = sum(f(r));
+            return Buffer<float>(propagate_adjoints(loss)(p).realize())();
+        };
+
+        // Every x takes the same side. Taking a: sum of x over [0, 6) = 15.
+        // Taking b: 6 * 2p = 24 at p = 2.
+        for (int mode = 0; mode < 2; mode++) {
+            float want = mode == 0 ? 15.0f : 24.0f;
+            float ab = param_cond_grad(true, mode), as = param_cond_grad(false, mode);
+            if (std::abs(ab - want) > 1e-3f || std::abs(ab - as) > 1e-3f) {
+                printf("branch adjoint under a parameter condition (mode %d) is %f, "
+                       "select %f, expected %f\\n", mode, ab, as, want);
+                return 1;
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }
