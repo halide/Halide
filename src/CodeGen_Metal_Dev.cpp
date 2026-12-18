@@ -139,7 +139,6 @@ protected:
         std::string matrix_pointer(const std::string &name, Type t, const Expr &base);
         std::string element_access_args(const std::string &name, Type t,
                                         const WMMAMatrixLayout &mem);
-        const Load *tensor_op_matrix(const Call *c, int *rows, int *cols, WMMAMatrixLayout *mem);
         std::string tensor_op_operand(const Expr &e, bool *transpose);
         void visit_tensor_op_mma(const std::string &dest, const Call *mma);
 
@@ -567,7 +566,7 @@ void CodeGen_Metal_Dev::CodeGen_Metal_C::visit(const Store *op) {
             // own elements.
             int rows, cols;
             WMMAMatrixLayout mem;
-            const Load *matrix = tensor_op_matrix(c, &rows, &cols, &mem);
+            const Load *matrix = wmma_matrix(c, &rows, &cols, &mem);
             string args = element_access_args(matrix->name, matrix->type.element_of(), mem);
             stream << get_indent() << "_halide_ct_load(" << name << ", " << args << ");\n";
         }
@@ -685,24 +684,6 @@ string CodeGen_Metal_Dev::CodeGen_Metal_C::element_access_args(const string &nam
            (mem.row_major ? "1, " + stride : stride + ", 1");
 }
 
-// The matrix in memory a wmma_matrix_to_fragment call reads, its shape, and
-// how it's laid out.
-const Load *CodeGen_Metal_Dev::CodeGen_Metal_C::tensor_op_matrix(const Call *c, int *rows,
-                                                                 int *cols,
-                                                                 WMMAMatrixLayout *mem) {
-    const int M = *as_const_int(c->args[0]);
-    const int N = *as_const_int(c->args[1]);
-    const int K = *as_const_int(c->args[2]);
-    *rows = c->is_intrinsic(Call::wmma_matrix_to_fragment_b) ? K : M;
-    *cols = c->is_intrinsic(Call::wmma_matrix_to_fragment_a) ? K : N;
-    MultiRamp mr;
-    const Load *matrix = is_load_of_multiramp(c->args[wmma_matrix_arg(c)],
-                                              Scope<Expr>::empty_scope(), &mr);
-    internal_assert(matrix && wmma_matrix_layout(mr, *rows, *cols, mem))
-        << "Unexpected matrix operand: " << Expr(c) << "\n";
-    return matrix;
-}
-
 // An operand of a Metal 4 tensor op: either a cooperative tensor it was staged
 // in, or a view of the matrix in memory, which may be transposed.
 string CodeGen_Metal_Dev::CodeGen_Metal_C::tensor_op_operand(const Expr &e, bool *transpose) {
@@ -715,7 +696,7 @@ string CodeGen_Metal_Dev::CodeGen_Metal_C::tensor_op_operand(const Expr &e, bool
     internal_assert(c && is_wmma_intrinsic(c));
     int rows, cols;
     WMMAMatrixLayout mem;
-    const Load *matrix = tensor_op_matrix(c, &rows, &cols, &mem);
+    const Load *matrix = wmma_matrix(c, &rows, &cols, &mem);
     // The innermost dimension of a tensor view must be the dense one. A
     // column-major matrix is viewed as its transpose.
     *transpose = !mem.row_major;

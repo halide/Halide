@@ -4,7 +4,7 @@
 /** \file
  * Defines the lowering pass that injects calls to the warp-level matrix
  * multiply-accumulate intrinsics that drive NVIDIA tensor cores, Metal
- * simdgroup matrices, and Metal 4 tensor ops.
+ * simdgroup matrices, Metal 4 tensor ops, and ARM SME.
  */
 
 #include "Expr.h"
@@ -18,9 +18,10 @@ struct Call;
 struct Store;
 
 /** Rewrite matrix multiplies that accumulate into Tile memory as
- * calls to the wmma intrinsics understood by the PTX and Metal backends, and
- * wrap them in a loop over the 32 lanes of a warp or SIMD-group. The target
- * decides which tile shapes are available. */
+ * calls to the wmma intrinsics understood by the PTX, Metal, and ARM backends,
+ * and wrap them in a loop over the 32 lanes of a warp or SIMD-group. On SME a
+ * tile belongs to one thread, so there is no loop. The target decides which
+ * tile shapes are available. */
 Stmt extract_wmma_operations(const Stmt &s, const Target &t);
 
 /** Whether a Metal matrix multiply of the given shape is done with a Metal 4
@@ -95,6 +96,10 @@ struct WMMAMatrixLayout {
  * dense tile of the given shape. */
 bool wmma_matrix_layout(const MultiRamp &mr, int rows, int cols,
                         WMMAMatrixLayout *result);
+
+/** The matrix in memory that a wmma intrinsic moves into a fragment: returns
+ * the Load of it, and sets its shape and how it's laid out. */
+const Load *wmma_matrix(const Call *op, int *rows, int *cols, WMMAMatrixLayout *layout);
 
 }  // namespace Internal
 }  // namespace Halide

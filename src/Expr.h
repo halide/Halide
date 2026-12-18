@@ -443,7 +443,9 @@ enum class MemoryType {
      * Metal simdgroup_matrix held by the 32 lanes of a SIMD-group. With the
      * metal_v4 target feature, larger tiles on Metal are instead Metal 4
      * cooperative tensors, which reach the matrix units of GPUs that have
-     * them. In every case the layout is not architecturally specified, so the
+     * them. Inside an sme_streaming() loop on an ARM target with SME2, a
+     * tile used as a matrix-multiply accumulator is one of the 32-bit tiles of
+     * the SME ZA array. In every case the layout is not architecturally specified, so the
      * only legal accesses are the whole-tile ones a matrix unit provides -
      * filling a tile, loading one from memory, storing one back, and
      * multiplying a pair of them into a third. Which of those a given tile

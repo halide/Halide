@@ -514,6 +514,7 @@ tests(
     sliding_window.cpp
     sliding_window_cascade.cpp
     sliding_window_in_registers.cpp
+    sme_matmul.cpp
     sme_streaming.cpp
     sme_streaming_without_target_feature.cpp
     solve.cpp

@@ -12,12 +12,20 @@
 #include "Util.h"
 
 #include <map>
+#include <sstream>
 
 /** \file Support extraction of NVIDIA tensor core (wmma) instructions, and
  * of the equivalent Metal operations. Metal simdgroup_matrix works the same way
  * but only on 8x8x8 tiles of floats or halves. Metal 4 tensor ops (the
  * matmul2d op of MetalPerformancePrimitives, used with Target::MetalV4) work on
  * much larger tiles of the same types.
+ *
+ * ARM SME is supported too, inside loops scheduled with sme_streaming(). There
+ * an accumulator lives in one of the ZA tiles, which hold a whole tile each and
+ * belong to a single thread, so there's no loop over lanes. The multiply is
+ * done as a sequence of outer products of a column of the left-hand side with a
+ * row of the right-hand side, so the operands always come straight from
+ * memory: only accumulators can be stored in Tile memory.
  *
  * The wmma instructions are warp-level: the 32 lanes of a warp cooperate to
  * hold a tile of a matrix, and each instruction is executed by the warp as a
@@ -58,15 +66,29 @@ struct Shape {
     int M, N, K;
 };
 
+// The number of elements of an operand each SME outer product reduces over:
+// enough to fill 32 bits, which is the size of every accumulator element.
+int sme_reduction_step(Type operand) {
+    return 4 / operand.bytes();
+}
+
 // The tile shapes the hardware supports with M * N outputs and a reduction of
 // size K, in the order we try them. Metal 4 tensor ops support any M and N that
 // are multiples of 8, at least one of which is a multiple of 16, and any K that
-// is a multiple of 16.
-vector<Shape> candidate_shapes(DeviceAPI api, bool metal_tensor_ops, int MN, int K) {
+// is a multiple of 16. An SME tile is a square with a 32-bit element per
+// lane of a streaming vector on each side, and the reduction is any multiple
+// of what a single outer product does.
+vector<Shape> candidate_shapes(DeviceAPI api, const Target &target, Type operand,
+                               int MN, int K) {
     vector<Shape> shapes;
-    if (api == DeviceAPI::Metal) {
+    if (api == DeviceAPI::SMEStreaming) {
+        const int dim = target.sme_streaming_vector_bits() / 32;
+        if (K % sme_reduction_step(operand) == 0) {
+            shapes.push_back({dim, dim, K});
+        }
+    } else if (api == DeviceAPI::Metal) {
         shapes.push_back({8, 8, 8});
-        if (metal_tensor_ops && K % 16 == 0) {
+        if (target.has_feature(Target::MetalV4) && K % 16 == 0) {
             for (int M = 8; M <= MN; M += 8) {
                 const int N = MN / M;
                 if (MN % M == 0 && N % 8 == 0 && (M % 16 == 0 || N % 16 == 0)) {
@@ -120,8 +142,12 @@ const char *role_name(Role role) {
 }
 
 // Every warp is 32 lanes, and an accumulator tile holds 256 elements whatever
-// its shape, so each lane holds 8 of them whatever their type.
+// its shape, so each lane holds 8 of them whatever their type. An SME tile
+// belongs to a single thread.
 constexpr int warp_lanes = 32;
+int lanes_per_tile(DeviceAPI api) {
+    return api == DeviceAPI::SMEStreaming ? 1 : warp_lanes;
+}
 constexpr int accumulator_elements = 8;
 // Half precision operand fragments are eight 32-bit registers per lane
 // whatever the shape, which is sixteen elements. For the shapes that hold
@@ -133,8 +159,14 @@ constexpr int half_operand_elements = 16;
 // floats, brain floats accumulate into floats, and eight-bit integers
 // accumulate into 32-bit ones. The multiplicands must match each other: at
 // this shape there is no instruction for mixed signedness. Metal multiplies
-// halves into halves or floats, and floats into floats.
+// halves into halves or floats, and floats into floats. SME accumulates floats,
+// halves and brain floats into floats, and 8- and 16-bit integers into 32-bit
+// ones.
 bool wmma_types_supported(Type operand, Type accumulator, DeviceAPI api) {
+    if (api == DeviceAPI::SMEStreaming) {
+        return (operand.is_float() && operand.bits() <= 32 && accumulator == Float(32)) ||
+               (operand.is_int_or_uint() && operand.bits() <= 16 && accumulator == Int(32));
+    }
     if (api == DeviceAPI::Metal) {
         return (operand == Float(16) && accumulator == Float(16)) ||
                ((operand == Float(16) || operand == Float(32)) && accumulator == Float(32));
@@ -158,12 +190,12 @@ void fragment_matrix_shape(Role role, const Shape &shape, int *rows, int *cols) 
 // How many elements of a fragment each lane holds. Every type but half
 // precision holds exactly its share of the matrix, so this follows from the
 // shape; half precision is the fixed size above however small the shape is.
-// On Metal every fragment is spread evenly over the lanes.
+// On Metal and SME every fragment is spread evenly over the lanes.
 int elements_per_lane(Role role, const Shape &shape, Type t, DeviceAPI api) {
-    if (api == DeviceAPI::Metal) {
+    if (api == DeviceAPI::Metal || api == DeviceAPI::SMEStreaming) {
         int rows, cols;
         fragment_matrix_shape(role, shape, &rows, &cols);
-        return (rows * cols) / warp_lanes;
+        return (rows * cols) / lanes_per_tile(api);
     }
     if (role == Role::Accumulator) {
         return accumulator_elements;
@@ -234,6 +266,9 @@ Expr make_lane(const string &name) {
 Stmt in_lane_loop(const Expr &lane, DeviceAPI api, Stmt s) {
     const Variable *v = lane.as<Variable>();
     internal_assert(v) << "the lane of a tensor core operation is not a variable\n";
+    if (api == DeviceAPI::SMEStreaming) {
+        return LetStmt::make(v->name, 0, std::move(s));
+    }
     return For::make(v->name, 0, warp_lanes - 1, ForType::GPULane, Partition::Never,
                      api, std::move(s));
 }
@@ -287,7 +322,7 @@ struct MatmulInfo {
     vector<std::pair<string, Expr>> peeled_lets;
 };
 
-MatmulInfo analyze_matmul(const Store *op, DeviceAPI api, bool metal_tensor_ops) {
+MatmulInfo analyze_matmul(const Store *op, DeviceAPI api, const Target &target) {
     // We expect the pattern:
     //
     // out[idx] = reduce_add(widen(lhs[multiramp]) * widen(rhs[multiramp])) + out[idx]
@@ -387,7 +422,7 @@ MatmulInfo analyze_matmul(const Store *op, DeviceAPI api, bool metal_tensor_ops)
 
     // Deduce which operand is which and what tile shape this is by trying each
     // supported shape and seeing which one the access patterns fit.
-    const vector<Shape> candidates = candidate_shapes(api, metal_tensor_ops, MN, K);
+    const vector<Shape> candidates = candidate_shapes(api, target, operand_type, MN, K);
     const Shape *shape = nullptr;
     for (const Shape &candidate : candidates) {
         if (candidate.M * candidate.N != MN || candidate.K != K) {
@@ -412,11 +447,20 @@ MatmulInfo analyze_matmul(const Store *op, DeviceAPI api, bool metal_tensor_ops)
     }
 
     if (!shape) {
+        if (api == DeviceAPI::SMEStreaming) {
+            const int dim = target.sme_streaming_vector_bits() / 32;
+            const int step = sme_reduction_step(operand_type);
+            std::ostringstream reason;
+            reason << "the operands' access patterns do not describe a matrix multiply "
+                   << "of a tile shape SME supports with these types (" << dim << "x"
+                   << dim << "xK, with K a multiple of " << step << ")";
+            return fail(reason.str().c_str());
+        }
         return fail(api != DeviceAPI::Metal ?
                         "the operands' access patterns do not describe a matrix "
                         "multiply of a tile shape the tensor cores support (16x16x16, "
                         "32x8x16, or 8x32x16)" :
-                    metal_tensor_ops ?
+                    target.has_feature(Target::MetalV4) ?
                         "the operands' access patterns do not describe a matrix "
                         "multiply of a tile shape Metal supports (8x8x8, or MxNxK "
                         "with M and N multiples of 8, one of them a multiple of 16, "
@@ -523,12 +567,11 @@ class ExtractWMMAOperations : public IRMutator {
     int pass = 0;
 
     // The loops over GPU blocks, threads, and lanes we're inside of, and the
-    // device API of the innermost one.
+    // device API of the innermost one, or of the SME streaming loop we're in.
     vector<string> gpu_loop_vars;
     DeviceAPI device_api = DeviceAPI::Host;
 
-    // Whether Metal 4 tensor ops are available.
-    bool metal_tensor_ops = false;
+    const Target &target;
 
     Fragment *find_fragment(const string &name) {
         for (auto it = in_scope.rbegin(); it != in_scope.rend(); it++) {
@@ -559,6 +602,10 @@ class ExtractWMMAOperations : public IRMutator {
     }
 
     void set_role(Fragment *f, Role role) {
+        user_assert(f->api != DeviceAPI::SMEStreaming || role == Role::Accumulator)
+            << f->name << " is stored in Tile memory and used as " << role_name(role)
+            << " of a matrix multiply, but on SME only an accumulator can be stored "
+            << "in Tile memory. The operands are read straight from memory.\n";
         user_assert(f->role == Role::Unknown || f->role == role)
             << "The tensor core fragment " << f->name << " is used as both "
             << role_name(f->role) << " and " << role_name(role) << " of a matrix "
@@ -701,6 +748,10 @@ class ExtractWMMAOperations : public IRMutator {
     }
 
     Stmt visit(const For *op) override {
+        if (op->device_api == DeviceAPI::SMEStreaming) {
+            ScopedValue<DeviceAPI> old(device_api, op->device_api);
+            return IRMutator::visit(op);
+        }
         if (!is_gpu(op->for_type)) {
             return IRMutator::visit(op);
         }
@@ -712,14 +763,17 @@ class ExtractWMMAOperations : public IRMutator {
     }
 
     Stmt visit(const Allocate *op) override {
-        if (op->memory_type != MemoryType::Tile || gpu_loop_vars.empty()) {
-            // Tile memory outside of GPU code belongs to the CPU's matrix unit.
+        if (op->memory_type != MemoryType::Tile ||
+            (gpu_loop_vars.empty() && device_api != DeviceAPI::SMEStreaming)) {
+            // Any other Tile memory outside of GPU code belongs to x86 AMX.
             return IRMutator::visit(op);
         }
 
-        user_assert(device_api == DeviceAPI::CUDA || device_api == DeviceAPI::Metal)
-            << op->name << " is stored in Tile memory inside GPU code for "
-            << device_api << ", but GPU matrix tiles are only supported on CUDA and Metal.\n";
+        user_assert(device_api == DeviceAPI::CUDA || device_api == DeviceAPI::Metal ||
+                    device_api == DeviceAPI::SMEStreaming)
+            << op->name << " is stored in Tile memory inside code for " << device_api
+            << ", but matrix tiles are only supported on CUDA, Metal, and in SME "
+            << "streaming code.\n";
 
         user_assert(op->type == Float(32) || op->type == Float(16) ||
                     op->type == BFloat(16) || op->type == Int(32) ||
@@ -835,7 +889,7 @@ class ExtractWMMAOperations : public IRMutator {
             return pass == 0 ? Stmt(op) : convert_to_fill(op, f);
         }
 
-        MatmulInfo info = analyze_matmul(op, f->api, metal_tensor_ops);
+        MatmulInfo info = analyze_matmul(op, f->api, target);
         if (pass == 0) {
             set_role(f, Role::Accumulator);
             set_shape(f, info.shape);
@@ -849,7 +903,7 @@ class ExtractWMMAOperations : public IRMutator {
 
 public:
     ExtractWMMAOperations(const Target &t)
-        : metal_tensor_ops(t.has_feature(Target::MetalV4)) {
+        : target(t) {
     }
 
     void next_pass() {
@@ -921,6 +975,20 @@ bool is_wmma_matrix_store(const Store *op) {
     Expr index;
     const Call *value = peel_store_permutations(op, &index).as<Call>();
     return value && value->is_intrinsic(Call::wmma_fragment_to_matrix_d);
+}
+
+const Load *wmma_matrix(const Call *op, int *rows, int *cols, WMMAMatrixLayout *layout) {
+    const int M = *as_const_int(op->args[0]);
+    const int N = *as_const_int(op->args[1]);
+    const int K = *as_const_int(op->args[2]);
+    *rows = op->is_intrinsic(Call::wmma_matrix_to_fragment_b) ? K : M;
+    *cols = op->is_intrinsic(Call::wmma_matrix_to_fragment_a) ? K : N;
+    MultiRamp mr;
+    const Load *matrix = is_load_of_multiramp(op->args[wmma_matrix_arg(op)],
+                                              Scope<Expr>::empty_scope(), &mr);
+    internal_assert(matrix && wmma_matrix_layout(mr, *rows, *cols, layout))
+        << "Unexpected matrix operand: " << Expr(op) << "\n";
+    return matrix;
 }
 
 int wmma_matrix_arg(const Call *op) {
