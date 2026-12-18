@@ -1,4 +1,5 @@
 #include "HalideRuntime.h"
+#include "cpu_work_async.h"
 #include "printer.h"
 #include "runtime_atomics.h"
 
@@ -32,6 +33,37 @@ WEAK int halide_default_do_par_for(void *user_context, halide_task_t f,
         if (result) {
             return result;
         }
+    }
+    return halide_error_code_success;
+}
+
+WEAK int halide_enqueue_cpu_work_async(void *user_context, Halide::Runtime::Internal::work *job) {
+    int result = halide_error_code_success;
+    if (job->task.extent > 0) {
+        if (job->task.serial && job->task.fn != nullptr) {
+            result = halide_do_loop_task(user_context, job->task.fn,
+                                         job->task.min, job->task.extent,
+                                         job->task.closure, job);
+        } else {
+            for (int x = job->task.min; x < job->task.min + job->task.extent; x++) {
+                if (job->task_fn != nullptr) {
+                    result = halide_do_task(user_context, job->task_fn, x, job->task.closure);
+                } else {
+                    result = halide_do_loop_task(user_context, job->task.fn,
+                                                 x, 1, job->task.closure, job);
+                }
+                if (result != halide_error_code_success) {
+                    break;
+                }
+            }
+        }
+    }
+    Halide::Runtime::Internal::halide_complete_cpu_work_async_t fn = job->complete_async_fn;
+    void *ctx = job->complete_async_ctx;
+    job->complete_async_fn = nullptr;
+    job->complete_async_ctx = nullptr;
+    if (fn != nullptr) {
+        fn(ctx, result);
     }
     return halide_error_code_success;
 }

@@ -117,6 +117,7 @@ DECLARE_CPP_INITMOD(allocation_cache)
 DECLARE_CPP_INITMOD(android_clock)
 DECLARE_CPP_INITMOD(android_host_cpu_count)
 DECLARE_CPP_INITMOD(android_io)
+DECLARE_CPP_INITMOD(async_runtime)
 DECLARE_CPP_INITMOD(cache)
 DECLARE_CPP_INITMOD(can_use_target)
 DECLARE_CPP_INITMOD(cuda)
@@ -1254,6 +1255,13 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
 
             modules.push_back(get_initmod_allocation_cache(c, bits_64, debug));
             modules.push_back(get_initmod_device_interface(c, bits_64, debug));
+            // The async runtime needs condition variables, a clock, and
+            // sleep/yield, which bare-metal environments don't provide. It
+            // isn't needed in the Hexagon device runtime, and generates
+            // relocations that HexagonOffload.cpp can't handle there.
+            if (t.os != Target::NoOS && t.arch != Target::Hexagon) {
+                modules.push_back(get_initmod_async_runtime(c, bits_64, debug));
+            }
             modules.push_back(get_initmod_float16_t(c, bits_64, debug));
             modules.push_back(get_initmod_errors(c, bits_64, debug));
 
