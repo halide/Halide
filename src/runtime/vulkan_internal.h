@@ -23,6 +23,9 @@ namespace Vulkan {
 
 // Declarations
 class VulkanMemoryAllocator;
+struct VulkanAllocation;
+struct VulkanBufferRegion;
+struct VulkanDispatchData;
 struct VulkanShaderBinding;
 struct VulkanCompiledShaderModule;
 struct VulkanCompilationCacheEntry;
@@ -36,13 +39,21 @@ namespace {  // internalize
 // --------------------------------------------------------------------------
 void *vk_host_malloc(void *user_context, size_t size, size_t alignment, VkSystemAllocationScope scope, const VkAllocationCallbacks *callbacks = nullptr);
 void vk_host_free(void *user_context, void *ptr, const VkAllocationCallbacks *callbacks = nullptr);
+VulkanBufferRegion *vk_allocate_buffer_region(void *user_context,
+                                              halide_vulkan_memory_allocator *allocator,
+                                              uint64_t size,
+                                              uint32_t usage_flags,
+                                              uint32_t required_memory_flags,
+                                              uint32_t preferred_memory_flags);
+int vk_free_buffer_region(void *user_context,
+                          halide_vulkan_memory_allocator *fallback_allocator,
+                          VulkanBufferRegion *region);
 int vk_device_crop_from_offset(void *user_context, const struct halide_buffer_t *src, int64_t offset, struct halide_buffer_t *dst);
 VulkanMemoryAllocator *vk_create_memory_allocator(void *user_context, VkDevice device, VkPhysicalDevice physical_device,
                                                   const VkAllocationCallbacks *alloc_callbacks);
 
 int vk_destroy_memory_allocator(void *user_context, VulkanMemoryAllocator *allocator);
 int vk_clear_device_buffer(void *user_context,
-                           VulkanMemoryAllocator *allocator,
                            VkCommandBuffer command_buffer,
                            VkQueue command_queue,
                            VkBuffer device_buffer);
@@ -52,19 +63,22 @@ int vk_clear_device_buffer(void *user_context,
 
 int vk_create_context(
     void *user_context,
-    VulkanMemoryAllocator **allocator,
+    halide_vulkan_memory_allocator **allocator,
     VkInstance *instance,
     VkDevice *device,
     VkPhysicalDevice *physical_device,
-    VkQueue *queue, uint32_t *queue_family_index);
+    VkQueue *queue,
+    uint32_t *queue_family_index,
+    VkDebugUtilsMessengerEXT *messenger);
 
 int vk_destroy_context(
     void *user_context,
-    VulkanMemoryAllocator *allocator,
+    halide_vulkan_memory_allocator *allocator,
     VkInstance instance,
     VkDevice device,
     VkPhysicalDevice physical_device,
-    VkQueue queue);
+    VkQueue queue,
+    VkDebugUtilsMessengerEXT messenger);
 
 int vk_find_compute_capability(void *user_context, int *major, int *minor);
 
@@ -98,12 +112,12 @@ bool vk_validate_required_extension_support(void *user_context,
 // --------------------------------------------------------------------------
 
 // -- Command Pool
-int vk_create_command_pool(void *user_context, VulkanMemoryAllocator *allocator, uint32_t queue_index, VkCommandPool *command_pool);
-int vk_destroy_command_pool(void *user_context, VulkanMemoryAllocator *allocator, VkCommandPool command_pool);
+int vk_create_command_pool(void *user_context, VkDevice device, uint32_t queue_index, VkCommandPool *command_pool);
+int vk_destroy_command_pool(void *user_context, VkDevice device, VkCommandPool command_pool);
 
 // -- Command Buffer
-int vk_create_command_buffer(void *user_context, VulkanMemoryAllocator *allocator, VkCommandPool pool, VkCommandBuffer *command_buffer);
-int vk_destroy_command_buffer(void *user_context, VulkanMemoryAllocator *allocator, VkCommandPool command_pool, VkCommandBuffer command_buffer);
+int vk_create_command_buffer(void *user_context, VkDevice device, VkCommandPool pool, VkCommandBuffer *command_buffer);
+int vk_destroy_command_buffer(void *user_context, VkDevice device, VkCommandPool command_pool, VkCommandBuffer command_buffer);
 
 struct ScopedVulkanCommandBufferAndPool;
 
@@ -129,28 +143,29 @@ size_t vk_estimate_scalar_uniform_buffer_size(void *user_context,
                                               void *args[],
                                               int8_t arg_is_buffer[]);
 
-MemoryRegion *vk_create_scalar_uniform_buffer(void *user_context,
-                                              VulkanMemoryAllocator *allocator,
-                                              size_t scalar_buffer_size);
+int vk_create_scalar_uniform_buffer(void *user_context,
+                                    halide_vulkan_memory_allocator *allocator,
+                                    size_t scalar_buffer_size,
+                                    VulkanAllocation *out_allocation);
 
 int vk_update_scalar_uniform_buffer(void *user_context,
-                                    VulkanMemoryAllocator *allocator,
-                                    MemoryRegion *region,
+                                    VulkanAllocation *allocation,
                                     size_t arg_sizes[],
                                     void *args[],
                                     int8_t arg_is_buffer[]);
 
-int vk_destroy_scalar_uniform_buffer(void *user_context, VulkanMemoryAllocator *allocator,
-                                     MemoryRegion *scalar_args_region);
+int vk_destroy_scalar_uniform_buffer(void *user_context,
+                                     halide_vulkan_memory_allocator *allocator,
+                                     VulkanAllocation *scalar_args_allocation);
 // -- Descriptor Pool
 int vk_create_descriptor_pool(void *user_context,
-                              VulkanMemoryAllocator *allocator,
+                              VkDevice device,
                               uint32_t uniform_buffer_count,
                               uint32_t storage_buffer_count,
                               VkDescriptorPool *descriptor_pool);
 
 int vk_destroy_descriptor_pool(void *user_context,
-                               VulkanMemoryAllocator *allocator,
+                               VkDevice device,
                                VkDescriptorPool descriptor_pool);
 
 // -- Descriptor Set Layout
@@ -160,25 +175,25 @@ uint32_t vk_count_bindings_for_descriptor_set(void *user_context,
                                               int8_t arg_is_buffer[]);
 
 int vk_create_descriptor_set_layout(void *user_context,
-                                    VulkanMemoryAllocator *allocator,
+                                    VkDevice device,
                                     uint32_t uniform_buffer_count,
                                     uint32_t storage_buffer_count,
                                     VkDescriptorSetLayout *layout);
 
 int vk_destroy_descriptor_set_layout(void *user_context,
-                                     VulkanMemoryAllocator *allocator,
+                                     VkDevice device,
                                      VkDescriptorSetLayout descriptor_set_layout);
 
 // -- Descriptor Set
 int vk_create_descriptor_set(void *user_context,
-                             VulkanMemoryAllocator *allocator,
+                             VkDevice device,
                              VkDescriptorSetLayout descriptor_set_layout,
                              VkDescriptorPool descriptor_pool,
                              VkDescriptorSet *descriptor_set);
 
 int vk_update_descriptor_set(void *user_context,
-                             VulkanMemoryAllocator *allocator,
-                             VkBuffer *scalar_args_buffer,
+                             VkDevice device,
+                             VkBuffer scalar_args_buffer,
                              size_t uniform_buffer_count,
                              size_t storage_buffer_count,
                              size_t arg_sizes[],
@@ -188,17 +203,18 @@ int vk_update_descriptor_set(void *user_context,
 
 // -- Pipeline Layout
 int vk_create_pipeline_layout(void *user_context,
-                              VulkanMemoryAllocator *allocator,
+                              VkDevice device,
+                              VkPhysicalDevice physical_device,
                               uint32_t descriptor_set_count,
                               VkDescriptorSetLayout *descriptor_set_layouts,
                               VkPipelineLayout *pipeline_layout);
 
 int vk_destroy_pipeline_layout(void *user_context,
-                               VulkanMemoryAllocator *allocator,
+                               VkDevice device,
                                VkPipelineLayout pipeline_layout);
 // -- Compute Pipeline
 int vk_create_compute_pipeline(void *user_context,
-                               VulkanMemoryAllocator *allocator,
+                               VkDevice device,
                                const char *pipeline_name,
                                VkShaderModule shader_module,
                                VkPipelineLayout pipeline_layout,
@@ -206,28 +222,35 @@ int vk_create_compute_pipeline(void *user_context,
                                VkPipeline *compute_pipeline);
 
 int vk_setup_compute_pipeline(void *user_context,
-                              VulkanMemoryAllocator *allocator,
+                              VkDevice device,
+                              VkPhysicalDevice physical_device,
                               VulkanShaderBinding *shader_bindings,
+                              VulkanDispatchData *dispatch_data,
                               VkShaderModule shader_module,
                               VkPipelineLayout pipeline_layout,
                               VkPipeline *compute_pipeline);
 
 int vk_destroy_compute_pipeline(void *user_context,
-                                VulkanMemoryAllocator *allocator,
+                                VkDevice device,
                                 VkPipeline compute_pipeline);
 
 // -- Kernel Module
-VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context, VulkanMemoryAllocator *allocator,
+VulkanCompilationCacheEntry *vk_compile_kernel_module(void *user_context,
+                                                      VkDevice device,
+                                                      VkPhysicalDevice physical_device,
+                                                      halide_vulkan_memory_allocator *allocator,
                                                       const char *ptr, int size);
 
 // -- Shader Module
-VulkanShaderBinding *vk_decode_shader_bindings(void *user_context, VulkanMemoryAllocator *allocator,
+VulkanShaderBinding *vk_decode_shader_bindings(void *user_context,
                                                const uint32_t *module_ptr, uint32_t module_size);
 
-VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context, VulkanMemoryAllocator *allocator,
+VulkanCompiledShaderModule *vk_compile_shader_module(void *user_context,
+                                                     VkDevice device,
+                                                     VkPhysicalDevice physical_device,
                                                      const char *src, int size);
 
-int vk_destroy_shader_modules(void *user_context, VulkanMemoryAllocator *allocator);
+int vk_destroy_shader_modules(void *user_context, VkDevice device);
 
 // -- Copy Buffer
 int vk_do_multidimensional_copy(void *user_context, VkCommandBuffer command_buffer,
@@ -238,8 +261,8 @@ int vk_do_multidimensional_copy(void *user_context, VkCommandBuffer command_buff
 // Debug & Errors
 // --------------------------------------------------------------------------
 
-VkResult vk_create_debug_utils_messenger(void *user_context, VkInstance instance, VulkanMemoryAllocator *allocator, VkDebugUtilsMessengerEXT *messenger);
-void vk_destroy_debug_utils_messenger(void *user_context, VkInstance instance, VulkanMemoryAllocator *allocator, VkDebugUtilsMessengerEXT messenger);
+VkResult vk_create_debug_utils_messenger(void *user_context, VkInstance instance, const VkAllocationCallbacks *callbacks, VkDebugUtilsMessengerEXT *messenger);
+void vk_destroy_debug_utils_messenger(void *user_context, VkInstance instance, const VkAllocationCallbacks *callbacks, VkDebugUtilsMessengerEXT messenger);
 
 // Returns the corresponding string for a given vulkan error code
 const char *vk_get_error_name(VkResult error) {

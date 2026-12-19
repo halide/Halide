@@ -39,7 +39,7 @@ class VulkanContext {
     void *user_context;
 
 public:
-    VulkanMemoryAllocator *allocator = nullptr;
+    halide_vulkan_memory_allocator *allocator = nullptr;
     VkInstance instance = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device = VK_NULL_HANDLE;
@@ -52,17 +52,23 @@ public:
         : user_context(user_context) {
 
         int result = halide_vulkan_acquire_context(user_context,
-                                                   reinterpret_cast<halide_vulkan_memory_allocator **>(&allocator),
+                                                   &allocator,
                                                    &instance, &device, &physical_device, &queue, &queue_family_index, &messenger);
         if (result != halide_error_code_success) {
             error = halide_error_code_device_interface_no_device;
             halide_error_no_device_interface(user_context);
+            return;
         }
         halide_debug_assert(user_context, allocator != nullptr);
         halide_debug_assert(user_context, instance != VK_NULL_HANDLE);
         halide_debug_assert(user_context, device != VK_NULL_HANDLE);
         halide_debug_assert(user_context, queue != VK_NULL_HANDLE);
         halide_debug_assert(user_context, physical_device != VK_NULL_HANDLE);
+
+        int load_err = vk_ensure_vulkan_functions_loaded(user_context, instance, device);
+        if (load_err != halide_error_code_success) {
+            error = static_cast<halide_error_code_t>(load_err);
+        }
     }
 
     HALIDE_ALWAYS_INLINE ~VulkanContext() {
@@ -472,7 +478,7 @@ int vk_destroy_device(void *user_context, VkDevice device, const VkAllocationCal
 }
 
 // Initializes the context (used by the default implementation of halide_acquire_context)
-int vk_create_context(void *user_context, VulkanMemoryAllocator **allocator,
+int vk_create_context(void *user_context, halide_vulkan_memory_allocator **allocator,
                       VkInstance *instance, VkDevice *device, VkPhysicalDevice *physical_device,
                       VkQueue *queue, uint32_t *queue_family_index, VkDebugUtilsMessengerEXT *messenger) {
 
@@ -512,26 +518,26 @@ int vk_create_context(void *user_context, VulkanMemoryAllocator **allocator,
         return error_code;
     }
 
-    *allocator = vk_create_memory_allocator(user_context, *device, *physical_device, alloc_callbacks);
+    *allocator = halide_vulkan_create_memory_allocator(user_context, *instance, *device, *physical_device);
     if (*allocator == nullptr) {
         error(user_context) << "Vulkan: Failed to create memory allocator for device!\n";
         return halide_error_code_generic_error;
     }
 
-    vk_create_debug_utils_messenger(user_context, *instance, *allocator, messenger);
+    vk_create_debug_utils_messenger(user_context, *instance, alloc_callbacks, messenger);
     return halide_error_code_success;
 }
 
 // Destroys the context and all associated resources (used by halide_vulkan_device_release)
 // NOTE: This should be called inside an acquire_context/release_context scope
-int vk_destroy_context(void *user_context, VulkanMemoryAllocator *allocator,
+int vk_destroy_context(void *user_context, halide_vulkan_memory_allocator *allocator,
                        VkInstance instance, VkDevice device, VkPhysicalDevice physical_device,
                        VkQueue queue, VkDebugUtilsMessengerEXT messenger) {
 
     debug(user_context)
         << "vk_destroy_context (user_context: " << user_context << ")\n";
 
-    if (vkCreateInstance == nullptr) {
+    if (vkGetInstanceProcAddr == nullptr) {
         return halide_error_code_success;
     }
 
@@ -548,15 +554,17 @@ int vk_destroy_context(void *user_context, VulkanMemoryAllocator *allocator,
             error(user_context) << "Vulkan: vkDeviceWaitIdle returned " << vk_get_error_name(result) << "\n";
             return halide_error_code_generic_error;
         }
-    }
-
-    if (allocator != nullptr) {
-        vk_destroy_shader_modules(user_context, allocator);
-        vk_destroy_memory_allocator(user_context, allocator);
-        vk_destroy_debug_utils_messenger(user_context, instance, allocator, messenger);
+        vk_destroy_shader_modules(user_context, device);
     }
 
     const VkAllocationCallbacks *alloc_callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    if (allocator != nullptr) {
+        halide_vulkan_destroy_memory_allocator(user_context, allocator);
+    }
+    if ((instance != VK_NULL_HANDLE) && (messenger != VK_NULL_HANDLE)) {
+        vk_destroy_debug_utils_messenger(user_context, instance, alloc_callbacks, messenger);
+    }
+
     if (device != VK_NULL_HANDLE) {
         vk_destroy_device(user_context, device, alloc_callbacks);
     }
@@ -593,7 +601,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL vk_debug_utils_messenger_callback(
     return VK_FALSE;
 }
 
-VkResult vk_create_debug_utils_messenger(void *user_context, VkInstance instance, VulkanMemoryAllocator *allocator, VkDebugUtilsMessengerEXT *messenger) {
+VkResult vk_create_debug_utils_messenger(void *user_context, VkInstance instance, const VkAllocationCallbacks *callbacks, VkDebugUtilsMessengerEXT *messenger) {
     PFN_vkCreateDebugUtilsMessengerEXT func = (PFN_vkCreateDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT");
     if (func != nullptr) {
         debug(user_context) << "Vulkan: Registering Debug Utils Messenger ... \n";
@@ -604,18 +612,18 @@ VkResult vk_create_debug_utils_messenger(void *user_context, VkInstance instance
         create_info.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
         create_info.pfnUserCallback = vk_debug_utils_messenger_callback;
         create_info.pUserData = user_context;
-        return func(instance, &create_info, allocator->callbacks(), messenger);
+        return func(instance, &create_info, callbacks, messenger);
     } else {
         debug(user_context) << "Vulkan: Debug Utils Messenger extension unavailable!\n";
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
 }
 
-void vk_destroy_debug_utils_messenger(void *user_context, VkInstance instance, VulkanMemoryAllocator *allocator, VkDebugUtilsMessengerEXT messenger) {
+void vk_destroy_debug_utils_messenger(void *user_context, VkInstance instance, const VkAllocationCallbacks *callbacks, VkDebugUtilsMessengerEXT messenger) {
     PFN_vkDestroyDebugUtilsMessengerEXT func = (PFN_vkDestroyDebugUtilsMessengerEXT)vkGetInstanceProcAddr(instance, "vkDestroyDebugUtilsMessengerEXT");
     if (func != nullptr) {
         debug(user_context) << "Vulkan: Destroying Debug Utils Messenger ...\n";
-        func(instance, messenger, allocator->callbacks());
+        func(instance, messenger, callbacks);
     }
 }
 

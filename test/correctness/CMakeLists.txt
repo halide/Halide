@@ -149,6 +149,7 @@ tests(
     custom_lowering_pass.cpp
     custom_metal_context.cpp
     custom_opencl_context.cpp
+    custom_vulkan_allocator.cpp
     custom_vulkan_context.cpp
     custom_webgpu_context.cpp
     d3d12compute_sm6x.cpp

@@ -19,6 +19,44 @@ namespace Vulkan {
 WEAK ScopedSpinLock::AtomicFlag custom_allocation_callbacks_lock = 0;
 WEAK const VkAllocationCallbacks *custom_allocation_callbacks = nullptr;  // nullptr => use Vulkan runtime implementation
 
+struct VulkanDeviceMemoryBlock {
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void *mapped_ptr = nullptr;
+};
+
+struct VulkanAllocation {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint64_t size = 0;
+    void *host_ptr = nullptr;
+    void *alloc_handle = nullptr;
+};
+
+// Runtime wrapper stored in halide_buffer_t::device to track a buffer allocation,
+// its owning halide_vulkan_memory_allocator, reference count across crops, and element offset.
+struct VulkanBufferRegion {
+    VulkanAllocation allocation = {};
+    halide_vulkan_memory_allocator *allocator = nullptr;
+    VulkanBufferRegion *owner = nullptr;
+    int32_t indexing_offset = 0;
+    uint32_t ref_count = 0;
+};
+
+HALIDE_ALWAYS_INLINE VkBuffer vk_uint64_to_buffer(uint64_t handle) {
+#if (VK_USE_64_BIT_PTR_DEFINES == 1)
+    return reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(handle));
+#else
+    return static_cast<VkBuffer>(handle);
+#endif
+}
+
+HALIDE_ALWAYS_INLINE uint64_t vk_buffer_to_uint64(VkBuffer buffer) {
+#if (VK_USE_64_BIT_PTR_DEFINES == 1)
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(buffer));
+#else
+    return static_cast<uint64_t>(buffer);
+#endif
+}
+
 // --------------------------------------------------------------------------
 
 // Runtime configuration parameters to adjust the behaviour of the block allocator
@@ -279,67 +317,17 @@ void *VulkanMemoryAllocator::map(void *user_context, MemoryRegion *region) {
         return nullptr;  // NOTE: caller must handle nullptr
     }
 
-    VkDeviceMemory *device_memory = reinterpret_cast<VkDeviceMemory *>(block_resource->memory.handle);
-    if (device_memory == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to map region! Invalid device memory handle!\n";
+    VulkanDeviceMemoryBlock *mem_block = reinterpret_cast<VulkanDeviceMemoryBlock *>(block_resource->memory.handle);
+    if ((mem_block == nullptr) || (mem_block->mapped_ptr == nullptr)) {
+        error(user_context) << "VulkanMemoryAllocator: Unable to map region! Block is not host-mapped!\n";
         return nullptr;  // NOTE: caller must handle nullptr
     }
 
-    void *mapped_ptr = nullptr;
-    VkDeviceSize memory_offset = region->allocation.offset;
-    VkDeviceSize memory_size = region->allocation.size;
-#if defined(HL_VK_DEBUG_MEM)
-    debug(nullptr) << "VulkanMemoryAllocator: MapMemory ("
-                   << "user_context=" << user_context << "\n"
-                   << "  region_size=" << (uint32_t)region->allocation.size << "\n"
-                   << "  region_offset=" << (uint32_t)region->allocation.offset << "\n"
-                   << "  memory_offset=" << (uint32_t)memory_offset << "\n"
-                   << "  memory_size=" << (uint32_t)memory_size << "\n)\n";
-#endif
-    VkResult result = vkMapMemory(device, *device_memory, memory_offset, memory_size, 0, (void **)(&mapped_ptr));
-    if (result != VK_SUCCESS) {
-        error(user_context) << "VulkanMemoryAllocator: Mapping region failed! vkMapMemory returned error code: " << vk_get_error_name(result) << "\n";
-        return nullptr;
-    }
-
-    return mapped_ptr;
+    return offset_address(mem_block->mapped_ptr, region->allocation.offset);
 }
 
 int VulkanMemoryAllocator::unmap(void *user_context, MemoryRegion *region) {
-#if defined(HL_VK_DEBUG_MEM)
-    debug(nullptr) << "VulkanMemoryAllocator: Unmapping region ("
-                   << "user_context=" << user_context << " "
-                   << "device=" << (void *)(device) << " "
-                   << "physical_device=" << (void *)(physical_device) << " "
-                   << "region=" << (void *)(region) << " "
-                   << "region_size=" << (uint32_t)region->allocation.size << " "
-                   << "region_offset=" << (uint32_t)region->allocation.offset << ") ...\n";
-#endif
-    if ((device == nullptr) || (physical_device == nullptr)) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid device handle!\n";
-        return halide_error_code_generic_error;
-    }
-
-    MemoryRegion *owner = owner_of(user_context, region);
-    RegionAllocator *region_allocator = RegionAllocator::find_allocator(user_context, owner);
-    if (region_allocator == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid region allocator handle!\n";
-        return halide_error_code_internal_error;
-    }
-
-    BlockResource *block_resource = region_allocator->block_resource();
-    if (block_resource == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid block resource handle!\n";
-        return halide_error_code_internal_error;
-    }
-
-    VkDeviceMemory *device_memory = reinterpret_cast<VkDeviceMemory *>(block_resource->memory.handle);
-    if (device_memory == nullptr) {
-        error(user_context) << "VulkanMemoryAllocator: Unable to unmap region! Invalid device memory handle!\n";
-        return halide_error_code_internal_error;
-    }
-
-    vkUnmapMemory(device, *device_memory);
+    // Host-visible blocks remain persistently mapped until deallocate_block.
     return halide_error_code_success;
 }
 
@@ -643,11 +631,13 @@ int VulkanMemoryAllocator::allocate_block(void *instance_ptr, MemoryBlock *block
                    << "visibility=" << halide_memory_visibility_name(block->properties.visibility) << ")\n";
 #endif
 
-    VkDeviceMemory *device_memory = (VkDeviceMemory *)vk_host_malloc(nullptr, sizeof(VkDeviceMemory), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, instance->alloc_callbacks);
-    if (device_memory == nullptr) {
+    VulkanDeviceMemoryBlock *mem_block = (VulkanDeviceMemoryBlock *)vk_host_malloc(
+        nullptr, sizeof(VulkanDeviceMemoryBlock), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, instance->alloc_callbacks);
+    if (mem_block == nullptr) {
         error(user_context) << "VulkanBlockAllocator: Unable to allocate block! Failed to allocate device memory handle!\n";
         return halide_error_code_out_of_memory;
     }
+    memset(mem_block, 0, sizeof(VulkanDeviceMemoryBlock));
 
     VkPhysicalDeviceMemoryProperties memory_properties;
     vkGetPhysicalDeviceMemoryProperties(instance->physical_device, &memory_properties);
@@ -671,7 +661,7 @@ int VulkanMemoryAllocator::allocate_block(void *instance_ptr, MemoryBlock *block
             type_index                               // memory type index from physical device
         };
 
-        VkResult result = vkAllocateMemory(instance->device, &alloc_info, instance->alloc_callbacks, device_memory);
+        VkResult result = vkAllocateMemory(instance->device, &alloc_info, instance->alloc_callbacks, &mem_block->memory);
         if (result == VK_SUCCESS) {
             selected_type = type_index;
             break;
@@ -710,7 +700,7 @@ int VulkanMemoryAllocator::allocate_block(void *instance_ptr, MemoryBlock *block
                 type_index                               // memory type index from physical device
             };
 
-            VkResult result = vkAllocateMemory(instance->device, &alloc_info, instance->alloc_callbacks, device_memory);
+            VkResult result = vkAllocateMemory(instance->device, &alloc_info, instance->alloc_callbacks, &mem_block->memory);
             if (result == VK_SUCCESS) {
                 selected_type = type_index;
                 break;
@@ -735,8 +725,8 @@ int VulkanMemoryAllocator::allocate_block(void *instance_ptr, MemoryBlock *block
     }
 
     if (selected_type == invalid_memory_type) {
-        vk_host_free(nullptr, device_memory, instance->alloc_callbacks);
-        device_memory = VK_NULL_HANDLE;
+        vk_host_free(nullptr, mem_block, instance->alloc_callbacks);
+        mem_block = nullptr;
         error(user_context) << "VulkanMemoryAllocator: Allocation failed for block (\n"
                             << "\tblock=" << (void *)(block) << "\n"
                             << "\tsize=" << (uint64_t)block->size << "\n"
@@ -751,11 +741,23 @@ int VulkanMemoryAllocator::allocate_block(void *instance_ptr, MemoryBlock *block
         return halide_error_code_device_malloc_failed;
     }
 
+    // Persistently map host-visible blocks once so sub-allocated regions can share
+    // the block concurrently without conflicting vkMapMemory/vkUnmapMemory calls.
+    if (required_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) {
+        VkResult map_res = vkMapMemory(instance->device, mem_block->memory, 0, block->size, 0, &mem_block->mapped_ptr);
+        if (map_res != VK_SUCCESS) {
+            vkFreeMemory(instance->device, mem_block->memory, instance->alloc_callbacks);
+            vk_host_free(nullptr, mem_block, instance->alloc_callbacks);
+            error(user_context) << "VulkanMemoryAllocator: Persistent vkMapMemory failed with " << vk_get_error_name(map_res) << "\n";
+            return halide_error_code_device_malloc_failed;
+        }
+    }
+
 #ifdef DEBUG_RUNTIME
     debug(nullptr) << "vkAllocateMemory: Allocated memory for device region (" << (uint64_t)block->size << " bytes) ...\n";
 #endif
 
-    block->handle = (void *)device_memory;
+    block->handle = (void *)mem_block;
     instance->block_byte_count += block->size;
     instance->block_count++;
     return halide_error_code_success;
@@ -798,13 +800,17 @@ int VulkanMemoryAllocator::deallocate_block(void *instance_ptr, MemoryBlock *blo
         return halide_error_code_success;
     }
 
-    VkDeviceMemory *device_memory = reinterpret_cast<VkDeviceMemory *>(block->handle);
-    if (device_memory == nullptr) {
+    VulkanDeviceMemoryBlock *mem_block = reinterpret_cast<VulkanDeviceMemoryBlock *>(block->handle);
+    if (mem_block == nullptr) {
         error(user_context) << "VulkanBlockAllocator: Unable to deallocate block! Invalid device memory handle!\n";
         return halide_error_code_internal_error;
     }
 
-    vkFreeMemory(instance->device, *device_memory, instance->alloc_callbacks);
+    if (mem_block->mapped_ptr != nullptr) {
+        vkUnmapMemory(instance->device, mem_block->memory);
+        mem_block->mapped_ptr = nullptr;
+    }
+    vkFreeMemory(instance->device, mem_block->memory, instance->alloc_callbacks);
 #ifdef DEBUG_RUNTIME
     debug(nullptr) << "vkFreeMemory: Deallocated memory for device region (" << (uint64_t)block->size << " bytes) ...\n";
 #endif
@@ -824,8 +830,8 @@ int VulkanMemoryAllocator::deallocate_block(void *instance_ptr, MemoryBlock *blo
     }
 
     block->handle = nullptr;
-    vk_host_free(nullptr, device_memory, instance->alloc_callbacks);
-    device_memory = nullptr;
+    vk_host_free(nullptr, mem_block, instance->alloc_callbacks);
+    mem_block = nullptr;
     return halide_error_code_success;
 }
 
@@ -1192,14 +1198,14 @@ int VulkanMemoryAllocator::allocate_region(void *instance_ptr, MemoryRegion *reg
         return halide_error_code_internal_error;
     }
 
-    VkDeviceMemory *device_memory = reinterpret_cast<VkDeviceMemory *>(block_resource->memory.handle);
-    if (device_memory == nullptr) {
+    VulkanDeviceMemoryBlock *mem_block = reinterpret_cast<VulkanDeviceMemoryBlock *>(block_resource->memory.handle);
+    if ((mem_block == nullptr) || (mem_block->memory == VK_NULL_HANDLE)) {
         error(user_context) << "VulkanBlockAllocator: Unable to allocate region! Invalid device memory handle!\n";
         return halide_error_code_internal_error;
     }
 
     // Finally, bind buffer to the device memory
-    result = vkBindBufferMemory(instance->device, *buffer, *device_memory, region->allocation.offset);
+    result = vkBindBufferMemory(instance->device, *buffer, mem_block->memory, region->allocation.offset);
     if (result != VK_SUCCESS) {
         error(user_context) << "VulkanRegionAllocator: Failed to bind buffer!\n\t"
                             << "vkBindBufferMemory returned: " << vk_get_error_name(result) << "\n";
@@ -1415,10 +1421,155 @@ int vk_destroy_memory_allocator(void *user_context, VulkanMemoryAllocator *alloc
     return halide_error_code_success;
 }
 
+VulkanBufferRegion *vk_allocate_buffer_region(void *user_context,
+                                              halide_vulkan_memory_allocator *allocator,
+                                              uint64_t size,
+                                              uint32_t usage_flags,
+                                              uint32_t required_memory_flags,
+                                              uint32_t preferred_memory_flags) {
+    if ((allocator == nullptr) || (allocator->allocate == nullptr)) {
+        error(user_context) << "Vulkan: Invalid memory allocator interface!\n";
+        return nullptr;
+    }
+
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    VulkanBufferRegion *region = reinterpret_cast<VulkanBufferRegion *>(
+        vk_host_malloc(user_context, sizeof(VulkanBufferRegion), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, callbacks));
+    if (region == nullptr) {
+        error(user_context) << "Vulkan: Failed to allocate host tracking struct for buffer region!\n";
+        return nullptr;
+    }
+    memset(region, 0, sizeof(VulkanBufferRegion));
+
+    int err = allocator->allocate(
+        user_context, allocator,
+        size, usage_flags, required_memory_flags, preferred_memory_flags,
+        &region->allocation.buffer, &region->allocation.host_ptr, &region->allocation.alloc_handle);
+    if ((err != halide_error_code_success) || (region->allocation.buffer == VK_NULL_HANDLE)) {
+        vk_host_free(user_context, region, callbacks);
+        return nullptr;
+    }
+
+    region->allocation.size = size;
+    region->allocator = allocator;
+    region->owner = region;
+    region->indexing_offset = 0;
+    region->ref_count = 1;
+    return region;
+}
+
+int vk_free_buffer_region(void *user_context,
+                          halide_vulkan_memory_allocator *fallback_allocator,
+                          VulkanBufferRegion *region) {
+    if (region == nullptr) {
+        return halide_error_code_success;
+    }
+    VulkanBufferRegion *owner = region->owner ? region->owner : region;
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    if (region != owner) {
+        vk_host_free(user_context, region, callbacks);
+    }
+    if (owner->ref_count > 1) {
+        owner->ref_count--;
+        return halide_error_code_success;
+    }
+    owner->ref_count = 0;
+    halide_vulkan_memory_allocator *allocator = owner->allocator ? owner->allocator : fallback_allocator;
+    int err = halide_error_code_success;
+    if ((allocator != nullptr) && (allocator->deallocate != nullptr) && (owner->allocation.buffer != VK_NULL_HANDLE)) {
+        err = allocator->deallocate(user_context, allocator, owner->allocation.buffer, owner->allocation.alloc_handle);
+    }
+    vk_host_free(user_context, owner, callbacks);
+    return err;
+}
+
+int default_vulkan_allocator_allocate(void *user_context,
+                                      halide_vulkan_memory_allocator *allocator,
+                                      uint64_t size,
+                                      uint32_t usage_flags,
+                                      uint32_t required_memory_flags,
+                                      uint32_t preferred_memory_flags,
+                                      VkBuffer *out_buffer,
+                                      void **out_host_ptr,
+                                      void **out_alloc_handle) {
+    if ((allocator == nullptr) || (allocator->user_data == nullptr) ||
+        (out_buffer == nullptr) || (out_host_ptr == nullptr) || (out_alloc_handle == nullptr)) {
+        error(user_context) << "Vulkan: Default memory allocator called with invalid arguments!\n";
+        return halide_error_code_device_malloc_failed;
+    }
+
+    VulkanMemoryAllocator *impl = reinterpret_cast<VulkanMemoryAllocator *>(allocator->user_data);
+    MemoryRequest internal_req = {0};
+    internal_req.size = static_cast<size_t>(size);
+
+    if (usage_flags & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) {
+        internal_req.properties.usage = MemoryUsage::UniformStorage;
+    } else if ((usage_flags & (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) ==
+               (VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT)) {
+        internal_req.properties.usage = MemoryUsage::TransferSrcDst;
+    } else if (usage_flags & VK_BUFFER_USAGE_TRANSFER_SRC_BIT) {
+        internal_req.properties.usage = MemoryUsage::TransferSrc;
+    } else if (usage_flags & VK_BUFFER_USAGE_TRANSFER_DST_BIT) {
+        internal_req.properties.usage = MemoryUsage::TransferDst;
+    } else {
+        internal_req.properties.usage = MemoryUsage::DynamicStorage;
+    }
+
+    const bool wants_host = (required_memory_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    const bool wants_cached = ((preferred_memory_flags | required_memory_flags) & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+    const bool wants_coherent = (required_memory_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+    if (!wants_host) {
+        internal_req.properties.visibility = MemoryVisibility::DeviceOnly;
+    } else if (wants_cached) {
+        internal_req.properties.visibility = MemoryVisibility::DeviceToHost;
+    } else {
+        internal_req.properties.visibility = MemoryVisibility::HostToDevice;
+    }
+
+    if (wants_cached) {
+        internal_req.properties.caching = wants_coherent ? MemoryCaching::CachedCoherent : MemoryCaching::Cached;
+    } else if (wants_coherent) {
+        internal_req.properties.caching = MemoryCaching::UncachedCoherent;
+    } else {
+        internal_req.properties.caching = MemoryCaching::Uncached;
+    }
+
+    MemoryRegion *region = impl->reserve(user_context, internal_req);
+    if ((region == nullptr) || (region->handle == nullptr)) {
+        return halide_error_code_device_malloc_failed;
+    }
+
+    void *mapped = nullptr;
+    if (wants_host) {
+        mapped = impl->map(user_context, region);
+        if (mapped == nullptr) {
+            impl->reclaim(user_context, region);
+            return halide_error_code_device_malloc_failed;
+        }
+    }
+
+    *out_buffer = *reinterpret_cast<VkBuffer *>(region->handle);
+    *out_host_ptr = mapped;
+    *out_alloc_handle = region;
+    return halide_error_code_success;
+}
+
+int default_vulkan_allocator_deallocate(void *user_context,
+                                        halide_vulkan_memory_allocator *allocator,
+                                        VkBuffer buffer,
+                                        void *alloc_handle) {
+    if ((allocator == nullptr) || (allocator->user_data == nullptr) || (alloc_handle == nullptr)) {
+        return halide_error_code_success;
+    }
+    VulkanMemoryAllocator *impl = reinterpret_cast<VulkanMemoryAllocator *>(allocator->user_data);
+    MemoryRegion *region = reinterpret_cast<MemoryRegion *>(alloc_handle);
+    return halide_can_reuse_device_allocations(user_context) ? impl->release(user_context, region) : impl->reclaim(user_context, region);
+}
+
 // --------------------------------------------------------------------------
 
 int vk_clear_device_buffer(void *user_context,
-                           VulkanMemoryAllocator *allocator,
                            VkCommandBuffer command_buffer,
                            VkQueue command_queue,
                            VkBuffer device_buffer) {
@@ -1426,10 +1577,9 @@ int vk_clear_device_buffer(void *user_context,
 #ifdef DEBUG_RUNTIME
     debug(user_context)
         << " vk_clear_device_buffer (user_context: " << user_context << ", "
-        << "allocator: " << (void *)allocator << ", "
         << "command_buffer: " << (void *)command_buffer << ", "
         << "command_queue: " << (void *)command_queue << ", "
-        << "device_buffer: " << (void *)device_buffer << ")\n";
+        << "device_buffer: " << (void *)(uintptr_t)vk_buffer_to_uint64(device_buffer) << ")\n";
 #endif
 
     // begin the command buffer
@@ -1511,6 +1661,96 @@ WEAK const VkAllocationCallbacks *halide_vulkan_get_allocation_callbacks(void *u
     using namespace Halide::Runtime::Internal::Vulkan;
     ScopedSpinLock lock(&custom_allocation_callbacks_lock);
     return custom_allocation_callbacks;
+}
+
+WEAK halide_vulkan_memory_allocator *halide_default_vulkan_create_memory_allocator(
+    void *user_context,
+    VkInstance instance,
+    VkDevice device,
+    VkPhysicalDevice physical_device) {
+    using namespace Halide::Runtime::Internal::Vulkan;
+    if ((device == VK_NULL_HANDLE) || (physical_device == VK_NULL_HANDLE)) {
+        error(user_context) << "Vulkan: Cannot create memory allocator with null device handles!\n";
+        return nullptr;
+    }
+    if (vk_ensure_vulkan_functions_loaded(user_context, instance, device) != halide_error_code_success) {
+        return nullptr;
+    }
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    halide_vulkan_memory_allocator *api = reinterpret_cast<halide_vulkan_memory_allocator *>(
+        vk_host_malloc(user_context, sizeof(halide_vulkan_memory_allocator), 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT, callbacks));
+    if (api == nullptr) {
+        error(user_context) << "Vulkan: Out of host memory creating allocator!\n";
+        return nullptr;
+    }
+    VulkanMemoryAllocator *impl = vk_create_memory_allocator(user_context, device, physical_device, callbacks);
+    if (impl == nullptr) {
+        vk_host_free(user_context, api, callbacks);
+        return nullptr;
+    }
+    api->user_data = impl;
+    api->allocate = default_vulkan_allocator_allocate;
+    api->deallocate = default_vulkan_allocator_deallocate;
+    return api;
+}
+
+WEAK int halide_default_vulkan_destroy_memory_allocator(
+    void *user_context,
+    halide_vulkan_memory_allocator *allocator) {
+    using namespace Halide::Runtime::Internal::Vulkan;
+    if (allocator == nullptr) {
+        return halide_error_code_success;
+    }
+    VulkanMemoryAllocator *impl = reinterpret_cast<VulkanMemoryAllocator *>(allocator->user_data);
+    int err = vk_destroy_memory_allocator(user_context, impl);
+    const VkAllocationCallbacks *callbacks = halide_vulkan_get_allocation_callbacks(user_context);
+    vk_host_free(user_context, allocator, callbacks);
+    return err;
+}
+
+}  // extern "C"
+
+namespace Halide {
+namespace Runtime {
+namespace Internal {
+namespace Vulkan {
+
+WEAK halide_vulkan_create_memory_allocator_t create_memory_allocator = halide_default_vulkan_create_memory_allocator;
+WEAK halide_vulkan_destroy_memory_allocator_t destroy_memory_allocator = halide_default_vulkan_destroy_memory_allocator;
+
+}  // namespace Vulkan
+}  // namespace Internal
+}  // namespace Runtime
+}  // namespace Halide
+
+extern "C" {
+
+WEAK halide_vulkan_memory_allocator *halide_vulkan_create_memory_allocator(
+    void *user_context,
+    VkInstance instance,
+    VkDevice device,
+    VkPhysicalDevice physical_device) {
+    return Halide::Runtime::Internal::Vulkan::create_memory_allocator(user_context, instance, device, physical_device);
+}
+
+WEAK halide_vulkan_create_memory_allocator_t halide_set_vulkan_create_memory_allocator(
+    halide_vulkan_create_memory_allocator_t handler) {
+    halide_vulkan_create_memory_allocator_t result = Halide::Runtime::Internal::Vulkan::create_memory_allocator;
+    Halide::Runtime::Internal::Vulkan::create_memory_allocator = handler;
+    return result;
+}
+
+WEAK int halide_vulkan_destroy_memory_allocator(
+    void *user_context,
+    halide_vulkan_memory_allocator *allocator) {
+    return Halide::Runtime::Internal::Vulkan::destroy_memory_allocator(user_context, allocator);
+}
+
+WEAK halide_vulkan_destroy_memory_allocator_t halide_set_vulkan_destroy_memory_allocator(
+    halide_vulkan_destroy_memory_allocator_t handler) {
+    halide_vulkan_destroy_memory_allocator_t result = Halide::Runtime::Internal::Vulkan::destroy_memory_allocator;
+    Halide::Runtime::Internal::Vulkan::destroy_memory_allocator = handler;
+    return result;
 }
 
 // --------------------------------------------------------------------------
