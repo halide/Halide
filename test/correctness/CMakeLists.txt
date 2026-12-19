@@ -18,6 +18,7 @@ tests(
     apple_deployment_target.cpp
     argmax.cpp
     arm64e_codegen.cpp
+    arm_bit_field_shift.cpp
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
     associativity.cpp
