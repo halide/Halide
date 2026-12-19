@@ -1088,6 +1088,7 @@ FuncSchedule Deserializer::deserialize_func_schedule(const Serialize::FuncSchedu
     hl_func_schedule.compute_level() = compute_level;
     hl_func_schedule.hoist_storage_level() = hoist_storage_level;
     hl_func_schedule.storage_dims() = storage_dims;
+    hl_func_schedule.storage_order_explicit() = func_schedule->storage_order_explicit();
     hl_func_schedule.storage_splits() = std::move(storage_splits);
     hl_func_schedule.bounds() = bounds;
     hl_func_schedule.estimates() = estimates;
@@ -1298,6 +1299,7 @@ BufferConstraint Deserializer::deserialize_buffer_constraint(const Serialize::Bu
     hl_buffer_constraint.extent = extent;
     hl_buffer_constraint.stride = stride;
     hl_buffer_constraint.min_estimate = min_estimate;
+    hl_buffer_constraint.stride_is_explicit = buffer_constraint->stride_is_explicit();
     return hl_buffer_constraint;
 }
 

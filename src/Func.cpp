@@ -2849,6 +2849,9 @@ Func Func::copy_to_device(DeviceAPI d) {
         << "copy_to_device on Func " << name() << " with update definition\n";
     user_assert(!is_extern())
         << "copy_to_device on Func " << name() << " with extern definition\n";
+    user_assert(func.schedule().storage_splits().empty())
+        << "Cannot use split_storage on Func " << name()
+        << " because copy_to_host/device requires an extern definition.\n";
 
     const Call *call = func.is_wrapper();
     user_assert(call)
@@ -3539,6 +3542,7 @@ Func &Func::reorder_storage(const Var &x, const Var &y) {
             found_y = true;
             y_loc = i;
         } else if (var_name_match(dims[i].var, x.name())) {
+            func.schedule().storage_order_explicit() = true;
             if (found_y) {
                 std::swap(dims[i], dims[y_loc]);
             }

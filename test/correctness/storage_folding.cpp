@@ -442,7 +442,7 @@ int main(int argc, char **argv) {
 
         if (interleave) {
             f.reorder(c, x, y).reorder_storage(c, x, y);
-            g.reorder(c, x, y).reorder_storage(c, x, y);
+            g.reorder(c, x, y);
         }
 
         // Make sure we can explicitly fold something with an outer
