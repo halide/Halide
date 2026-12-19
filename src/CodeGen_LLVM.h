@@ -183,6 +183,11 @@ protected:
      * nor in the Halide::Runtime::Internal namespace. */
     std::set<std::string> runtime_symbols;
 
+    /** Embedded lookup-table buffer data laid out in a page-aligned region
+     * by place_lookup_tables(), keyed by buffer name. */
+    std::map<std::string, llvm::Constant *> placed_lookup_tables;
+    void place_lookup_tables(const Module &input);
+
     llvm::Function *function = nullptr;
     llvm::LLVMContext *context = nullptr;
     std::unique_ptr<llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderDefaultInserter>> builder;

@@ -1,5 +1,7 @@
+#include <algorithm>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <set>
 #include <sstream>
 
@@ -740,6 +742,25 @@ void apply_runtime_prefixes_prefixes(llvm::Module &module,
     }
 }
 
+// Large constant lookup tables, which hot loops may index unpredictably, need
+// care on Apple's arm64 cores (16 KB pages): if more than about 16 cache lines
+// of such a table are in use, and they lie within ~1.5 KB of a page boundary
+// whose other side has never been touched (e.g. a not-yet-faulted-in page of
+// the binary's constant data), the hardware prefetcher keeps triggering
+// page-table walks that fail. Failed walks aren't cached, and the resulting
+// disruption to prefetching can slow memory-bound loops (e.g. quantized
+// matrix-vector products) by up to 20-40%, depending only on where the linker
+// happened to put the table. Tables of up to 1 KB were never affected in
+// measurements on an M3 Max. A table that crosses a page boundary itself is
+// fine, as it touches the pages on both sides.
+constexpr size_t lookup_table_page_size = 16384;
+constexpr size_t lookup_table_margin = 4096;
+constexpr size_t lookup_table_min_size = 1024;
+
+bool places_lookup_tables(const Target &t) {
+    return t.arch == Target::ARM && t.bits == 64 && (t.os == Target::MacOS || t.os == Target::IOS);
+}
+
 }  // namespace
 
 std::unique_ptr<llvm::Module> CodeGen_LLVM::compile(const Module &input) {
@@ -752,9 +773,11 @@ std::unique_ptr<llvm::Module> CodeGen_LLVM::compile(const Module &input) {
 
     // Generate the code for this module.
     debug(1) << "Generating llvm bitcode...\n";
+    place_lookup_tables(input);
     for (const auto &b : input.buffers()) {
         compile_buffer(b);
     }
+    placed_lookup_tables.clear();
 
     vector<MangledNames> function_names;
     auto export_from_windows_dll = [&](llvm::Function *f) {
@@ -1139,17 +1162,23 @@ void CodeGen_LLVM::compile_buffer(const Buffer<> &buf) {
     // used to store stateful module information in offloading runtimes.
     bool constant = buf.dimensions() != 0;
 
-    vector<char> data_blob((const char *)buf.data(), (const char *)buf.data() + buf.size_in_bytes());
+    Constant *host = nullptr;
+    if (auto it = placed_lookup_tables.find(buf.name()); it != placed_lookup_tables.end()) {
+        host = it->second;
+    } else {
+        vector<char> data_blob((const char *)buf.data(), (const char *)buf.data() + buf.size_in_bytes());
+        host = create_binary_blob(data_blob, buf.name() + ".data", constant);
+    }
 
     Constant *fields[] = {
-        ConstantInt::get(i64_t, 0),                                     // device
-        ConstantPointerNull::get(ptr_t),                                // device_interface
-        create_binary_blob(data_blob, buf.name() + ".data", constant),  // host
-        ConstantInt::get(i64_t, halide_buffer_flag_host_dirty),         // flags
-        ConstantStruct::get(type_t_type, type_fields),                  // type
-        ConstantInt::get(i32_t, buf.dimensions()),                      // dimensions
-        shape,                                                          // dim
-        ConstantPointerNull::get(ptr_t),                                // padding
+        ConstantInt::get(i64_t, 0),                              // device
+        ConstantPointerNull::get(ptr_t),                         // device_interface
+        host,                                                    // host
+        ConstantInt::get(i64_t, halide_buffer_flag_host_dirty),  // flags
+        ConstantStruct::get(type_t_type, type_fields),           // type
+        ConstantInt::get(i32_t, buf.dimensions()),               // dimensions
+        shape,                                                   // dim
+        ConstantPointerNull::get(ptr_t),                         // padding
     };
     Constant *buffer_struct = ConstantStruct::get(halide_buffer_t_type, fields);
 
@@ -4339,6 +4368,105 @@ Constant *CodeGen_LLVM::create_binary_blob(const vector<char> &data, const strin
     global->setAlignment(llvm::Align(alignment));
 
     return global;
+}
+
+void CodeGen_LLVM::place_lookup_tables(const Module &input) {
+    // Lay out the lookup tables in one page-aligned region, such that each
+    // table either keeps the margin from a page boundary or crosses it. This
+    // holds even for boundaries next to other tables in the region, as those
+    // may belong to pipelines that never run. Within a page, tables can be
+    // packed tightly, and whatever follows the region in the page of its last
+    // table is harmless. The region goes in its own section, because Mach-O
+    // linkers keep every atom of a section at its address modulo the
+    // section's alignment, so a page-aligned atom in __TEXT,__const would
+    // also scatter the module's other constants.
+    placed_lookup_tables.clear();
+    if (!places_lookup_tables(target) || input.buffers().empty()) {
+        return;
+    }
+    std::set<std::string> loaded_buffers;
+    for (const auto &f : input.functions()) {
+        visit_with(f.body, [&](auto *self, const Load *op) {
+            if (op->image.defined()) {
+                loaded_buffers.insert(op->image.name());
+            }
+            self->visit_base(op);
+        });
+    }
+    vector<const Buffer<> *> tables;
+    for (const auto &b : input.buffers()) {
+        if (b.dimensions() != 0 && b.size_in_bytes() > lookup_table_min_size && loaded_buffers.count(b.name())) {
+            tables.push_back(&b);
+        }
+    }
+    if (tables.empty()) {
+        return;
+    }
+
+    const size_t page = lookup_table_page_size, margin = lookup_table_margin;
+    const size_t align = std::max<size_t>(32, native_vector_bits() / 8);
+    auto round_up = [](size_t x, size_t m) { return (x + m - 1) / m * m; };
+
+    // First-fit, largest first.
+    std::stable_sort(tables.begin(), tables.end(),
+                     [](const Buffer<> *a, const Buffer<> *b) { return a->size_in_bytes() > b->size_in_bytes(); });
+    vector<std::pair<size_t, size_t>> extents;
+    size_t region_size = 0;
+    for (const Buffer<> *b : tables) {
+        const size_t size = b->size_in_bytes();
+        vector<size_t> candidates;
+        for (size_t p = 0; p <= round_up(region_size, page); p += page) {
+            candidates.push_back(p + margin);
+            // Far enough into the page to end just past the end of a later page.
+            candidates.push_back(p + std::max(margin, round_up(page - size % page + 1, align)));
+        }
+        for (const auto &e : extents) {
+            candidates.push_back(round_up(e.second, align));
+        }
+        std::sort(candidates.begin(), candidates.end());
+        const size_t begin = *std::find_if(candidates.begin(), candidates.end(), [&](size_t b) {
+            const size_t e = b + size;
+            return b % page >= margin && (e - 1) % page < page - margin &&
+                   std::none_of(extents.begin(), extents.end(), [&](const auto &x) { return b < x.second && x.first < e; });
+        });
+        extents.emplace_back(begin, begin + size);
+        region_size = std::max(region_size, begin + size);
+    }
+
+    vector<size_t> order(extents.size());
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return extents[a] < extents[b]; });
+    vector<llvm::Type *> types;
+    vector<Constant *> inits;
+    size_t pos = 0;
+    for (size_t i : order) {
+        if (extents[i].first > pos) {
+            types.push_back(ArrayType::get(i8_t, extents[i].first - pos));
+            inits.push_back(ConstantAggregateZero::get(types.back()));
+        }
+        const size_t size = tables[i]->size_in_bytes();
+        ArrayRef<unsigned char> data_array((const unsigned char *)tables[i]->data(), size);
+        types.push_back(ArrayType::get(i8_t, size));
+        inits.push_back(ConstantDataArray::get(*context, data_array));
+        pos = extents[i].second;
+    }
+
+    StructType *type = StructType::get(*context, types, /* isPacked */ true);
+    auto *region = new GlobalVariable(*module, type, true, GlobalValue::PrivateLinkage,
+                                      ConstantStruct::get(type, inits), "halide_lookup_tables");
+    region->setAlignment(llvm::Align(page));
+    region->setSection("__TEXT,__halide_const");
+    llvm::IntegerType *offset_ty = module->getDataLayout().getIndexType(*context, region->getAddressSpace());
+    for (size_t i = 0; i < extents.size(); i++) {
+        Constant *offset = ConstantInt::get(offset_ty, extents[i].first);
+#if LLVM_VERSION >= 240
+        placed_lookup_tables[tables[i]->name()] =
+            ConstantExpr::getPtrAdd(region, offset, GEPNoWrapFlags::inBounds());
+#else
+        placed_lookup_tables[tables[i]->name()] =
+            ConstantExpr::getInBoundsGetElementPtr(i8_t, region, offset);
+#endif
+    }
 }
 
 void CodeGen_LLVM::create_assertion(Value *cond, const Expr &message, llvm::Value *error_code) {
