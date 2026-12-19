@@ -21,9 +21,10 @@ To build and run an example app using the Hexagon target,
 
 1. Obtain and build trunk LLVM and Clang. (Earlier versions of LLVM may work but
    are not actively tested and thus not recommended.)
-2. Download and install the Hexagon SDK and Hexagon Tools. Hexagon SDK 4.3.0 or
-   later is needed. Hexagon Tools 8.4 or later is needed.
-3. Build and run an example for Hexagon HVX
+2. Download and install the Hexagon SDK and Hexagon Tools. Hexagon SDK 6.x is
+   recommended (4.3.0+ and 5.x are also supported), with Hexagon Tools 8.4 or
+   later (21.x is bundled with Hexagon SDK 6.7).
+3. Build and run an example for Hexagon HVX.
 
 ## 1. Obtain and build trunk LLVM and Clang
 
@@ -32,42 +33,69 @@ branch.)
 
 ## 2. Download and install the Hexagon SDK and Hexagon Tools
 
-Go to https://qpm.qualcomm.com/#/main/home
+On Linux, you can obtain Hexagon SDK 6.x from either of the following sources:
 
-1. Go to Tools, and download Qualcomm Package Manager 3. Install the package
-   manager on your machine.
-2. Run the installed Qualcomm Package Manager and install the Qualcomm Hexagon
-   SDK 5.x (or 4.x). The SDK can be selected from the Qualcomm Hexagon SDK
-   Products.
-3. Set an environment variable to point to the SDK installation location
-   ```
-   export SDK_LOC=/location/of/SDK
-   ```
+- Download a Linux release tarball (for example, `v6.7.0.0`, which bundles
+  Hexagon Tools `21.0.04`) from
+  https://github.com/snapdragon-toolchain/hexagon-sdk and extract it.
+- Alternatively, go to https://qpm.qualcomm.com/#/main/home, download and
+  install Qualcomm Package Manager 3, and use it to install Qualcomm Hexagon SDK
+  6.x (or 5.x / 4.3+).
+
+Set an environment variable pointing to the SDK installation directory:
+
+```bash
+export HEXAGON_SDK_ROOT=/location/of/hexagon-sdk
+```
+
+To build the Hexagon remote runtime or target Android devices, ensure you also
+have an Android NDK installed and set `ANDROID_NDK_ROOT` (or `ANDROID_NDK_HOME`)
+to its installation path. Hexagon SDK 6.x does not bundle an Android NDK; SDK
+4.3.0+ and 5.x include `android-ndk-r19c` as a fallback.
+
+```bash
+export ANDROID_NDK_ROOT=/location/of/android-ndk
+```
+
+### Building the Hexagon remote runtime with CMake
+
+Configure Halide with `-DHalide_BUILD_HEXAGON_REMOTE_RUNTIME=ON` (passing
+`HEXAGON_SDK_ROOT` and `ANDROID_NDK_ROOT` either via environment variables or as
+`-D` cache variables). On Hexagon SDK 6.x, the default DSP architecture is `v68`
+(overridable via `-DDSP_VERSION=<arch>`, e.g. `v73`).
+
+```bash
+cmake -S . -B build -DHalide_BUILD_HEXAGON_REMOTE_RUNTIME=ON
+cmake --build build --target hexagon_remote
+```
 
 ## 3. Build and run an example for Hexagon HVX
 
 In addition to running Hexagon code on device, Halide also supports running
-Hexagon code on the simulator from the Hexagon tools.
+Hexagon code on the simulator from the Hexagon Tools.
 
-To build and run the blur example in Halide/apps/blur on the simulator:
+To build and run the blur example in `Halide/apps/blur` on the simulator (using
+a built or prebuilt `hexagon_sim_remote`, e.g. `v68` on Hexagon SDK 6.x):
 
-```
+```bash
 cd apps/blur
-export HL_HEXAGON_SIM_REMOTE=../../src/runtime/hexagon_remote/bin/v65/hexagon_sim_remote
-export HL_HEXAGON_TOOLS=$SDK_LOC/Hexagon_Tools/8.x/Tools/
-LD_LIBRARY_PATH=../../src/runtime/hexagon_remote/bin/host/:$HL_HEXAGON_TOOLS/lib/iss/:. HL_TARGET=host-hvx make test
+export HL_HEXAGON_TOOLS=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04/Tools
+export HL_HEXAGON_SIM_REMOTE=/path/to/bin/v68/hexagon_sim_remote
+LD_LIBRARY_PATH=/path/to/bin/host:$HL_HEXAGON_TOOLS/lib/iss:. HL_TARGET=host-hvx make test
 ```
 
-## To build and run the blur example in Halide/apps/blur on Android:
+The simulator defaults to `v68` when built with Hexagon SDK 6.x (or `v65` on
+older SDKs without `v68`), and can be overridden with `HL_HEXAGON_SIM_CPU` (for
+example, `HL_HEXAGON_SIM_CPU=v73`).
 
-To build the example for Android, first ensure that you have Android NDK r19b or
-later installed, and the ANDROID_NDK_ROOT environment variable points to it.
-(Note that Qualcomm Hexagon SDK v4.3.0 includes Android NDK r19c, which is
-fine.)
+## To build and run the blur example in Halide/apps/blur on Android
+
+To build the example for Android, ensure that you have Android NDK r19b or later
+installed and that `ANDROID_NDK_ROOT` points to it.
 
 Now build and run the blur example using the script to run it on device:
 
-```
-export HL_HEXAGON_TOOLS=$SDK_LOC/HEXAGON_Tools/8.4.11/Tools/
+```bash
+export HL_HEXAGON_TOOLS=$HEXAGON_SDK_ROOT/tools/HEXAGON_Tools/21.0.04/Tools
 HL_TARGET=arm-64-android-hvx ./adb_run_on_device.sh
 ```
