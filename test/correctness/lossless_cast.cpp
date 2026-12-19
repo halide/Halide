@@ -103,6 +103,20 @@ int main(int argc, char **argv) {
     e = make_reduce(UInt(8), VectorReduce::Max);
     found_error |= check_lossless_cast(Bool(), e, make_reduce(Bool(), VectorReduce::Or));
 
+    // A float division or fractional float expression is not guaranteed to be
+    // an integer, so lossless_cast to an integer type must reject it.
+    e = cast(Float(32), var_u8) / cast(Float(32), 3);
+    found_error |= check_lossless_cast(Int(32), e, Expr());
+
+    e = select(x > 0, 1.5f, 2.5f);
+    found_error |= check_lossless_cast(Int(32), e, Expr());
+
+    e = cast(Float(32), var_u8) + 0.5f;
+    found_error |= check_lossless_cast(Int(32), e, Expr());
+
+    // 2^63 is outside Int(64) even though (double)INT64_MAX rounds to it.
+    found_error |= check_lossless_cast(Int(64), Expr(0x1p63), Expr());
+
     // Runtime test: verify that lossless_cast of a widening_sub expression
     // evaluates correctly when vectorized. This is a regression test for a bug
     // in lossless_negate where it incorrectly negated through an unsigned-to-signed

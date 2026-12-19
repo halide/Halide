@@ -3796,6 +3796,16 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
         return e;
     }
 
+    // An integer retype of a float term is exact only if the term computes an
+    // integer exactly (which constant_integer_bounds() proves iff its result is
+    // bounded). The fold below replaces a float op with a conversion of its
+    // exact result, so it must not see any other term. Truncate it with a
+    // single cast instead, which change_type_prove_safe() then rejects.
+    if (t.is_int_or_uint() && e.type().is_float() && !as_const_float(e) &&
+        !constant_integer_bounds(e, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb).is_bounded()) {
+        return Cast::make(t, e);
+    }
+
     // Expose a single promotion cast for a sum, difference, or product of two
     // integer operands that are exactly representable in the float result type,
     // e.g. cast<f32>(a) * cast<f32>(b) == cast<f32>(widening_mul(a, b)). When a and
@@ -3823,14 +3833,17 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
         }
     }
 
-    // lossless_cast uses Type::can_represent to decide if it can strip an outer
-    // cast, which uses strict, not fast-math semantics. When accumulating at an
-    // integer type, we peel a redundant int-to-float promotion here according to
-    // fast-math semantics. This exposes an integer form that lossless_cast can
-    // retype. A strict_cast is a Call, not a Cast, and is left alone.
+    // When accumulating at an integer type, peel an int-to-float promotion
+    // whose operand is within the float's exactly representable integers, as
+    // lossless_cast can't see that range. This exposes an integer form that
+    // lossless_cast can retype. Any other promotion may round, so it is left
+    // for change_type_prove_safe() to reject. A strict_cast is a Call, not a
+    // Cast, and is left alone.
     if (t.is_int_or_uint()) {
         if (const Cast *c = folded.as<Cast>()) {
-            if (folded.type().is_float() && c->value.type().is_int_or_uint()) {
+            if (folded.type().is_float() && c->value.type().is_int_or_uint() &&
+                folded.type().can_represent(
+                    constant_integer_bounds(c->value, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb))) {
                 folded = c->value;
             }
         }
@@ -3849,7 +3862,12 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
         return r;
     }
 
-    return cast(t, folded);
+    // Not cast(): it would fold a constant that t doesn't represent into some
+    // other value of t (100000 wraps to -31072 in an Int(16), 2049 rounds to
+    // 2048 in a Float(16), inf becomes some integer), erasing the evidence.
+    // Keep the Cast, so that change_type_prove_safe() bounds the original
+    // value and rejects it.
+    return Cast::make(t, folded);
 }
 
 // Retype a whole definition value to type `t`, retargeting a direct self-reference
@@ -4031,36 +4049,6 @@ std::optional<std::string> nonempty_dense_update_precondition(const Function &fn
     return std::nullopt;
 }
 
-// The largest (and, by symmetry, most negative) integer exactly representable
-// in floating-point type `t`: 2^(significant bits), where significant bits
-// counts the mantissa plus its implicit leading one. Bounding a reduction by
-// this range instead of `t`'s full dynamic range ensures an integer
-// accumulation retyped to `t` is exact, not merely finite.
-ConstantInterval float_exact_integer_bounds(Type t) {
-    int significant_bits;
-    if (t.is_bfloat()) {
-        internal_assert(t.bits() == 16) << "Unhandled bfloat width in change_type()\n";
-        significant_bits = 8;  // 7 explicit mantissa bits + 1 implicit
-    } else {
-        switch (t.bits()) {
-        case 16:
-            significant_bits = 11;
-            break;
-        case 32:
-            significant_bits = 24;
-            break;
-        case 64:
-            significant_bits = 53;
-            break;
-        default:
-            internal_error << "Unhandled float width in change_type()\n";
-            significant_bits = 0;
-        }
-    }
-    const int64_t bound = (int64_t)1 << significant_bits;
-    return ConstantInterval(-bound, bound);
-}
-
 // Prove that computing `typed`'s reduction at type `t` cannot overflow. Returns
 // true if it is safe; if safety can only be guaranteed under a runtime
 // precondition, that condition is returned in *condition. Returns an error
@@ -4096,18 +4084,6 @@ std::optional<std::string> change_type_prove_safe(
         Expr v = e;
         if (const Cast *c = v.as<Cast>()) {
             v = c->value;
-        }
-        // retype_leaf() may have folded a leaf directly into a float constant
-        // (e.g. a literal seed retyped to a float target) rather than leaving
-        // a Cast to strip. constant_integer_bounds() only reasons about
-        // integer-typed expressions, so recover such a leaf's exact integer
-        // value here; a non-integer float constant falls through to the
-        // type-based (unbounded) fallback below, same as before this check
-        // was added.
-        if (v.type().is_float()) {
-            if (optional<double> fv = as_const_float(v); fv && std::floor(*fv) == *fv) {
-                return ConstantInterval::single_point((int64_t)*fv);
-            }
         }
         return constant_integer_bounds(v, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb);
     };

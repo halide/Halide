@@ -19,6 +19,14 @@ namespace Internal {
  * decide if, for example, the expression can be cast to another type, be
  * negated, be incremented, etc without risking overflow.
  *
+ * For floating-point expressions, a bounded interval (`is_bounded()`) is
+ * returned only when the expression provably evaluates to a finite exact
+ * integer within that interval (with float arithmetic operations staying
+ * within `float_exact_integer_bounds` so no rounding occurs). A float cast
+ * that overflows on only one side may return a half-bounded interval; any
+ * other non-integral or potentially rounding float expression returns
+ * `ConstantInterval::everything()`.
+ *
  * Also optionally accepts a scope containing the integer bounds of any
  * variables that may be referenced, a cache of constant integer bounds on
  * known Exprs, which this function will update, and previously-computed
