@@ -42,8 +42,8 @@ class Function;
  * On vectors, all operations operate lane-wise, except for those that
  * explicitly state otherwise (Ramp, Broadcast, Reinterpret, Shuffle,
  * and VectorReduce). Most Call nodes operate lane-wise, with the
- * exception of a few intrinsics that break these rules
- * (e.g. dynamic_shuffle). These intrinsics must be used with care.
+ * exception of whole-vector/cross-lane and scalar-only intrinsics;
+ * see Call::is_lanewise().
  *
  * Most IR nodes with child Exprs may evaluate those children in any
  * order, re-evaluate them, or eliminate them entirely. The Expr a - a
@@ -1077,6 +1077,17 @@ struct Call : public ExprNode<Call> {
                 call_type == Image ||
                 call_type == PureIntrinsic);
     }
+
+    /** Check if a call node operates independently per lane, meaning lane k
+     * of the result depends only on lane k of each vector argument (with
+     * scalar arguments broadcast across lanes), and extracting or slicing
+     * lanes produces an equivalent Call of the sliced arguments.
+     *
+     * This is orthogonal to is_pure(): some impure calls (such as Extern,
+     * if_then_else, and require) are lanewise and can be scalarized per lane,
+     * whereas some pure intrinsics (such as dynamic_shuffle and bundle)
+     * operate across lanes or require whole vectors. */
+    bool is_lanewise() const;
 
     bool is_intrinsic() const {
         return (call_type == Intrinsic ||
