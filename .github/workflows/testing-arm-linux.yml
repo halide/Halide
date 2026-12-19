@@ -57,18 +57,30 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo dpkg --add-architecture armhf
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
 
           apt_update() {
-            for i in 1 2 3; do
+            local attempt
+            for attempt in 1 2 3; do
               if sudo apt-get update; then return 0; fi
-              echo "apt-get update failed (attempt $i/3), retrying in 10s..."
+              if (( attempt == 3 )); then return 1; fi
+              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
               sleep 10
             done
-            return 1
+          }
+          apt_run() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
+              sleep 10
+              apt_update
+            done
           }
           apt_update
 
-          sudo apt-get install -y \
+          apt_run sudo apt-get install -y -o Acquire::Retries=5 \
             g++-arm-linux-gnueabihf \
             qemu-user \
             libpng-dev \
@@ -77,8 +89,19 @@ jobs:
             libjpeg-dev:armhf
 
       - name: Sync CI environment
+        env:
+          UV_HTTP_TIMEOUT: 120
         run: |
-          uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+          retry uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
