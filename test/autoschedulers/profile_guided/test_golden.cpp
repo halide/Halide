@@ -1118,10 +1118,10 @@ int run_fixture_child(const std::string &fixture_name, const fs::path &out_dir, 
 int main(int argc, char **argv) {
     GoldenRunner runner;
     runner.actual_dir = fs::current_path() / "pgas_golden_actual";
-    if (const char *u = std::getenv("PGAS_UPDATE_GOLDEN")) {
-        runner.update = std::string(u) == "1";
+    if (const std::string u = Halide::Internal::get_env_variable("PGAS_UPDATE_GOLDEN"); !u.empty()) {
+        runner.update = (u == "1");
     }
-    if (const char *f = std::getenv("PGAS_GOLDEN_FILTER")) {
+    if (const std::string f = Halide::Internal::get_env_variable("PGAS_GOLDEN_FILTER"); !f.empty()) {
         runner.filter = f;
     }
     const auto t_start = std::chrono::steady_clock::now();

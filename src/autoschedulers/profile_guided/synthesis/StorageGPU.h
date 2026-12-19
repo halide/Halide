@@ -39,7 +39,8 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      const Target &target,
                                      const ScopeTilePlan &plan,
                                      const GrammarConfig &gtune,
-                                     StagingSpec &ss);
+                                     StagingSpec &ss,
+                                     bool allow_scalar_downgrade = true);
 
 void compute_gpu_per_thread_consumer_box(const FuncNode &cnode,
                                          const FuncScheduleSpec &cspec,

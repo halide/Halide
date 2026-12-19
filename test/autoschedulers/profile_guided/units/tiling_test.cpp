@@ -126,7 +126,8 @@ PGAS_TEST(gpu_register_gemm_with_shared_staging) {
             for (const FuncScheduleSpec &fs : cand.funcs) {
                 for (const StagingSpec &vn : fs.stagings) {
                     if (vn.kind == StagingKind::WrapEdge &&
-                        vn.memory_type == MemoryType::GPUShared &&
+                        (vn.memory_type == MemoryType::GPUShared ||
+                         vn.memory_type == MemoryType::GPUSharedAsync) &&
                         vn.vec_lanes >= 2) {
                         any_in_staged = true;
                         break;
@@ -210,69 +211,67 @@ PGAS_TEST(gpu_register_gemm_with_shared_staging) {
 PGAS_TEST(gpu_register_gemm_contraction_with_costaged_in) {
     Target host_t = get_host_target();
 
-    if (host_t.arch == Target::X86) {
-        Var x("x"), y("y");
-        ImageParam A(Float(32), 2, "law2_A");
-        ImageParam B(Float(32), 2, "law2_B");
-        A.dim(0).set_estimate(0, 128).dim(1).set_estimate(0, 128);
-        B.dim(0).set_estimate(0, 128).dim(1).set_estimate(0, 128);
-        RDom r(0, 128, "r");
-        Func prod("law2_prod"), mm_out("law2_mm_out");
-        prod(x, y) = 0.0f;
-        prod(x, y) += A(x, r) * B(r, y);
-        mm_out(x, y) = prod(x, y);
-        mm_out.bound(x, 0, 128).bound(y, 0, 128);
-        Pipeline p_mm(mm_out);
+    Var x("x"), y("y");
+    ImageParam A(Float(32), 2, "law2_A");
+    ImageParam B(Float(32), 2, "law2_B");
+    A.dim(0).set_estimate(0, 128).dim(1).set_estimate(0, 128);
+    B.dim(0).set_estimate(0, 128).dim(1).set_estimate(0, 128);
+    RDom r(0, 128, "r");
+    Func prod("law2_prod"), mm_out("law2_mm_out");
+    prod(x, y) = 0.0f;
+    prod(x, y) += A(x, r) * B(r, y);
+    mm_out(x, y) = prod(x, y);
+    mm_out.bound(x, 0, 128).bound(y, 0, 128);
+    Pipeline p_mm(mm_out);
 
-        Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
-        HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
-        FuncGraphInfo dag_mm = analyze_func_graph(p_mm, cuda_t, gpu_hw);
-        auto mm_cands = enumerate_subgraph_candidates(dag_mm, TraceReport{}, 0, cuda_t, gpu_hw, 24, 17);
+    Target cuda_t = host_t.with_feature(Target::CUDA).with_feature(Target::CUDACapability80);
+    HardwareProfile gpu_hw = HardwareProfile::probe_for_target(cuda_t, /*allow_host_probe=*/false);
+    FuncGraphInfo dag_mm = analyze_func_graph(p_mm, cuda_t, gpu_hw);
+    auto mm_cands = enumerate_subgraph_candidates(dag_mm, TraceReport{}, 0, cuda_t, gpu_hw, 24, 17);
 
-        bool saw_2d_block_reg_with_fused_async_in = false;
-        for (const ScheduleTree &cand : mm_cands) {
-            const FuncScheduleSpec *ps = pgas_test::find_func_named(cand, "law2_prod");
-            if (!ps || ps->placement != PlacementKind::ComputeAt ||
-                ps->memory_type != MemoryType::Register || ps->stages.size() < 2) {
-                continue;
-            }
-            int async_in_cnt = 0;
-            bool saw_peer_cw = false;
-            for (const FuncScheduleSpec &fs : cand.funcs) {
-                for (const StagingSpec &vn : fs.stagings) {
-                    if (vn.kind == StagingKind::WrapEdge &&
-                        vn.memory_type == MemoryType::GPUSharedAsync) {
-                        ++async_in_cnt;
-                        if (!vn.compute_with_peer_func.empty()) {
-                            saw_peer_cw = true;
-                        }
+    bool saw_2d_block_reg_with_fused_async_in = false;
+    for (const ScheduleTree &cand : mm_cands) {
+        const FuncScheduleSpec *ps = pgas_test::find_func_named(cand, "law2_prod");
+        if (!ps || ps->placement != PlacementKind::ComputeAt ||
+            ps->memory_type != MemoryType::Register || ps->stages.size() < 2) {
+            continue;
+        }
+        int async_in_cnt = 0;
+        bool saw_peer_cw = false;
+        for (const FuncScheduleSpec &fs : cand.funcs) {
+            for (const StagingSpec &vn : fs.stagings) {
+                if (vn.kind == StagingKind::WrapEdge &&
+                    vn.memory_type == MemoryType::GPUSharedAsync) {
+                    ++async_in_cnt;
+                    if (!vn.compute_with_peer_func.empty()) {
+                        saw_peer_cw = true;
                     }
                 }
             }
-            if (async_in_cnt >= 2 && saw_peer_cw) {
-                ScheduleTree rt = ScheduleTree::parse_json(cand.to_json());
-                PGAS_CHECK(rt.structural_hash() == cand.structural_hash());
-                std::string src = emit_schedule_source(rt, dag_mm, cuda_t, "law2_mm");
-                PGAS_CHECK(src.find("MemoryType::GPUSharedAsync") != std::string::npos);
-                PGAS_CHECK(src.find(".compute_with(") != std::string::npos);
-
-                // Compile to PTX on a fresh Func clone to verify `CheckGPUCrossTalk`, `PromoteGPURegisters`, and `cp.async`!
-                Func prod_c("law2_prod"), out_c("law2_mm_out");
-                prod_c(x, y) = 0.0f;
-                prod_c(x, y) += A(x, r) * B(r, y);
-                out_c(x, y) = prod_c(x, y);
-                out_c.bound(x, 0, 128).bound(y, 0, 128);
-                Pipeline p_ptx(out_c);
-                rt.apply_to_pipeline(p_ptx, cuda_t);
-                Module m = p_ptx.compile_to_module(
-                    p_ptx.infer_arguments(), "law2_mm_kern", cuda_t.with_feature(Target::NoRuntime));
-                PGAS_CHECK(!m.functions().empty());
-                saw_2d_block_reg_with_fused_async_in = true;
-                break;
-            }
         }
-        PGAS_CHECK(saw_2d_block_reg_with_fused_async_in);
+        if (async_in_cnt >= 2 && saw_peer_cw) {
+            ScheduleTree rt = ScheduleTree::parse_json(cand.to_json());
+            PGAS_CHECK(rt.structural_hash() == cand.structural_hash());
+            std::string src = emit_schedule_source(rt, dag_mm, cuda_t, "law2_mm");
+            PGAS_CHECK(src.find("MemoryType::GPUSharedAsync") != std::string::npos);
+            PGAS_CHECK(src.find(".compute_with(") != std::string::npos);
+
+            // Compile to PTX on a fresh Func clone to verify `CheckGPUCrossTalk`, `PromoteGPURegisters`, and `cp.async`!
+            Func prod_c("law2_prod"), out_c("law2_mm_out");
+            prod_c(x, y) = 0.0f;
+            prod_c(x, y) += A(x, r) * B(r, y);
+            out_c(x, y) = prod_c(x, y);
+            out_c.bound(x, 0, 128).bound(y, 0, 128);
+            Pipeline p_ptx(out_c);
+            rt.apply_to_pipeline(p_ptx, cuda_t);
+            Module m = p_ptx.compile_to_module(
+                p_ptx.infer_arguments(), "law2_mm_kern", cuda_t.with_feature(Target::NoRuntime));
+            PGAS_CHECK(!m.functions().empty());
+            saw_2d_block_reg_with_fused_async_in = true;
+            break;
+        }
     }
+    PGAS_CHECK(saw_2d_block_reg_with_fused_async_in);
     return true;
 }
 

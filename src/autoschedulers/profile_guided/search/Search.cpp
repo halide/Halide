@@ -837,12 +837,20 @@ std::vector<int> screen_isolated_subgraphs(const SearchInputs &in,
             break;
         }
         double slice_sec = (std::max)(0.8, rem_iso / static_cast<double>(runnable.size() - oi));
+        const double sg_compute_funcs =
+            count_compute_funcs(in.subgraphs[static_cast<size_t>(s)].func_indices);
+        const bool deep_gpu_sg = in.hw_model.caps.is_gpu && sg_compute_funcs >= 10.0;
+        if (deep_gpu_sg && !is_contraction_net) {
+            slice_sec = (std::min)(rem_iso, (std::max)(slice_sec, 6.5));
+        }
         if (large_dag) {
+            const double max_iso_slice = deep_gpu_sg ? 6.5 : 3.5;
             slice_sec = (std::min)(rem_iso, (std::max)(slice_sec, is_contraction_net ? 1.5 : 2.5));
-            slice_sec = (std::min)(slice_sec, 3.5);
+            slice_sec = (std::min)(slice_sec, max_iso_slice);
             // Very large subgraphs (e.g. 40+ Func pyramid octaves) cannot compile in <=3.5 s;
             // skip isolated screening before `can_isolate_subgraph` so the budget goes to grafted seeds.
-            if (in.subgraphs[static_cast<size_t>(s)].func_indices.size() >= 25 && slice_sec < 4.5) {
+            if (in.subgraphs[static_cast<size_t>(s)].func_indices.size() >= 25 &&
+                slice_sec < (deep_gpu_sg ? 6.5 : 4.5)) {
                 continue;
             }
         }
@@ -1032,19 +1040,21 @@ void screen_isolated_then_graft(const SearchInputs &in,
         // Whenever no full-pipeline candidate has been measured yet, give the grafted-seed batch
         // enough headroom to finish compiling (full remaining budget minus a small tail on large
         // DAGs, or remaining minus Phase 4 reserve on medium DAGs like `stencil_chain`).
+        const double est_full_compile =
+            observed_sec_per_func * static_cast<double>((std::max)(size_t{1}, in.dag.nodes.size()));
         const double slice_b =
             slice_budget(st.timer, (std::min)(phase4_reserve, st.timer.remaining_sec() * 0.5),
                          kGraftedSeedsSlice);
+        const bool needs_full_headroom =
+            large_dag || est_full_compile > (st.timer.remaining_sec() - phase4_reserve);
         const double graft_budget =
             !has_measured_best(st) ?
-                (large_dag ? (std::max)(2.0, st.timer.remaining_sec() - 0.5) :
-                             (std::max)(slice_b, st.timer.remaining_sec() - phase4_reserve)) :
+                (needs_full_headroom ? (std::max)(2.0, st.timer.remaining_sec() - 0.5) :
+                                       (std::max)(slice_b, st.timer.remaining_sec() - phase4_reserve)) :
                 slice_b;
         // On slow-compile hosts where a single full-pipeline compile takes >50% of `graft_budget`,
         // avoid 5-way compiler contention (which lets the slow unstaged `all_root_recomp` finish
         // first while the top-ranked fused grafts time out) by trimming to the top 2 grafted seeds.
-        const double est_full_compile =
-            observed_sec_per_func * static_cast<double>((std::max)(size_t{1}, in.dag.nodes.size()));
         if (!has_measured_best(st) && est_full_compile > graft_budget * 0.5 && seeds.size() > 2) {
             seeds.resize(2);
         }

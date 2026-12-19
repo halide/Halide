@@ -159,7 +159,8 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
                                      const Target &target,
                                      const ScopeTilePlan &plan,
                                      const GrammarConfig &gtune,
-                                     StagingSpec &ss) {
+                                     StagingSpec &ss,
+                                     bool allow_scalar_downgrade) {
     const std::vector<AsyncCopySpec> async_units =
         HardwareCapabilities::async_copy_units_for(target, gtune.enable_gpu_shared_async);
     if (!plan.use_async_copy_engine || async_units.empty() ||
@@ -186,7 +187,10 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
         (!anchor_node.root_bounds.empty() && anchor_node.root_bounds[0].is_constant) ||
         (!node.root_bounds.empty() && node.root_bounds[0].is_constant);
 
-    if (dma.can_transfer_vector(elem_bytes, ss.vec_lanes, ext0, ss.bx, anchor_dim0_const)) {
+    // 3D+ cooperative wrappers split dim 0 only by `vec_lanes` before flattening all outer dims
+    // across `(bx, by)`, so dim 0 only needs `vec_lanes` divisibility rather than `bx * vec_lanes`.
+    const int dma_bx = (node.root_bounds.size() >= 3) ? 1 : ss.bx;
+    if (dma.can_transfer_vector(elem_bytes, ss.vec_lanes, ext0, dma_bx, anchor_dim0_const)) {
         if (ss.align_modulus > 0 && (ss.align_modulus % ss.vec_lanes) != 0) {
             ss.align_modulus = ((ss.align_modulus + ss.vec_lanes - 1) / ss.vec_lanes) * ss.vec_lanes;
         }
@@ -194,7 +198,7 @@ void try_upgrade_to_gpu_shared_async(const FuncNode &node,
         return;
     }
 
-    if (dma.can_transfer_scalar(elem_bytes)) {
+    if ((allow_scalar_downgrade || ss.vec_lanes <= 1) && dma.can_transfer_scalar(elem_bytes)) {
         ss.vec_lanes = 1;
         ss.memory_type = dma.memory_type;
     }

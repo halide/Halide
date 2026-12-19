@@ -217,7 +217,7 @@ raw[27] hash=0xb6ed51b94ebcf77b {at=2 fuse=1 inline=3 par=1 root=1 specialize=1 
 raw[28] hash=0xfdc6e1276cb3575e {at=2 fuse=1 inline=3 par=1 root=1 specialize=1 unroll=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.892e+05
 raw[29] hash=0x388997218d17e8d0 {fold=2 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=2 unroll=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.276e+05
 raw[30] hash=0x3a36a3400b67ae92 {at=2 fuse=1 inline=3 mem_Stack=2 par=1 root=1 specialize=1 unroll=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.276e+05
-raw[31] hash=0xf886a6691f0e1d3b {fold=2 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=2 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.579e+05
+raw[31] hash=0x3390664352d3b3c3 {fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=2 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.579e+05
 raw[32] hash=0x5c64e76c96080f31 {at=2 fuse=1 inline=3 mem_Stack=2 par=1 root=1 specialize=1 vec=3} feasible=1 tlb_repair=0 roofline_ns=2.579e+05
 raw[33] hash=0xef0899e44c18b3e8 {async=1 fold=2 hoist=1 inline=3 par=1 root=1 store_at=2 unroll=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.556e+05
 raw[34] hash=0x7c0bf8217a1bbab8 {fold=2 hoist=1 inline=3 par=1 root=1 specialize=1 store_at=2 unroll=3 vec=3} feasible=1 tlb_repair=0 roofline_ns=1.556e+05
@@ -256,7 +256,7 @@ ranked[17] hash=0xb6ed51b94ebcf77b {at=2 fuse=1 inline=3 par=1 root=1 specialize
 ranked[18] hash=0xc3fad0c929925b8e {async=1 fold=2 fuse=1 hoist=1 inline=3 par=1 root=1 store_at=2 vec=3} roofline_ns=2.054e+05
 ranked[19] hash=0xfdc6e1276cb3575e {at=2 fuse=1 inline=3 par=1 root=1 specialize=1 unroll=3 vec=3} roofline_ns=2.127e+05
 ranked[20] hash=0x3a36a3400b67ae92 {at=2 fuse=1 inline=3 mem_Stack=2 par=1 root=1 specialize=1 unroll=3 vec=3} roofline_ns=2.537e+05
-ranked[21] hash=0xf886a6691f0e1d3b {fold=2 fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=2 vec=3} roofline_ns=2.894e+05
+ranked[21] hash=0x3390664352d3b3c3 {fuse=1 hoist=2 inline=3 par=1 root=1 specialize=1 store_at=2 vec=3} roofline_ns=2.894e+05
 ranked[22] hash=0x5c64e76c96080f31 {at=2 fuse=1 inline=3 mem_Stack=2 par=1 root=1 specialize=1 vec=3} roofline_ns=2.894e+05
 ranked[23] hash=0xc19f73304b7c713e {at=2 bound=3 fuse=2 inline=2 mem_Stack=2 par=2 root=2 specialize=1 vec=4} roofline_ns=4.854e+05
 roofline_winner_ns=1.788e+05

@@ -2282,6 +2282,14 @@ void append_gpu_contraction_shared_operand_edits(const DecisionCursor &cursor, c
                                     eff_by, vn.bx, vn.by, vn.vec_lanes);
         vn.align_modulus = compute_coprime_stride_modulus(*in_node, ibox, MemoryTierId::GPUShared,
                                                           vn.vec_lanes, ctx.hw_model, gtune);
+        if (gtune.enable_gpu_shared_async && !ctx.hw_model.caps.async_copy_units.empty()) {
+            ScopeTilePlan ag = ScopeTilePlan::for_hierarchy(ctx.hw_model.hierarchy);
+            ag.use_async_copy_engine = true;
+            const PlacementKind in_place =
+                in_spec != nullptr ? in_spec->placement : PlacementKind::ComputeRoot;
+            try_upgrade_to_gpu_shared_async(*in_node, node, in_place, ibox, ctx.target, ag, gtune,
+                                            vn, /*allow_scalar_downgrade=*/false);
+        }
         vn.est_bytes = ibytes;
         sh_used += ibytes;
         mutated.insert(in_node->name);
@@ -2293,7 +2301,8 @@ void append_gpu_contraction_shared_operand_edits(const DecisionCursor &cursor, c
                   [](const PendingWrap &a, const PendingWrap &b) { return a.idx < b.idx; });
         const FuncNode &n0 = ctx.dag.nodes[wraps[0].idx];
         const FuncNode &n1 = ctx.dag.nodes[wraps[1].idx];
-        if (wraps[0].spec.bx == wraps[1].spec.bx && wraps[0].spec.by == wraps[1].spec.by &&
+        if (wraps[0].spec.memory_type == wraps[1].spec.memory_type &&
+            wraps[0].spec.bx == wraps[1].spec.bx && wraps[0].spec.by == wraps[1].spec.by &&
             ((wraps[0].spec.vec_lanes >= 2) == (wraps[1].spec.vec_lanes >= 2)) &&
             n0.root_bounds.size() >= 2 && n0.root_bounds.size() == n1.root_bounds.size() &&
             !has_staging(base_tree.funcs[wraps[0].idx], StagingKind::WrapEdge) &&
@@ -2400,9 +2409,18 @@ void try_emit_block_register_config(const DecisionCursor &cursor, const MappingW
     const auto [eff_bx, eff_by] = extract_effective_gpu_threads(cs_scratch, plan);
     const uint64_t n_thr =
         static_cast<uint64_t>((std::max)(1, eff_bx)) * static_cast<uint64_t>((std::max)(1, eff_by));
-    if (!prefer_reuse &&
-        ((pbox[0] % (std::max)(1, eff_bx)) != 0 || (pbox[1] % (std::max)(1, eff_by)) != 0)) {
-        return;
+    if (!prefer_reuse) {
+        if ((pbox[0] % (std::max)(1, eff_bx)) != 0 || (pbox[1] % (std::max)(1, eff_by)) != 0) {
+            return;
+        }
+        // 2D block-register placement only distributes dims 0 and 1 across GPU threads; any
+        // non-unit outer dimension would run serially outside GPUThread loops and fail GPU
+        // register cross-talk checks.
+        for (size_t d = 2; d < pbox.size(); ++d) {
+            if (pbox[d] > 1) {
+                return;
+            }
+        }
     }
     const uint64_t pbox_bytes = compute_box_bytes(node, pbox);
     if (pbox_bytes == 0 || (pbox_bytes / n_thr) > thread_reg_cap || !cursor.is_unanchored(node)) {
@@ -3510,12 +3528,22 @@ void decide_cegar_tile_and_unroll(const DecisionCursor &cursor, const FuncNode &
         const int old_f = tile_sp.factor;
         const LoopAnnotation inner_ann = get_loop_annotation(st0, tile_sp.inner_var);
         const int inner_min = min_downstream_split_factor(st0, tile_sp.inner_var);
+        int num_vec_loops = 0;
+        for (const LoopBinding &lb : st0.bindings) {
+            if (lb.annotation == LoopAnnotation::Vectorize) {
+                ++num_vec_loops;
+            }
+        }
         const int min_f = (std::max)(inner_min, inner_ann == LoopAnnotation::Vectorize ?
                                                     (is_x_axis ? natural_v : 1) :
                                                     (is_x_axis ? 2 : 1));
         for (int new_f : {(std::max)(1, old_f / 2), old_f * 2}) {
             if (new_f < min_f || new_f > max_factor || new_f == old_f ||
                 (is_x_axis && inner_min > 1 && (new_f % inner_min) != 0)) {
+                continue;
+            }
+            if (!has_simt && inner_ann == LoopAnnotation::Vectorize && new_f > old_f &&
+                (num_vec_loops >= 2 || new_f > natural_v * 2)) {
                 continue;
             }
             if (has_simt && inner_ann == LoopAnnotation::GPULane &&

@@ -147,9 +147,12 @@ ______________________________________________________________________
   well as its arithmetic, so it is charged ALU ops plus loads at the measured
   stencil rate (`sustained_alu_ops_per_ns`). Counting those loads keeps
   resampling chains such as image pyramids from looking free to inline
-  (`PROGRESS.md`). Exact GPU Roofline ties are broken by full-warp X coalescing
-  (`tile_x >= warp_width`) and threadgroup occupancy
-  (`compute_gpu_block_tiebreak_score`) before falling back to `structural_hash`.
+  (`PROGRESS.md`).   Exact GPU Roofline ties are broken by full-warp X coalescing and actual
+  Stage-0 `GPUThread`/`GPULane` threadgroup occupancy
+  (`compute_gpu_block_tiebreak_score`), quantized on-chip traffic, and a
+  name-free topological hash before falling back to `structural_hash`. Pass-1
+  archetype diversity only promotes fused archetypes ahead of multi-kernel
+  roots when their Roofline is within `3.0×` of `feasible[0].roofline_ns`.
 
 ### Decision 3: Explicit `HardwareProfile` Replacing 3-Scalar `MachineParams`
 
@@ -229,8 +232,9 @@ ______________________________________________________________________
      `parallel_compile_workers` (default 0 = auto: half the physical cores for
      GPU targets, a quarter for CPU targets, capped at half the physical cores;
      the CPU quarter is empirical, see `PROGRESS.md` "App-specific tuning
-     notes") persistent children per autoscheduling run. On Windows they are
-     spawned with `CreateProcess` into a kill-on-close Job Object
+     notes") persistent children per autoscheduling run. On Windows they link
+     with `/STACK:8388608` (matching POSIX 8 MiB stacks) and are spawned with
+     `CreateProcess` into a kill-on-close Job Object
      (`JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`, plus
      `JOB_OBJECT_LIMIT_PROCESS_MEMORY` at `memory_limit` + JIT headroom when a
      limit is set). On POSIX they are spawned with `fork` + `execve`; the child
@@ -775,9 +779,9 @@ capabilities:
   `StagingSpec::{wrapper_stages, nested_stagings}`, `RealizationTree`
   sliding-ring footprints, scalar/buffer `ArgumentEstimates` substitution,
   name-free `Pruner` tie-breaking, and shared `prepare_schedule_for_measurement`
-  across worker and `exec_hook` are all unified and verified across 9/9 CTest
-  suites (137 unit tests, 70 goldens, 240 round-trips) and 34/34 CPU + Metal
-  corpus apps.
+  across worker and `exec_hook` are all unified and verified across 10/10 CTest
+  suites (138 unit tests, 70 goldens, 239 round-trips) and 34/34 macOS CPU/Metal
+  plus 34/34 Windows CPU/CUDA corpus apps.
 
 ______________________________________________________________________
 

@@ -544,6 +544,7 @@ def build_verify_input_args(
     app: AppSpec,
     seed: int,
     explicit_input_files: dict[str, pathlib.Path] | None = None,
+    rel_to: pathlib.Path | None = None,
 ) -> list[str]:
     """Builds deterministic RunGen input/extent flags for numerical verification."""
     args_out: list[str] = []
@@ -568,7 +569,12 @@ def build_verify_input_args(
     args_out.append("--default_input_scalars=estimate,default")
     if explicit_input_files:
         for name, fpath in explicit_input_files.items():
-            args_out.append(f"{name}={fpath.as_posix()}")
+            shown = (
+                fpath.relative_to(rel_to).as_posix()
+                if rel_to is not None
+                else fpath.as_posix()
+            )
+            args_out.append(f"{name}={shown}")
     return args_out
 
 
@@ -635,6 +641,7 @@ def run_rungen_verify_once(
     output_paths: dict[str, pathlib.Path],
     env: dict[str, str],
     verbose: bool = False,
+    cwd: pathlib.Path | None = None,
 ) -> tuple[bool, str]:
     cmd = [str(bin_path)]
     if verbose:
@@ -644,7 +651,13 @@ def run_rungen_verify_once(
         cmd.append(f"{out_name}={out_path.as_posix()}")
     try:
         proc = subprocess.run(
-            cmd, env=env, capture_output=True, text=True, timeout=120.0, check=False
+            cmd,
+            env=env,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=120.0,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return False, "verification run timed out"
@@ -697,14 +710,17 @@ def verify_app_outputs(
         if not is_buffer_all_finite(descr, data):
             ref_all_finite = False
             break
+    verify_cwd: pathlib.Path | None = None
     if not ref_all_finite:
-        bounded_files = generate_bounded_signed_inputs(
-            ref_log, inputs, app_dir / "inputs", seed
-        )
+        in_dir = app_dir / "inputs"
+        bounded_files = generate_bounded_signed_inputs(ref_log, inputs, in_dir, seed)
         if bounded_files:
-            in_args = build_verify_input_args(app, seed, bounded_files)
+            verify_cwd = in_dir
+            in_args = build_verify_input_args(
+                app, seed, bounded_files, rel_to=verify_cwd
+            )
             ok_ref, ref_log = run_rungen_verify_once(
-                ref_bin, in_args, ref_outs, env, verbose=False
+                ref_bin, in_args, ref_outs, env, verbose=False, cwd=verify_cwd
             )
             if not ok_ref:
                 return {
@@ -741,7 +757,9 @@ def verify_app_outputs(
             continue
         safe_s = re.sub(r"[^A-Za-z0-9_]", "_", sched)
         cand_outs = {name: app_dir / f"{safe_s}_{name}.npy" for name, _, _ in outputs}
-        ok_c, clog = run_rungen_verify_once(cbin, in_args, cand_outs, env)
+        ok_c, clog = run_rungen_verify_once(
+            cbin, in_args, cand_outs, env, cwd=verify_cwd
+        )
         if not ok_c:
             results[sched] = {"ok": False, "detail": f"run failed: {clog}"}
             continue
@@ -764,7 +782,9 @@ def verify_app_outputs(
                 retry_args = [
                     ext_arg if a == "--output_extents=estimate" else a for a in in_args
                 ]
-                ok_r, _ = run_rungen_verify_once(cbin, retry_args, cand_outs, env)
+                ok_r, _ = run_rungen_verify_once(
+                    cbin, retry_args, cand_outs, env, cwd=verify_cwd
+                )
                 if ok_r:
                     cmp_res = compare_npy_buffers(
                         ref_outs[name],
@@ -1618,7 +1638,7 @@ def main() -> int:
                             env=env,
                             capture_output=True,
                             text=True,
-                            timeout=5.0,
+                            timeout=15.0,
                         )
                         if wproc.returncode == 0:
                             row.pgas_warm_tune_ms = (time.perf_counter() - tw0) * 1000.0

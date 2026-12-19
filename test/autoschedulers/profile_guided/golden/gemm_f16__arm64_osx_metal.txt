@@ -284,7 +284,7 @@ ranked[8] hash=0x3fdf953b20c61c62 {at=1 block=2 bound=2 inline=2 mem_Register=1 
 ranked[9] hash=0x14203bbcedfe0b74 {at=1 block=2 inline=2 mem_GPUShared=1 root=1 thread=6 unroll=1} roofline_ns=5478
 ranked[10] hash=0x371d64b282016d77 {at=1 atomic=1 block=2 inline=2 mem_Tile=1 root=1 thread=1 vec=7} roofline_ns=5829
 ranked[11] hash=0x3cec305dd28793c2 {at=1 block=2 bound=2 inline=2 mem_Register=1 root=1 thread=2 unroll=4} roofline_ns=6176
-ranked[12] hash=0xf2d6ea744d6397fb {block=6 inline=2 root=2 thread=6 unroll=4 wrap_edge=1} roofline_ns=1.032e+04
+ranked[12] hash=0x6c90852d3c1eb82d {block=6 inline=2 root=2 thread=6 unroll=3 wrap_edge=1} roofline_ns=1.032e+04
 ranked[13] hash=0x7ca6252293f2e282 {block=6 inline=2 root=2 thread=6 unroll=4} roofline_ns=1.032e+04
 ranked[14] hash=0xc293424f7c65a581 {block=6 inline=2 root=2 thread=6 unroll=4 wrap_edge=1} roofline_ns=1.036e+04
 ranked[15] hash=0x10c61d7a48a19b04 {block=6 inline=2 root=2 thread=6 unroll=4} roofline_ns=1.042e+04

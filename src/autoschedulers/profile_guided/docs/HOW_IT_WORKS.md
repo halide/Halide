@@ -153,11 +153,14 @@ raw pool into `search/Pruner::filter_and_rank_candidates`:
 3. **Scores with `CostAlgebra` / `Roofline` & Name-Free Tie-Breaking**:
    Evaluates single-source `StageCostTerms` lower-bound latency accounting for
    recomputation, contraction operand reloads, and consumer fanout, breaking
-   Roofline ties via GPU coalescing/occupancy, quantized physical on-chip
-   L1/L2/scalar traffic (`onchip_traffic_ns`), and a name-free topological
-   schedule hash (`compute_name_free_schedule_hash`).
+   Roofline ties via GPU coalescing and actual Stage-0 `GPUThread`/`GPULane`
+   occupancy, quantized physical on-chip L1/L2/scalar traffic
+   (`onchip_traffic_ns`), and a name-free topological schedule hash
+   (`compute_name_free_schedule_hash`).
 4. **Selects top-$K$ diverse seeds** (`options.num_candidates`, default 24):
-   Picks the best-scoring schedule from each structural archetype first (e.g.,
+   Picks the best-scoring schedule from each structural archetype first
+   (promoting fused archetypes ahead of multi-kernel roots only when their
+   Roofline is within `3.0×` of `feasible[0].roofline_ns`), e.g.,
    shared-fused, inline-fused, register-tiled, multi-kernel) before filling
    remaining slots, so hardware screening tests genuinely distinct strategies.
 

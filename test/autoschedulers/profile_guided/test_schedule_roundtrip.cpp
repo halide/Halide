@@ -191,7 +191,7 @@ int lower_case_child(const TableEntry &entry, bool use_emitted, const std::strin
             const Target target(gt.target);
             try {
                 Pipeline p = fx.build();
-                if (use_emitted && std::getenv("PGAS_RT_CONTROL") == nullptr) {
+                if (use_emitted && Halide::Internal::get_env_variable("PGAS_RT_CONTROL").empty()) {
                     entry.apply(p, target);
                 } else {
                     ScheduleTree::load_from_json_file(tree_json_path).apply_to_pipeline(p, target);
@@ -267,8 +267,10 @@ int main(int argc, char **argv) {
     // Set PGAS_RT_FILTER=<substring> to run a subset, PGAS_RT_DUMP_DIR to keep the lowered Stmts
     // of mismatching cases for diffing, and PGAS_RT_CONTROL=1 to lower both sides with
     // apply_to_pipeline (every case should then pass, validating the comparison itself).
-    const char *filter = std::getenv("PGAS_RT_FILTER");
-    const char *dump_dir = std::getenv("PGAS_RT_DUMP_DIR");
+    const std::string filter_s = Halide::Internal::get_env_variable("PGAS_RT_FILTER");
+    const std::string dump_dir_s = Halide::Internal::get_env_variable("PGAS_RT_DUMP_DIR");
+    const char *filter = filter_s.empty() ? nullptr : filter_s.c_str();
+    const char *dump_dir = dump_dir_s.empty() ? nullptr : dump_dir_s.c_str();
     const std::string scratch = (std::filesystem::temp_directory_path() / ("pgas_rt_" + std::to_string(pgas_test::current_process_id()))).string();
     std::filesystem::create_directories(scratch);
 

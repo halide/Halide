@@ -25,8 +25,8 @@ ______________________________________________________________________
   `merge_tactical_groups` → `run_bottleneck_cegar` → `guard_and_confirm`).
 - **Reliability**: PGAS completes all 17 CPU and 17 CUDA apps on the Windows
   Ryzen 9 5950X + RTX 3070 Ti, and 17/17 CPU and 17/17 Metal on the Apple M5 Max
-  (all 34 CPU and Metal schedules passing `.npy` numerical equivalence
-  verification).
+  (all 34 Windows CPU/CUDA and 34 macOS CPU/Metal schedules passing `.npy`
+  numerical equivalence verification).
 - **Architecture**: Clean `Estimate → Propose → Synthesize → Constrain` layering
   with dense `FuncId` + `FuncBitSet` `GraphWalk` combinators and scalar/buffer
   `ArgumentEstimates` substitution (`analysis/`), declarative
@@ -40,57 +40,65 @@ ______________________________________________________________________
   (`proposals/`, `synthesis/`, `tactics/`), unified `StageSpecialization`
   (`GuardAtom`) envelopes (`schedule/Guards`), shared
   `prepare_schedule_for_measurement` across worker and `exec_hook` (`runner/`),
-  and pure `check_subgraph_capacities`
-  - name-free tier-traffic tie-breaking + group-telemetry-fed `SurrogateModel`
-    (`search/`); see [`DESIGN.md`](DESIGN.md) and
-    [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
-- **Tests** (CTest label `profile_guided`): `test_units` (137 tests across
+  and pure `check_subgraph_capacities` + name-free tier-traffic tie-breaking +
+  group-telemetry-fed `SurrogateModel` (`search/`); see
+  [`DESIGN.md`](DESIGN.md) and [`HOW_IT_WORKS.md`](HOW_IT_WORKS.md).
+- **Tests** (CTest label `profile_guided`): `test_units` (138 tests across
   per-module files in `units/`), `test_units_host_perf`, `test_fuzz`,
   `test_end_to_end`, `test_gpu`, `test_golden` (analysis, candidates, ranking,
   seeding and tactic snapshots: 70 snapshots on 5 fixed targets),
-  `test_schedule_roundtrip` (240 emitted `.schedule.h` headers, 0 invalid
+  `test_schedule_roundtrip` (239 emitted `.schedule.h` headers, 0 invalid
   candidates, lowering identically to the in-process schedule), `demo_rungen`,
   `roundtrip_rungen`, and the Python `test_py`.
-- **Windows**: all `profile_guided` tests build and pass with MSVC.
+- **Windows**: all 10/10 `profile_guided` tests build with zero MSVC warnings
+  and pass (`halide_profile_guided_worker` links with `/STACK:8388608` on MSVC,
+  and `schedule/Emitter.cpp` evaluates `Var`/`RVar` formatting in explicit
+  left-to-right statements so golden snapshots match Clang identically).
   Out-of-process workers need `WITH_SERIALIZATION=ON`; without it every
   candidate runs in the generator process, where a crashing candidate takes the
   generator down. Full-pipeline compiles take up to 25 s, so whole-pipeline
-  batches often time out within a 30 s budget.
+  batches often time out within a 25–30 s budget.
 
 ### 1.1 Latest results by platform
 
 Speedup vs handwritten, full 17-app corpus, 25 s budget, generator interface
-facts off, 2-tuning average per app (`--tune-repeats 2`, `--repeats 4`,
-`--verify`). Apple M5 Max CPU and Metal columns reflect the unified
-`ScopeTilePlan` / `RealizationTree` / multi-tile `MatrixTile` / scalar-estimate
-build; Ryzen 5950X CPU and RTX 3070 Ti CUDA columns are from `c9e494f6e`.
+facts off (`--repeats 4`, `--verify`). Apple M5 Max CPU and Metal columns are
+2-tuning averages (`--tune-repeats 2`); Ryzen 5950X CPU and RTX 3070 Ti CUDA
+columns are single-tuning Windows MSVC / LLVM 22.1.8 sweeps on the unified
+`ScopeTilePlan` / `RealizationTree` / `cp.async` / occupancy-tiebreak build.
 
 | App                        | M5 Max CPU | M5 Max Metal | Ryzen 5950X CPU | RTX 3070 Ti CUDA |
 | :------------------------- | ---------: | -----------: | --------------: | ---------------: |
-| `bgu`                      |      1.12x |        1.92x |           1.30x |            0.99x |
-| `bilateral_grid`           |      1.03x |        1.20x |           0.75x |            1.36x |
+| `bgu`                      |      1.12x |        1.92x |           1.03x |            0.96x |
+| `bilateral_grid`           |      1.03x |        1.20x |           0.75x |            1.27x |
 | `camera_pipe`              |      0.96x |      0.33x\* |           0.65x |              —\* |
-| `compositing`              |      0.95x |        3.27x |           0.55x |            4.90x |
-| `conv_layer`               |      0.98x |        5.27x |           1.21x |            0.75x |
-| `cuda_mat_mul`             |          — |        1.21x |               — |            0.80x |
-| `depthwise_separable_conv` |      1.39x |        0.69x |           0.98x |            0.27x |
-| `harris`                   |      1.01x |        0.97x |           1.27x |            0.73x |
-| `hist`                     |      1.10x |        1.85x |           1.22x |            1.19x |
-| `iir_blur`                 |      1.48x |        7.09x |           1.10x |            1.54x |
-| `interpolate`              |      0.95x |        0.60x |           1.02x |            0.47x |
-| `lens_blur`                |      0.53x |        0.89x |           0.45x |            0.93x |
-| `local_laplacian`          |      0.96x |        1.25x |           1.06x |            0.72x |
-| `max_filter`               |      5.71x |        1.12x |           1.34x |            0.81x |
-| `nl_means`                 |      1.09x |        0.83x |           1.03x |            0.84x |
-| `simple_blur`              |      1.56x |            — |           1.19x |                — |
-| `stencil_chain`            |      1.10x |        0.78x |           1.04x |            0.43x |
-| `unsharp`                  |      0.97x |        1.07x |           0.98x |            0.87x |
-| **GeoMean**                | **1.156x** |   **1.285x** |      **0.968x** |       **0.873x** |
+| `compositing`              |      0.95x |        3.27x |           0.99x |            6.06x |
+| `conv_layer`               |      0.98x |        5.27x |           1.29x |            0.57x |
+| `cuda_mat_mul`             |          — |        1.21x |               — |            0.68x |
+| `depthwise_separable_conv` |      1.39x |        0.69x |           1.06x |            0.26x |
+| `harris`                   |      1.01x |        0.97x |           1.03x |            0.74x |
+| `hist`                     |      1.10x |        1.85x |           1.26x |            0.95x |
+| `iir_blur`                 |      1.48x |        7.09x |           0.90x |            1.52x |
+| `interpolate`              |      0.95x |        0.60x |           1.07x |            0.72x |
+| `lens_blur`                |      0.53x |        0.89x |           0.53x |            1.03x |
+| `local_laplacian`          |      0.96x |        1.25x |           0.98x |            0.56x |
+| `max_filter`               |      5.71x |        1.12x |           1.16x |            0.97x |
+| `nl_means`                 |      1.09x |        0.83x |           1.10x |            0.72x |
+| `simple_blur`              |      1.56x |            — |           1.12x |                — |
+| `stencil_chain`            |      1.10x |        0.78x |           1.11x |          0.12x† |
+| `unsharp`                  |      0.97x |        1.07x |           0.87x |            0.86x |
+| **GeoMean**                | **1.156x** |   **1.285x** |      **0.971x** |     **0.795x†** |
 
 \*With `interface_facts=off`, handwritten `camera_pipe` GPU fails at runtime on
 RTX 3070 Ti CUDA (`CUDA_ERROR_INVALID_VALUE` in `cuLaunchKernel`) and produces
 corrupted output on Metal (`max_abs=255` vs CPU reference), while PGAS completes
-cleanly and matches CPU ground truth (`max_abs=0` on Metal).
+cleanly and matches CPU ground truth (`max_abs=0` on both CUDA and Metal,
+`0.601 ms` on RTX 3070 Ti).
+
+†On Windows CUDA at a 25 s budget, `stencil_chain` is bimodal across runs: when
+the `gpu_multi_kernel` seed finishes compiling in time it runs in `2.94 ms`
+(`0.47x`, lifting the 16-app CUDA GeoMean to **`0.865x`**); when `ptxas`
+compile-budget races time it out it falls back to `11.11 ms` (`0.12x`).
 
 On M5 Max CPU, the 2-tuning GeoMean is **`1.156x`** (per-tuning `1.155x` and
 `1.157x`, best-of-2 **`1.173x`**, **12/17** best-of-2 win/tie, **16/17
@@ -103,10 +111,17 @@ Max Metal, the 2-tuning GeoMean is **`1.285x`** (best-of-2 **`1.305x`**, 17/17
 `GPUShared` panel blocking lifting `cuda_mat_mul` from `1.05x` to `1.21x`
 (`1.31x` best-of-2), `conv_layer` reaching `5.27x` (`1.616 ms`), `compositing`
 `3.27x`, `bgu` `1.92x`, `hist` `1.85x`, `iir_blur` `7.09x`, `lens_blur` `0.89x`,
-and `camera_pipe` `0.497 ms` (`0.33x`). Handwritten GPU schedules are tuned for
-CUDA, so the Metal GeoMean is not comparable with CUDA's. Run-to-run tuning
-moves per-app Ryzen results by up to 1.6x (`conv_layer`, `harris`). Roofline
-targets per app (`min(2x handwritten, 85% of the DRAM roofline)`) come from
+and `camera_pipe` `0.497 ms` (`0.33x`). On Ryzen 9 5950X CPU, the 17-app
+GeoMean is **`0.971x`** (10/17 win/tie, 17/17 `verify ok`), with `compositing`
+reaching `0.99x`, `conv_layer` `1.29x`, `hist` `1.26x`, `max_filter` `1.16x`,
+`simple_blur` `1.12x`, `stencil_chain` `1.11x`, `nl_means` `1.10x`, and
+`lens_blur` `0.53x`. On RTX 3070 Ti CUDA (17/17 `verify ok`), `compositing`
+reaches `6.06x`, `iir_blur` `1.52x`, `bilateral_grid` `1.27x`, `lens_blur`
+`1.03x`, `max_filter` `0.97x`, `bgu` `0.96x`, `harris` `0.74x`, and
+`interpolate` `0.72x` (`0.73 ms`). Handwritten GPU schedules are tuned for CUDA,
+so the Metal GeoMean is not comparable with CUDA's. Run-to-run tuning moves
+per-app Ryzen results by up to 1.6x (`conv_layer`, `harris`). Roofline targets
+per app (`min(2x handwritten, 85% of the DRAM roofline)`) come from
 `scripts/ceilings.py`; `simple_blur` and `unsharp` handwritten schedules already
 run at the DRAM roofline.
 
@@ -147,45 +162,54 @@ multi-contraction DAGs:
   operand reloads (weights + cross-cut activations) across multi-subgraph
   pipelines.
 
-Apple M5 Max ResNet-50 results (`--budget-sec 25`, `--repeats 4`, `--verify`
-passing against CPU manual reference):
+ResNet-50 results (`--budget-sec 25`, `--repeats 4`, `--verify` passing against
+CPU manual reference):
 
-| Target           | Initial PGAS | Current PGAS | PyTorch (Accelerate/MPS) | Manual / Other Autoschedulers                                         | Verify (`max_abs`) |
-| :--------------- | -----------: | -----------: | -----------------------: | :-------------------------------------------------------------------- | :----------------- |
-| **M5 Max CPU**   |     57.61 ms | **11.98 ms** |                 12.09 ms | Manual `120.7 ms` (**10.07x**), Mullapudi `36.8 ms`, Li2018 `44.9 ms` | `ok` (`1.28e-09`)  |
-| **M5 Max Metal** |      5.10 ms |  **3.13 ms** |                  2.51 ms | Li2018 `13.71 ms` (**4.38x**), Anderson2021 timeout                   | `ok` (`6.98e-10`)  |
+| Target               | Initial PGAS | Current PGAS | PyTorch (Accelerate/MPS) | Manual / Other Autoschedulers                                         | Verify (`max_abs`) |
+| :------------------- | -----------: | -----------: | -----------------------: | :-------------------------------------------------------------------- | :----------------- |
+| **M5 Max CPU**       |     57.61 ms | **11.98 ms** |                 12.09 ms | Manual `120.7 ms` (**10.07x**), Mullapudi `36.8 ms`, Li2018 `44.9 ms` | `ok` (`1.28e-09`)  |
+| **M5 Max Metal**     |      5.10 ms |  **3.13 ms** |                  2.51 ms | Li2018 `13.71 ms` (**4.38x**), Anderson2021 timeout                   | `ok` (`6.98e-10`)  |
+| **Ryzen 5950X CPU**  |            — | **33.92 ms** |                        — | Manual `221.4 ms` (**6.56x**)                                         | `ok` (`2.33e-10`)  |
+| **RTX 3070 Ti CUDA** |            — |  **5.21 ms** |                        — | —                                                                     | `--no-verify`      |
 
-All 9/9 `ctest -L profile_guided` suites pass (137/137 unit tests, 70/70
-refreshed goldens, 240/240 round-trip headers), and all 17 CPU and 17 Metal
-corpus apps pass numerical `.npy` verification.
+All 10/10 `ctest -L profile_guided` suites pass on Windows (138/138 unit tests,
+70/70 refreshed goldens, 239/239 round-trip headers), and all 17 CPU + 17 CUDA
+Windows apps and 17 CPU + 17 Metal macOS apps pass numerical `.npy`
+verification.
 
 ### 1.3 Largest remaining gaps
 
 - **Windows x86-64 / CUDA**:
-  - `nl_means` CPU (`0.16x–0.26x` in the table) is closed: the L2 budget divided
-    each core's L2 by 1.25 for SMT sharing, so the fused `sum`/`sum_1`/`sum_2`
-    cone did not fit a 64x8 output tile and `sum` (all 49 search offsets) went
-    to DRAM. With `grammar.l2_smt_sharer_factor = 1.0` PGAS fuses the cone per
-    tile: 44.2 ms vs 45.2 ms handwritten on the Ryzen 5950X (5.8x faster). The
-    same change sped up `conv_layer` 1.30x, `interpolate` 1.21x, and `hist`
-    1.07x, cost `depthwise_separable_conv` 4%, and left the other CPU apps
-    within noise (corpus GeoMean 1.142x). More compile budget alone (90 s) did
-    not help.
-  - `stencil_chain` (`0.43x`), `interpolate` (`0.37x–0.57x` across tunings), and
-    `depthwise_separable_conv` (`0.20x–0.34x`) CUDA are not budget-limited: at
-    90 s instead of 25 s they still run 2.4 vs 1.4 ms, 0.95 vs 0.54 ms, and 0.13
-    vs 0.04 ms handwritten, so the grammar lacks their handwritten schedules:
+  - `local_laplacian` CUDA (`0.56x`, `2.23 ms`): `groups_iso_sg_0` still fails
+    during worker `LOAD` with `Simplify_Exprs.cpp:301` (`Cannot replace variable
+    t6 of type float32 with expression of type int32` on deserialized CSE `Let`
+    chains where `uses_unshadowed_sub` is false), and `groups_iso_sg_8` crashes
+    4/8 candidates with `0xc00000fd` (`STATUS_STACK_OVERFLOW` inside deep
+    worker lowering/codegen recursion despite the 8 MiB main-thread stack
+    reserve), leaving `local_laplacian` CUDA to fall back before measuring
+    grafted seeds.
+  - `conv_layer` CUDA (`0.57x`, `1.69 ms`) & `cuda_mat_mul` (`0.68x`,
+    `0.276 ms`): 4/13 screened `conv_layer` candidates fail with an out-of-bounds
+    input read (`input` accessed at `113 > 101` in dim 1) from a remaining
+    `RoundUp`/`bound_extent` path outside `TensorTiler.cpp`, and `cuda_mat_mul`
+    currently selects a `64×32` `4×4` register tile (`0.276 ms`) over the faster
+    `128×64` `8×8` tile (`0.238 ms`).
+  - `stencil_chain` (`0.12x–0.47x` across 25 s tunings), `interpolate`
+    (`0.72x`), and `depthwise_separable_conv` (`0.26x`) CUDA:
     - `depthwise_separable_conv` tiles `{d, x, y}` channel-innermost (16x4x2
       threads, 1x2x2 per thread) and stages the depthwise result through `.in()`
       in shared and `.in().in()` in registers; the 2-D
       `BlockRegisterAccumulator` cannot express that, and raising register or
       accumulator-shape limits only reaches 0.120 ms.
     - `stencil_chain` handwritten double-stages every one of its 31 edges (60x12
-      blocks, 2x2 per thread, `.in()` shared plus `.in().in()` registers). Phase
-      2 generates that shape (isolated subgraph 0 runs in 0.80 ms), but only 14
-      of 31 edges get register staging in the winner, and subgraph 1 is never
-      screened within budget; preferring the measured subgraph's archetype on
-      subgraph 1's Roofline tie gained only 3%.
+      blocks, 2x2 per thread, `.in()` shared plus `.in().in()` registers). Pass-1
+      diversity selection now prevents halo-exploding `gpu_shared_fused` seeds
+      (`15–50 ms` Roofline) from burying `gpu_multi_kernel` (`1.53 ms`), lifting
+      `stencil_chain` to `2.94 ms` (`0.47x`) when `groups_grafted_seeds` beats
+      the 25 s `ptxas` deadline, though tight Windows compile-budget races can
+      still land on an `11.11 ms` fallback.
+  - `nl_means` CPU (`1.10x`, `40.0 ms` vs `44.0 ms` handwritten) is closed via
+    `grammar.l2_smt_sharer_factor = 1.0`.
   - Grafted seeds no longer replace an unmeasured rank-0 schedule with a slower
     measured one: when a subgraph's rank-0 candidate times out in isolated
     screening and another wins, the seeds also time the graft with rank 0
@@ -193,7 +217,7 @@ corpus apps pass numerical `.npy` verification.
     time out (`HL_PROFILE_GUIDED_DEBUG_TIMEOUT`) gave 10.6 ms before and 2.4 ms
     after.
 - **Deep multi-octave pyramids** (`lens_blur`, `local_laplacian`,
-  `interpolate`): 5–28 s compiles leave few measurements per 30 s, and
+  `interpolate`): 5–28 s compiles leave few measurements per 25–30 s, and
   `lens_blur` searches are bimodal (2.05 vs 3.99 ms on identical runs), and
   `interpolate` CPU lands at 10.3, 11.2, or 12.7 ms from the same plugin. The
   handwritten `lens_blur` computes its whole pyramid per `(z, c)` slice.
@@ -208,11 +232,12 @@ corpus apps pass numerical `.npy` verification.
   kernels (`camera_pipe` handwritten GPU produces corrupted output with
   `interface_facts=off` while PGAS matches CPU ground truth).
 
-Next tactical extensions: full pyramid `(z, c)` slice hoisting across all
+Next tactical extensions: fix the remaining deserialized `Let` shadowing path
+(`local_laplacian` `Simplify_Exprs.cpp:301`) and `conv_layer` CUDA OOB input
+bounds (`113 > 101`); full pyramid `(z, c)` slice hoisting across all
 `lens_blur` octaves on CPU; deeper multi-hop `.in().in()` `GPUShared → Register`
-coverage across long 32-stage GPU stencil chains (`stencil_chain`); and Windows
-x86-64 / RTX 3070 Ti CUDA benchmark refreshes with `ScopeTilePlan` and `2×2`
-CUDA WMMA blocking.
+coverage across long 32-stage GPU stencil chains (`stencil_chain`); and `2×2`
+CUDA WMMA blocking on `cuda_mat_mul` / `conv_layer`.
 
 ______________________________________________________________________
 

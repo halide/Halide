@@ -203,8 +203,8 @@ bool is_any_shared_lib_loadable(const char *env_override,
     };
 
     if (env_override && env_override[0] != '\0') {
-        const char *env_val = std::getenv(env_override);
-        if (env_val && env_val[0] != '\0' && can_load_one(env_val)) {
+        const std::string env_val = Halide::Internal::get_env_variable(env_override);
+        if (!env_val.empty() && can_load_one(env_val.c_str())) {
             return true;
         }
     }

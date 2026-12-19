@@ -351,7 +351,8 @@ bool apply_gpu_multiwarp_tensor_tiling(FuncScheduleSpec &spec,
 
     const std::string pfx = is_update_stage ? "pg_u" : (is_root_stage ? "pg_" : "pg_p");
     const TailStrategy inner_stage_tail =
-        (is_root_stage || is_update_stage) ? TailStrategy::GuardWithIf : TailStrategy::RoundUp;
+        (is_root_stage || is_update_stage || !node.round_up_safe) ? TailStrategy::GuardWithIf :
+                                                                    TailStrategy::RoundUp;
 
     // 1. Split `lane_idx` into `(co_var, tx_var)` of width `lane_thr`.
     std::string co_var = make_unique_var(pfx + "co", used_vars);

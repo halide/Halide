@@ -359,14 +359,13 @@ TileReduction:AccumulatorBlocking func=igemm_prod hash=0xa628cd5c85aa3efc delta=
 TileReduction:arm_sme2_streaming func=igemm_prod hash=0x0853089288593574 delta=-1.265e+04 {inline=3 par=1 root=2 sdir0=1 sme_streaming=1 vec=3}
 TuneLoops:CacheBlockTiling func=igemm_out hash=0x5702543a25ddd1d9 delta=-12.93 {inline=3 par=1 root=2 vec=3}
 synthetic_bottlenecks=[3,4]
-== cegar_registry_raw(roofline_winner) moves=10 ==
+== cegar_registry_raw(roofline_winner) moves=9 ==
 TuneLoops:TileAndUnroll func=igemm_out hash=0x321a9e4be4c1cfe9 delta=-163.8 {at=1 inline=3 mem_Stack=1 root=1 unroll=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_out hash=0x40b9517081e92273 delta=-163.8 {at=1 inline=3 mem_Stack=1 root=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_out hash=0x8164b98ffab2a5e7 delta=-163.8 {at=1 inline=3 mem_Stack=1 root=1 unroll=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_out hash=0xa5a1cfa5f2626887 delta=-163.8 {at=1 inline=3 mem_Stack=1 root=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_out hash=0xf1a826154d5369af delta=-163.8 {at=1 inline=3 mem_Stack=1 root=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_prod hash=0x639904cdec501e2f delta=-327.7 {at=1 inline=3 mem_Stack=1 root=1 vec=3 wrap_edge=1}
-TuneLoops:TileAndUnroll func=igemm_prod hash=0x967040369188be71 delta=-327.7 {at=1 inline=3 root=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_prod hash=0xda5cc38227e9999d delta=-327.7 {at=1 inline=3 mem_Stack=1 root=1 unroll=1 vec=3 wrap_edge=1}
 TuneLoops:TileAndUnroll func=igemm_prod hash=0xf56c3e73008acd8f delta=-327.7 {at=1 inline=3 mem_Stack=1 root=1 unroll=1 vec=3 wrap_edge=1}
 TuneLoops:UtilizationAndTail func=igemm_out hash=0x13a036e827bfd41a delta=-102.4 {at=1 inline=3 mem_Stack=1 root=1 vec=3 wrap_edge=1}

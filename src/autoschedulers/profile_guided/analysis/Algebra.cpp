@@ -33,11 +33,17 @@ Expr unfold_small_lets_in_env(const Expr &e,
                 next_env[op->name] = new_val;
                 return unfold_small_lets_in_env(op->body, next_env, max_let_nodes);
             }
+            if (let_env.find(op->name) != let_env.end()) {
+                std::map<std::string, Expr> next_env = let_env;
+                next_env.erase(op->name);
+                return Let::make(op->name, new_val,
+                                 unfold_small_lets_in_env(op->body, next_env, max_let_nodes));
+            }
             return Let::make(op->name, new_val, self->mutate(op->body));
         },
         [&](auto *, const Variable *op) -> Expr {
             auto it = let_env.find(op->name);
-            return (it != let_env.end()) ? it->second : Expr(op);
+            return (it != let_env.end() && it->second.type() == op->type) ? it->second : Expr(op);
         });
 }
 

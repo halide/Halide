@@ -900,4 +900,61 @@ PGAS_TEST(m5_histogram_shared_luma_scatter) {
     return true;
 }
 
+// Explicit `fold_storage` must be cleared by `legalize_schedule` when the realized tile extent
+// inside `store_at` is already `<= factor` (Halide skips folding and rejects explicit requests).
+PGAS_TEST(legalize_drops_fold_storage_when_store_tile_fits_factor) {
+    const Target cpu_t = fixed_cpu_target();
+    const HardwareProfile cpu_hw = fixed_cpu_hw();
+    Var x("x"), y("y");
+
+    ImageParam in(Float(32), 2, "fs_in");
+    in.set_estimates({{0, 512}, {0, 512}});
+    Func blur_y("fs_blur_y"), out("fs_out");
+    blur_y(x, y) = (in(clamp(x, 0, 511), clamp(y - 1, 0, 511)) +
+                    in(clamp(x, 0, 511), clamp(y, 0, 511)) +
+                    in(clamp(x, 0, 511), clamp(y + 1, 0, 511))) /
+                   3.0f;
+    out(x, y) = blur_y(x, y) * 2.0f;
+    out.set_estimates({{0, 512}, {0, 512}});
+
+    Pipeline p(out);
+    const FuncGraphInfo dag = analyze_func_graph(p, cpu_t, cpu_hw);
+    ScheduleTree tree = generate_baseline_schedule(dag, cpu_t, cpu_hw, TuningConfig{});
+
+    FuncScheduleSpec *out_s = tree.find_func(out.name());
+    FuncScheduleSpec *by_s = tree.find_func(blur_y.name());
+    PGAS_CHECK(out_s != nullptr && by_s != nullptr);
+    out_s->placement = PlacementKind::ComputeRoot;
+    out_s->stages.resize(1);
+    out_s->stages[0] = StageScheduleSpec{};
+    out_s->stages[0].stage_index = 0;
+    out_s->stages[0].splits = {
+        {"x", "pg_xo", "pg_xi", 8, TailStrategy::GuardWithIf, false},
+        {"y", "pg_yo", "pg_yi", 16, TailStrategy::GuardWithIf, false},
+    };
+    out_s->stages[0].reorder_vars = {"pg_xi", "pg_xo", "pg_yi", "pg_yo"};
+    out_s->stages[0].bindings = {
+        {"pg_xi", LoopAnnotation::Vectorize, false},
+        {"pg_yo", LoopAnnotation::Parallel, false},
+    };
+
+    by_s->placement = PlacementKind::StoreAtComputeAt;
+    by_s->store_at_func = out.name();
+    by_s->store_at_var = "pg_yo";
+    by_s->compute_at_func = out.name();
+    by_s->compute_at_var = "pg_yi";
+    by_s->fold_storage = StorageFoldSpec{"y", 32, true};
+
+    legalize_schedule(tree, dag, nullptr, cpu_t, cpu_hw, TuningConfig{});
+    by_s = tree.find_func(blur_y.name());
+    PGAS_CHECK(by_s != nullptr && !by_s->fold_storage.has_value());
+
+    // Lowering the legalized schedule must succeed without explicit-folding errors.
+    tree.apply_to_pipeline(p, cpu_t);
+    Module m = p.compile_to_module(
+        p.infer_arguments(), "fs_legalized", cpu_t.with_feature(Target::NoRuntime));
+    PGAS_CHECK(!m.functions().empty());
+    return true;
+}
+
 }  // namespace

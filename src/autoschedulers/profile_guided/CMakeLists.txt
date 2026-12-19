@@ -92,5 +92,8 @@ target_link_libraries(Halide_ProfileGuided PRIVATE pgas_worker_core pgas_core)
 
 add_executable(halide_profile_guided_worker runner/worker_main.cpp)
 target_link_libraries(halide_profile_guided_worker PRIVATE pgas_worker_core)
+if (MSVC)
+    target_link_options(halide_profile_guided_worker PRIVATE /STACK:8388608)
+endif ()
 
 add_dependencies(Halide_ProfileGuided halide_profile_guided_worker)

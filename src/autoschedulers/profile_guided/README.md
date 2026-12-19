@@ -138,7 +138,7 @@ a fixed profile.
 
 ## Regression Testing
 
-- `profile_guided_test_units` runs the 137 per-module unit tests in
+- `profile_guided_test_units` runs the 138 per-module unit tests in
   `test/autoschedulers/profile_guided/units/` (`<module>_test.cpp`, registered
   with `PGAS_TEST`); pass test-name substrings to run a subset.
 - `profile_guided_test_golden` (CTest label `golden`) snapshots the
@@ -147,7 +147,7 @@ a fixed profile.
   checked-in hardware profiles into `test/autoschedulers/profile_guided/golden/`
   (70 snapshots across 5 targets). After an intended change, rerun it with
   `PGAS_UPDATE_GOLDEN=1` and review the snapshot diff.
-- `profile_guided_test_schedule_roundtrip` checks that all 240 emitted
+- `profile_guided_test_schedule_roundtrip` checks that all 239 emitted
   `.schedule.h` headers lower to the same `Stmt` as applying their
   `ScheduleTree`s in-process.
 - `eval_apps.py --schedulers pgas@before=<old plugin>,pgas@after=<new plugin>`

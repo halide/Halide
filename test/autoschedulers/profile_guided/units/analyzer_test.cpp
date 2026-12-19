@@ -1277,6 +1277,22 @@ PGAS_TEST(scalar_float_and_int_param_estimates_bound_rdom_and_repeat_edge_boxes)
             compute_exact_producer_box_extents(let_dag, *prod_ln, *out_ln, {16, 16});
         PGAS_CHECK(lbox.size() == 2 && lbox[0] == 16 && lbox[1] == 16);
     }
+
+    // 6. `unfold_small_lets` must erase shadowed bindings when an inner non-unfolded `Let` reuses
+    //    the same variable name with a different type (avoiding `Simplify_Exprs` type assertions).
+    {
+        Expr big_f32 = cast<float>(x) + 1.0f;
+        for (int k = 0; k < 20; ++k) {
+            big_f32 = big_f32 * 1.01f + cast<float>(y + k);
+        }
+        Expr inner_f32 = Internal::Let::make(
+            "t6", big_f32, Internal::Variable::make(Float(32), "t6") * 2.0f);
+        Expr outer_i32 = Internal::Let::make(
+            "t6", x + 1, cast<float>(Internal::Variable::make(Int(32), "t6")) + inner_f32);
+        Expr unfolded = unfold_small_lets(outer_i32, /*max_let_nodes=*/8);
+        Expr simp = simplify(unfolded);
+        PGAS_CHECK(simp.defined() && simp.type() == Float(32));
+    }
     return true;
 }
 

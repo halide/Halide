@@ -920,8 +920,52 @@ int compute_gpu_block_tiebreak_score(const ScheduleTree &candidate,
     const int warp = (std::max)(1, hw.gpu.warp_or_simdgroup_width);
     const int target_threads =
         (std::min)((std::max)(warp, hw.gpu.max_threads_per_threadgroup), warp * 8);
-    const int bx = (std::max)(1, spec->tile_x);
-    const int by = (std::max)(1, spec->tile_y);
+    int bx = (std::max)(1, spec->tile_x);
+    int by = (std::max)(1, spec->tile_y);
+    const StageScheduleSpec &st0 = spec->stages[0];
+    std::vector<std::string> thread_vars;
+    for (const LoopBinding &lb : st0.bindings) {
+        if (lb.annotation == LoopAnnotation::GPUThread ||
+            lb.annotation == LoopAnnotation::GPULane) {
+            thread_vars.push_back(lb.var);
+        }
+    }
+    auto find_var_ext = [&](const std::string &vname) -> int {
+        for (const SplitDirective &sp : st0.splits) {
+            if (sp.inner_var == vname) {
+                return sp.factor;
+            }
+        }
+        // Coarsened splits bind the outer half (`txf / cx`) to `GPUThread`/`GPULane`.
+        for (const SplitDirective &sp_in : st0.splits) {
+            if (sp_in.outer_var == vname && sp_in.factor >= 1) {
+                for (const SplitDirective &sp_out : st0.splits) {
+                    if (sp_out.inner_var == sp_in.old_var && sp_out.factor >= sp_in.factor) {
+                        return sp_out.factor / sp_in.factor;
+                    }
+                }
+            }
+        }
+        return 0;
+    };
+    if (!thread_vars.empty()) {
+        const int tx0 = find_var_ext(thread_vars[0]);
+        if (tx0 >= 1) {
+            bx = tx0;
+        }
+        if (thread_vars.size() >= 2) {
+            int ty_prod = 1;
+            for (size_t ti = 1; ti < thread_vars.size(); ++ti) {
+                const int tk = find_var_ext(thread_vars[ti]);
+                if (tk >= 1) {
+                    ty_prod *= tk;
+                }
+            }
+            by = (std::max)(1, ty_prod);
+        } else {
+            by = 1;
+        }
+    }
     const int threads = (std::min)(target_threads, bx * by);
     const int coalesced_bonus = (bx >= warp) ? (target_threads + 1) : 0;
     return coalesced_bonus + threads;
@@ -1068,18 +1112,21 @@ std::vector<size_t> select_diverse_top_k_indices(const std::vector<EvaluatedCand
         std::sort(selected_indices.begin() + static_cast<std::ptrdiff_t>(num_pass1),
                   selected_indices.end());
     }
+    const double best_roofline_ns = feasible[0].roofline_ns;
+    auto is_competitive_fused = [&](size_t idx) {
+        const bool is_root =
+            feasible[idx].sig.coarse_archetype.rfind("cpu_conservative_root", 0) == 0 ||
+            feasible[idx].sig.coarse_archetype.rfind("gpu_multi_kernel", 0) == 0;
+        return !is_root && feasible[idx].roofline_ns <= best_roofline_ns * 3.0;
+    };
     std::stable_sort(
         selected_indices.begin(),
         selected_indices.begin() + static_cast<std::ptrdiff_t>((std::min)(num_pass1, selected_indices.size())),
         [&](size_t a, size_t b) {
-            const bool a_root =
-                feasible[a].sig.coarse_archetype.rfind("cpu_conservative_root", 0) == 0 ||
-                feasible[a].sig.coarse_archetype.rfind("gpu_multi_kernel", 0) == 0;
-            const bool b_root =
-                feasible[b].sig.coarse_archetype.rfind("cpu_conservative_root", 0) == 0 ||
-                feasible[b].sig.coarse_archetype.rfind("gpu_multi_kernel", 0) == 0;
-            if (a_root != b_root) {
-                return !a_root;
+            const bool a_fused = is_competitive_fused(a);
+            const bool b_fused = is_competitive_fused(b);
+            if (a_fused != b_fused) {
+                return a_fused;
             }
             return feasible[a].roofline_ns < feasible[b].roofline_ns;
         });

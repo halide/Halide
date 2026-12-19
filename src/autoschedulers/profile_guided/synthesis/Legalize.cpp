@@ -1446,7 +1446,20 @@ void repair_fold_storage_factor(const DirectiveCheckContext &ctx, ScheduleTree &
         sa.fold_storage.reset();
         return;
     }
-    // Halide's `FoldStorage` requires `factor >= req_extent` (and `>= req_extent + 1` for async rings).
+    int64_t store_dim_extent = node.root_bounds[fold_dim].extent_est;
+    if (!sa.store_at_func.empty() && !sa.store_at_var.empty() && sa.store_at_var != "__root") {
+        if (const FuncNode *s_site = ctx.dag.find_node(sa.store_at_func);
+            s_site != nullptr && s_site->topo_index >= 0 &&
+            s_site->topo_index < static_cast<int>(tree.funcs.size())) {
+            const std::vector<int64_t> s_req = required_producer_box_at(
+                ctx.dag, ctx.trace, node, *s_site, tree.funcs[s_site->topo_index], sa.store_at_var);
+            if (static_cast<size_t>(fold_dim) < s_req.size() && s_req[fold_dim] > 0) {
+                store_dim_extent = s_req[fold_dim];
+            }
+        }
+    }
+    // Halide's `FoldStorage` requires `factor >= req_extent` (and `>= req_extent + 1` for async rings)
+    // and only folds when the realized extent inside `store_at` exceeds `factor`.
     const int64_t min_factor =
         box_of[func_idx][fold_dim] + (sa.async_producer ? int64_t{1} : int64_t{0});
     if (sa.fold_storage->factor < min_factor) {
@@ -1454,12 +1467,14 @@ void repair_fold_storage_factor(const DirectiveCheckContext &ctx, ScheduleTree &
         while (new_f < min_factor && new_f < 64) {
             new_f *= 2;
         }
-        if (new_f >= min_factor &&
+        if (new_f >= min_factor && store_dim_extent > static_cast<int64_t>(new_f) &&
             node.root_bounds[fold_dim].extent_est > static_cast<int64_t>(new_f) * 2) {
             sa.fold_storage->factor = new_f;
         } else {
             sa.fold_storage.reset();
         }
+    } else if (store_dim_extent <= static_cast<int64_t>(sa.fold_storage->factor)) {
+        sa.fold_storage.reset();
     }
 }
 

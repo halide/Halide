@@ -547,9 +547,13 @@ struct LogFormatter {
             return s.str();
         }
 
-        case ScheduleOpKind::SplitStorage:
-            return ".split_storage(" + format_var(op.vars[0]) + ", " + format_var(op.vars[1]) +
-                   ", " + format_var(op.vars[2]) + ", " + std::to_string(op.int_val) + ")";
+        case ScheduleOpKind::SplitStorage: {
+            const std::string v0 = format_var(op.vars[0]);
+            const std::string v1 = format_var(op.vars[1]);
+            const std::string v2 = format_var(op.vars[2]);
+            return ".split_storage(" + v0 + ", " + v1 + ", " + v2 + ", " +
+                   std::to_string(op.int_val) + ")";
+        }
 
         case ScheduleOpKind::AlignStorage:
             return ".align_storage(" + format_var(op.vars[0]) + ", " + std::to_string(op.int_val) + ")";
@@ -603,13 +607,19 @@ struct LogFormatter {
                     op.symbolic_split, op.int_val,
                     handle_cnames[static_cast<size_t>(op.symbolic_split.func_handle)]);
             }
-            return ".split(" + format_var(op.vars[0]) + ", " + format_var(op.vars[1]) + ", " +
-                   format_var(op.vars[2]) + ", " + factor_cpp + ", " + tail_strategy_cpp(op.tail) + ")";
+            const std::string v0 = format_var(op.vars[0]);
+            const std::string v1 = format_var(op.vars[1]);
+            const std::string v2 = format_var(op.vars[2]);
+            return ".split(" + v0 + ", " + v1 + ", " + v2 + ", " + factor_cpp + ", " +
+                   tail_strategy_cpp(op.tail) + ")";
         }
 
-        case ScheduleOpKind::Fuse:
-            return ".fuse(" + format_var(op.vars[0]) + ", " + format_var(op.vars[1]) + ", " +
-                   format_var(op.vars[2]) + ")";
+        case ScheduleOpKind::Fuse: {
+            const std::string v0 = format_var(op.vars[0]);
+            const std::string v1 = format_var(op.vars[1]);
+            const std::string v2 = format_var(op.vars[2]);
+            return ".fuse(" + v0 + ", " + v1 + ", " + v2 + ")";
+        }
 
         case ScheduleOpKind::Reorder: {
             std::ostringstream s;
@@ -669,10 +679,13 @@ struct LogFormatter {
             }
             return ".sme_streaming(" + format_var(op.vars[0]) + ")";
 
-        case ScheduleOpKind::Prefetch:
+        case ScheduleOpKind::Prefetch: {
+            const std::string v0 = format_var(op.vars[0]);
+            const std::string v1 = format_var(op.vars[1]);
             return ".prefetch(" + handle_cnames[static_cast<size_t>(op.ref_handle)] + ", " +
-                   format_var(op.vars[0]) + ", " + format_var(op.vars[1]) + ", " +
-                   std::to_string(op.int_val) + ", ::Halide::PrefetchBoundStrategy::NonFaulting)";
+                   v0 + ", " + v1 + ", " + std::to_string(op.int_val) +
+                   ", ::Halide::PrefetchBoundStrategy::NonFaulting)";
+        }
 
         case ScheduleOpKind::ComputeWith: {
             std::ostringstream s;
