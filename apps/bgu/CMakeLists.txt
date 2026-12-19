@@ -50,8 +50,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         bgu_filter
         PROPERTIES
-        LABELS bgu
+        LABELS "bgu;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME bgu_filter
+            TARGET bgu_filter
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

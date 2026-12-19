@@ -51,8 +51,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         gaussian_blur_filter
         PROPERTIES
-        LABELS gaussian_blur
+        LABELS "gaussian_blur;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME gaussian_blur_filter
+            TARGET gaussian_blur
+            ARGS "${IMAGE}" 10
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

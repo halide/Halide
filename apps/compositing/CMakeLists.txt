@@ -52,8 +52,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         compositing_process
         PROPERTIES
-        LABELS compositing
+        LABELS "compositing;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME compositing_process
+            TARGET compositing_process
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

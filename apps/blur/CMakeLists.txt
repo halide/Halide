@@ -34,7 +34,10 @@ add_test(NAME blur_app COMMAND blur)
 set_tests_properties(
     blur_app
     PROPERTIES
-    LABELS blur
+    LABELS "blur;gpu"
     PASS_REGULAR_EXPRESSION "Success!"
     SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
 )
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(NAME blur_app TARGET blur)
+endif ()

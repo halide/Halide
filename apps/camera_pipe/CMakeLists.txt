@@ -51,10 +51,18 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         camera_pipe_process
         PROPERTIES
-        LABELS camera_pipe
+        LABELS "camera_pipe;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME camera_pipe_process
+            TARGET camera_pipe_process
+            ARGS "${IMAGE}" 3700 2.0 50 1.0 out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -68,4 +76,11 @@ add_test(
     NAME camera_pipe_benchmark
     COMMAND camera_pipe_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(camera_pipe_benchmark PROPERTIES LABELS "camera_pipe;benchmark_apps")
+set_tests_properties(camera_pipe_benchmark PROPERTIES LABELS "camera_pipe;benchmark_apps;gpu")
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME camera_pipe_benchmark
+        TARGET camera_pipe_rungen
+        ARGS --benchmarks=all --estimate_all --parsable_output
+    )
+endif ()

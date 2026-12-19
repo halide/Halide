@@ -49,7 +49,13 @@ add_test(NAME depthwise_separable_conv_process COMMAND depthwise_separable_conv_
 set_tests_properties(
     depthwise_separable_conv_process
     PROPERTIES
-    LABELS depthwise_separable_conv
+    LABELS "depthwise_separable_conv;gpu"
     PASS_REGULAR_EXPRESSION "Success!"
     SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
 )
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME depthwise_separable_conv_process
+        TARGET depthwise_separable_conv_process
+    )
+endif ()

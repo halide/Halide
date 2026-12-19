@@ -31,7 +31,7 @@ add_halide_test(
     COMMAND
         anderson2021_demo_apps_autoscheduler --benchmarks=all --benchmark_min_time=1 --estimate_all
         --success --skip_bad_environment
-    GROUPS anderson2021 autoschedulers_cuda multithreaded
+    GROUPS anderson2021 autoschedulers_cuda multithreaded gpu
 )
 
 # =================================================================
@@ -64,7 +64,7 @@ add_halide_test(
     COMMAND
         anderson2021_demo_included_schedule_file --benchmarks=all --benchmark_min_time=1 --estimate_all
         --success --skip_bad_environment
-    GROUPS anderson2021 autoschedulers_cuda multithreaded
+    GROUPS anderson2021 autoschedulers_cuda multithreaded gpu
 )
 
 # =================================================================
@@ -80,14 +80,14 @@ add_dependencies(anderson2021_test_apps_autoscheduler Halide::Anderson2021)
 
 add_halide_test(
     anderson2021_test_apps_autoscheduler
-    COMMAND anderson2021_test_apps_autoscheduler $<TARGET_FILE:Halide_Anderson2021>
+    COMMAND anderson2021_test_apps_autoscheduler $<TARGET_FILE:Halide::Anderson2021>
     GROUPS anderson2021 autoschedulers_cuda multithreaded
 )
 set_tests_properties(
     anderson2021_test_apps_autoscheduler
     PROPERTIES
     ENVIRONMENT_MODIFICATION
-        "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide_Anderson2021>"
+        "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide::Anderson2021>"
 )
 
 # =================================================================

@@ -46,7 +46,10 @@ add_test(NAME conv_layer_process COMMAND conv_layer_process)
 set_tests_properties(
     conv_layer_process
     PROPERTIES
-    LABELS conv_layer
+    LABELS "conv_layer;gpu"
     PASS_REGULAR_EXPRESSION "Success!"
     SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
 )
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(NAME conv_layer_process TARGET conv_layer_process)
+endif ()

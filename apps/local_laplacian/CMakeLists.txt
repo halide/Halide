@@ -56,10 +56,18 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         local_laplacian_process
         PROPERTIES
-        LABELS local_laplacian
+        LABELS "local_laplacian;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME local_laplacian_process
+            TARGET local_laplacian_process
+            ARGS "${IMAGE}" 8 1 1 out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -71,4 +79,15 @@ add_test(
     NAME local_laplacian_benchmark
     COMMAND local_laplacian_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(local_laplacian_benchmark PROPERTIES LABELS "local_laplacian;benchmark_apps")
+set_tests_properties(
+    local_laplacian_benchmark
+    PROPERTIES
+    LABELS "local_laplacian;benchmark_apps;gpu"
+)
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME local_laplacian_benchmark
+        TARGET local_laplacian_rungen
+        ARGS --benchmarks=all --estimate_all --parsable_output
+    )
+endif ()

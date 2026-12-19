@@ -42,8 +42,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         harris_filter
         PROPERTIES
-        LABELS harris
+        LABELS "harris;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME harris_filter
+            TARGET harris_filter
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

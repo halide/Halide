@@ -41,8 +41,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         unsharp_filter
         PROPERTIES
-        LABELS unsharp
+        LABELS "unsharp;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME unsharp_filter
+            TARGET unsharp_filter
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

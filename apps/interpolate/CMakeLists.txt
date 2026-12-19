@@ -47,8 +47,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         interpolate_filter
         PROPERTIES
-        LABELS interpolate
+        LABELS "interpolate;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME interpolate_filter
+            TARGET interpolate_filter
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

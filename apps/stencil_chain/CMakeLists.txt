@@ -47,10 +47,18 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         stencil_chain_process
         PROPERTIES
-        LABELS stencil_chain
+        LABELS "stencil_chain;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME stencil_chain_process
+            TARGET stencil_chain_process
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -62,4 +70,11 @@ add_test(
     NAME stencil_chain_benchmark
     COMMAND stencil_chain_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(stencil_chain_benchmark PROPERTIES LABELS "stencil_chain;benchmark_apps")
+set_tests_properties(stencil_chain_benchmark PROPERTIES LABELS "stencil_chain;benchmark_apps;gpu")
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME stencil_chain_benchmark
+        TARGET stencil_chain_rungen
+        ARGS --benchmarks=all --estimate_all --parsable_output
+    )
+endif ()

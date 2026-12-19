@@ -59,10 +59,18 @@ if (EXISTS ${IMAGE})
         set_tests_properties(
             lens_blur_filter
             PROPERTIES
-            LABELS lens_blur
+            LABELS "lens_blur;gpu"
             PASS_REGULAR_EXPRESSION "Success!"
             SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
         )
+        if (COMMAND halide_register_gpu_test)
+            halide_register_gpu_test(
+                NAME lens_blur_filter
+                TARGET lens_blur_filter
+                ARGS "${IMAGE}" 32 13 0.5 32 out.png
+                USE_WORK_DIR
+            )
+        endif ()
     endif ()
 endif ()
 
@@ -75,4 +83,11 @@ add_test(
     NAME lens_blur_benchmark
     COMMAND lens_blur_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(lens_blur_benchmark PROPERTIES LABELS "lens_blur;benchmark_apps")
+set_tests_properties(lens_blur_benchmark PROPERTIES LABELS "lens_blur;benchmark_apps;gpu")
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME lens_blur_benchmark
+        TARGET lens_blur_rungen
+        ARGS --benchmarks=all --estimate_all --parsable_output
+    )
+endif ()

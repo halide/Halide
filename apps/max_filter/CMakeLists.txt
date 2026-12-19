@@ -45,8 +45,16 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         max_filter_filter
         PROPERTIES
-        LABELS max_filter
+        LABELS "max_filter;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME max_filter_filter
+            TARGET max_filter_filter
+            ARGS "${IMAGE}" out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()

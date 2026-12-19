@@ -61,10 +61,18 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         bilateral_grid_process
         PROPERTIES
-        LABELS bilateral_grid
+        LABELS "bilateral_grid;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME bilateral_grid_process
+            TARGET bilateral_grid_process
+            ARGS "${IMAGE}" out.png 0.1
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -75,6 +83,13 @@ add_test(
     NAME bilateral_grid_benchmark
     COMMAND bilateral_grid_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(bilateral_grid_benchmark PROPERTIES LABELS "bilateral_grid;benchmark_apps")
+set_tests_properties(bilateral_grid_benchmark PROPERTIES LABELS "bilateral_grid;benchmark_apps;gpu")
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME bilateral_grid_benchmark
+        TARGET bilateral_grid_rungen
+        ARGS --benchmarks=all --estimate_all --parsable_output
+    )
+endif ()
 
 add_custom_target(bilateral_grid DEPENDS bilateral_grid_process bilateral_grid_rungen)

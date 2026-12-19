@@ -50,6 +50,11 @@ file(CONFIGURE
     CONTENT "set(HalideCompiler_FOUND 1)\n"
 )
 
+file(CONFIGURE
+    OUTPUT "${CMAKE_FIND_PACKAGE_REDIRECTS_DIR}/HalideAutoschedulersConfig.cmake"
+    CONTENT "set(HalideAutoschedulers_FOUND 1)\n"
+)
+
 ##
 # Set up project-wide properties
 ##

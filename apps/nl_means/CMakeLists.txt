@@ -44,10 +44,18 @@ if (EXISTS ${IMAGE})
     set_tests_properties(
         nl_means_process
         PROPERTIES
-        LABELS nl_means
+        LABELS "nl_means;gpu"
         PASS_REGULAR_EXPRESSION "Success!"
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
+    if (COMMAND halide_register_gpu_test)
+        halide_register_gpu_test(
+            NAME nl_means_process
+            TARGET nl_means_process
+            ARGS "${IMAGE}" 7 7 0.12 out.png
+            USE_WORK_DIR
+        )
+    endif ()
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -59,4 +67,11 @@ add_test(
     NAME nl_means_benchmark
     COMMAND nl_means_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(nl_means_benchmark PROPERTIES LABELS "nl_means;benchmark_apps")
+set_tests_properties(nl_means_benchmark PROPERTIES LABELS "nl_means;benchmark_apps;gpu")
+if (COMMAND halide_register_gpu_test)
+    halide_register_gpu_test(
+        NAME nl_means_benchmark
+        TARGET nl_means_rungen
+        ARGS --benchmarks=all --estimate_all --parsable_output
+    )
+endif ()
