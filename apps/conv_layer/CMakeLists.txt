@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(conv_layer.generator SOURCES conv_layer_generator.cpp)
@@ -42,14 +43,4 @@ target_link_libraries(
 add_custom_target(conv_layer DEPENDS conv_layer_process)
 
 # Test that the app actually works!
-add_test(NAME conv_layer_process COMMAND conv_layer_process)
-set_tests_properties(
-    conv_layer_process
-    PROPERTIES
-    LABELS "conv_layer;gpu"
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)
-if (COMMAND halide_register_gpu_test)
-    halide_register_gpu_test(NAME conv_layer_process TARGET conv_layer_process)
-endif ()
+add_app_test(NAME conv_layer_process COMMAND conv_layer_process LABELS conv_layer gpu)

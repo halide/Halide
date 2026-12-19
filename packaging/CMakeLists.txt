@@ -83,6 +83,15 @@ if (WITH_AUTOSCHEDULERS)
             LIB_DIR "${CMAKE_INSTALL_LIBDIR}"
         )
     endif ()
+
+    install(
+        TARGETS Halide_ASLog Halide_Plugin
+        EXPORT HalideCompiler_Targets
+        ARCHIVE COMPONENT Halide_Development
+        FILE_SET HEADERS
+        COMPONENT Halide_Development
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/HalidePlugin"
+    )
 endif ()
 
 ##

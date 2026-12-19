@@ -256,8 +256,15 @@ def check_apps() -> list[str]:
                     is_gpu = True
                     break
 
-        has_gpu_label = bool(re.search(r'\bLABELS\s+"[^"]*\bgpu\b[^"]*"', cmake_text))
-        has_register = "halide_register_gpu_test(" in cmake_text
+        has_gpu_label = bool(
+            re.search(r'\bLABELS\s+"[^"]*\bgpu\b[^"]*"', cmake_text)
+            or re.search(
+                r"\badd_app_test\s*\([^)]*\bLABELS\b[^)]*\bgpu\b", cmake_text, re.DOTALL
+            )
+        )
+        has_register = (
+            "halide_register_gpu_test(" in cmake_text or "add_app_test(" in cmake_text
+        )
 
         if is_gpu:
             matched_apps.add(app)
@@ -268,7 +275,7 @@ def check_apps() -> list[str]:
                     )
                 if not has_register:
                     errors.append(
-                        f"apps/{app}/CMakeLists.txt: GPU-capable app is missing halide_register_gpu_test()"
+                        f"apps/{app}/CMakeLists.txt: GPU-capable app is missing add_app_test() or halide_register_gpu_test()"
                     )
 
     errors.extend(

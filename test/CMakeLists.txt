@@ -4,95 +4,24 @@ project(Halide_tests)
 # The test suite can be built either as part of the top-level Halide build or
 # as a standalone project against an installed Halide package.
 if (PROJECT_IS_TOP_LEVEL)
-    option(Halide_ENABLE_MEMCHECK
-        "Configure the build tree so 'ctest -T memcheck' runs tests under valgrind" OFF
-    )
-    if (Halide_ENABLE_MEMCHECK)
-        set(MEMORYCHECK_COMMAND_OPTIONS "--error-exitcode=1 --track-origins=yes"
-            CACHE STRING "Options passed to valgrind by 'ctest -T memcheck'"
-        )
-        set(MEMORYCHECK_SUPPRESSIONS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/valgrind.supp"
-            CACHE FILEPATH "Valgrind suppressions file for 'ctest -T memcheck'"
-        )
-        include(CTest)
-    else ()
-        enable_testing()
-    endif ()
-
     cmake_path(SET Halide_SOURCE_DIR NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/..")
     list(PREPEND CMAKE_MODULE_PATH "${Halide_SOURCE_DIR}/cmake")
     include(HalideFeatures)
-
-    get_property(is_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-    if (NOT is_multi_config AND CMAKE_BUILD_TYPE STREQUAL "")
-        string(JOIN "" error_message
-            "Halide tests cannot be built when CMAKE_BUILD_TYPE is empty. "
-            "Please set CMAKE_BUILD_TYPE to one of the standard types: "
-            "Debug, Release, RelWithDebInfo, or MinSizeRel."
-        )
-        message(FATAL_ERROR "${error_message}")
-    endif ()
-
-    if (CMAKE_SYSTEM_NAME MATCHES "Windows")
-        set(CMAKE_OBJECT_PATH_MAX 260)
-        set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
-
-        if (VCPKG_APPLOCAL_DEPS)
-            set(X_VCPKG_APPLOCAL_DEPS_SERIALIZED ON)
-        endif ()
-    endif ()
-
-    set(CMAKE_CXX_STANDARD 17 CACHE STRING "The C++ standard to use. Halide requires 17 or higher.")
-    option(CMAKE_CXX_STANDARD_REQUIRED
-        "When enabled, the value of CMAKE_CXX_STANDARD is a requirement." ON
-    )
-    option(CMAKE_CXX_EXTENSIONS
-        "When enabled, compiler-specific language extensions are enabled (e.g. -std=gnu++17)" OFF
-    )
-    if (CMAKE_CXX_STANDARD LESS 17)
-        message(
-            FATAL_ERROR "Halide requires C++17 or newer but CMAKE_CXX_STANDARD=${CMAKE_CXX_STANDARD}"
-        )
-    endif ()
-
-    set(CMAKE_FIND_FRAMEWORK LAST)
+    include(HalideProjectSetup)
 
     Halide_feature(Halide_BUILDING_IN_CI "Enable if building in CI" OFF ADVANCED)
-    Halide_feature(
-        Halide_CCACHE_BUILD "Build with CCache as best configured for Halide" OFF ADVANCED
-    )
-    if (Halide_CCACHE_BUILD)
-        find_program(CCACHE_PROGRAM ccache REQUIRED)
 
-        set(Halide_CCACHE_PARAMS
-            CCACHE_CPP2=yes
-            CCACHE_HASHDIR=yes
-            CCACHE_SLOPPINESS=pch_defines,time_macros,include_file_mtime,include_file_ctime
-            CACHE STRING "Parameters to pass through to ccache"
-        )
-        mark_as_advanced(Halide_CCACHE_PARAMS)
-
-        set(CMAKE_C_COMPILER_LAUNCHER
-            ${CMAKE_COMMAND} -E env ${Halide_CCACHE_PARAMS} ${CCACHE_PROGRAM}
-        )
-        set(CMAKE_CXX_COMPILER_LAUNCHER
-            ${CMAKE_COMMAND} -E env ${Halide_CCACHE_PARAMS} ${CCACHE_PROGRAM}
-        )
-
-        if (CMAKE_C_COMPILER_ID MATCHES "Clang")
-            string(APPEND CMAKE_C_FLAGS " -Xclang -fno-pch-timestamp")
-        endif ()
-        if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-            string(APPEND CMAKE_CXX_FLAGS " -Xclang -fno-pch-timestamp")
-        endif ()
-    endif ()
-
-    option(THREADS_PREFER_PTHREAD_FLAG
-        "When enabled, prefer to use the -pthread flag to explicit linking" ON
-    )
-    find_package(Threads REQUIRED)
     find_package(Halide REQUIRED)
-    if (WITH_AUTOSCHEDULERS)
+    if (NOT DEFINED WITH_AUTOSCHEDULERS)
+        # When cross-compiling without the JIT component, HalideConfig does not
+        # load HalideCompiler (which sets WITH_AUTOSCHEDULERS). Probe the
+        # ARCH_INDEPENDENT HalideAutoschedulers package directly instead so
+        # cross-compiled AOT generator tests keep autoscheduler coverage.
+        find_package(HalideAutoschedulers QUIET HINTS "${_Halide_AUTOSCHEDULERS_DIR}")
+        option(WITH_AUTOSCHEDULERS
+            "Build tests that use the Halide autoschedulers" ${HalideAutoschedulers_FOUND}
+        )
+    elseif (WITH_AUTOSCHEDULERS)
         find_package(HalideAutoschedulers REQUIRED HINTS "${_Halide_AUTOSCHEDULERS_DIR}")
     endif ()
 endif ()
@@ -109,11 +38,18 @@ set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS OFF)
 set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN TRUE)
 
-# _test_internal is not itself a test; it exists purely so that the other
-# test executables below can reuse its precompiled <Halide.h> header via
-# target_precompile_headers(REUSE_FROM). HalideTestHelpers depends on this
-# target being present when JIT tests are built.
+# When cross-compiling test/ standalone against an installed Halide package
+# (without requesting the JIT component), HalideConfig intentionally skips
+# loading the host-architecture HalideCompiler package so only AOT generator
+# tests are built. In that configuration Halide::Halide is absent, so skip
+# building the JIT PCH target and default JIT-dependent test suites to OFF.
 if (TARGET Halide::Halide)
+    set(_Halide_has_jit TRUE)
+
+    # _test_internal is not itself a test; it exists purely so that the other
+    # test executables below can reuse its precompiled <Halide.h> header via
+    # target_precompile_headers(REUSE_FROM). HalideTestHelpers depends on this
+    # target being present when JIT tests are built.
     add_executable(_test_internal EXCLUDE_FROM_ALL pch_helper.cpp)
     target_link_libraries(_test_internal PRIVATE Halide::Test Halide::TerminateHandler)
     target_precompile_headers(_test_internal PRIVATE <Halide.h>)
@@ -131,24 +67,29 @@ if (TARGET Halide::Halide)
             )
         endif ()
     endif ()
+else ()
+    set(_Halide_has_jit FALSE)
 endif ()
 
-Halide_feature(WITH_TEST_AUTO_SCHEDULE "Build autoscheduler tests" AUTO DEPENDS WITH_AUTOSCHEDULERS)
+Halide_feature(
+    WITH_TEST_AUTO_SCHEDULE "Build autoscheduler tests" AUTO
+    DEPENDS WITH_AUTOSCHEDULERS AND _Halide_has_jit
+)
 if (WITH_TEST_AUTO_SCHEDULE)
     add_subdirectory(autoschedulers)
 endif ()
 
-Halide_feature(WITH_TEST_CORRECTNESS "Build correctness tests" ON)
+Halide_feature(WITH_TEST_CORRECTNESS "Build correctness tests" AUTO DEPENDS _Halide_has_jit)
 if (WITH_TEST_CORRECTNESS)
     add_subdirectory(correctness)
 endif ()
 
-Halide_feature(WITH_TEST_WARNING "Build warning tests" ON)
+Halide_feature(WITH_TEST_WARNING "Build warning tests" AUTO DEPENDS _Halide_has_jit)
 if (WITH_TEST_WARNING)
     add_subdirectory(warning)
 endif ()
 
-Halide_feature(WITH_TEST_PERFORMANCE "Build performance tests" ON)
+Halide_feature(WITH_TEST_PERFORMANCE "Build performance tests" AUTO DEPENDS _Halide_has_jit)
 if (WITH_TEST_PERFORMANCE)
     add_subdirectory(performance)
 endif ()
@@ -169,19 +110,19 @@ endif ()
 # some platform specific ifdefs for attributes and types that are causing compile
 # errors.
 #
-Halide_feature(WITH_TEST_RUNTIME "Build runtime tests" AUTO DEPENDS NOT MSVC)
+Halide_feature(WITH_TEST_RUNTIME "Build runtime tests" AUTO DEPENDS NOT MSVC AND _Halide_has_jit)
 if (WITH_TEST_RUNTIME)
     add_subdirectory(runtime)
 endif ()
 
 # FIXME: failing_with_issue is dead code :)
 
-Halide_feature(WITH_TEST_FUZZ "Build fuzz tests" ON)
+Halide_feature(WITH_TEST_FUZZ "Build fuzz tests" AUTO DEPENDS _Halide_has_jit)
 if (WITH_TEST_FUZZ)
     add_subdirectory(fuzz)
 endif ()
 
-Halide_feature(WITH_TEST_DEBUGGER "Build debugger-integration tests" ON)
+Halide_feature(WITH_TEST_DEBUGGER "Build debugger-integration tests" AUTO DEPENDS _Halide_has_jit)
 if (WITH_TEST_DEBUGGER)
     add_subdirectory(debugger)
 endif ()

@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(
@@ -55,41 +56,21 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/gray.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME bilateral_grid_process COMMAND bilateral_grid_process ${IMAGE} out.png 0.1)
-    set_tests_properties(
-        bilateral_grid_process
-        PROPERTIES
-        LABELS "bilateral_grid;gpu"
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-    if (COMMAND halide_register_gpu_test)
-        halide_register_gpu_test(
-            NAME bilateral_grid_process
-            TARGET bilateral_grid_process
-            ARGS "${IMAGE}" out.png 0.1
-            USE_WORK_DIR
-        )
-    endif ()
-endif ()
+add_app_test(
+    NAME bilateral_grid_process
+    COMMAND bilateral_grid_process @IMAGE_GRAY@ out.png 0.1
+    LABELS bilateral_grid gpu
+)
 
 # RunGen-based benchmark. Run every app benchmark at once with
 # `ctest -L benchmark_apps`.
 add_executable(bilateral_grid_rungen ${bilateral_grid_registration})
 target_link_libraries(bilateral_grid_rungen PRIVATE Halide::RunGenMain bilateral_grid_pipeline)
-add_test(
+add_app_test(
     NAME bilateral_grid_benchmark
     COMMAND bilateral_grid_rungen --benchmarks=all --estimate_all --parsable_output
+    LABELS bilateral_grid benchmark_apps gpu
+    USE_EXIT_CODE_ONLY
 )
-set_tests_properties(bilateral_grid_benchmark PROPERTIES LABELS "bilateral_grid;benchmark_apps;gpu")
-if (COMMAND halide_register_gpu_test)
-    halide_register_gpu_test(
-        NAME bilateral_grid_benchmark
-        TARGET bilateral_grid_rungen
-        ARGS --benchmarks=all --estimate_all --parsable_output
-    )
-endif ()
 
 add_custom_target(bilateral_grid DEPENDS bilateral_grid_process bilateral_grid_rungen)

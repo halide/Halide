@@ -1,18 +1,3 @@
-cmake_minimum_required(VERSION 3.28)
-project(Halide_generator_tests)
-
-# These tests can also be built as a standalone project against an installed
-# Halide, which is how they are cross-compiled (see "Cross compiling" in
-# doc/HalideCMakePackage.md).
-if (PROJECT_IS_TOP_LEVEL)
-    enable_testing()
-    find_package(Halide REQUIRED)
-    cmake_path(SET Halide_SOURCE_DIR NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-    list(APPEND CMAKE_MODULE_PATH "${Halide_SOURCE_DIR}/cmake")
-    include(HalideTestHelpers)
-    option(WITH_AUTOSCHEDULERS "Build tests that use the Halide autoschedulers" ON)
-endif ()
-
 ##
 # Convenience methods for defining test cases in this directory.
 ##
@@ -83,10 +68,7 @@ function(add_wasm_executable TARGET)
         list(APPEND SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${S}")
     endforeach ()
 
-    set(INCLUDES)
-    foreach (I IN LISTS args_INCLUDES)
-        list(APPEND INCLUDES "-I${I}")
-    endforeach ()
+    set(INCLUDES "$<LIST:TRANSFORM,$<LIST:REMOVE_EMPTY,${args_INCLUDES}>,PREPEND,-I>")
 
     set(DEPS)
     foreach (D IN LISTS args_DEPS)
@@ -346,7 +328,7 @@ function(_add_halide_aot_tests NAME)
             OPTIONS "${OPTIONS}"
             INCLUDES
             ${args_INCLUDES}
-            "$<JOIN:$<TARGET_PROPERTY:Halide::Runtime,INTERFACE_INCLUDE_DIRECTORIES>,$<SEMICOLON>-I>"
+            $<TARGET_PROPERTY:Halide::Runtime,INTERFACE_INCLUDE_DIRECTORIES>
             "${Halide_SOURCE_DIR}/test/common"
             "${Halide_SOURCE_DIR}/tools"
             "${CMAKE_CURRENT_BINARY_DIR}"

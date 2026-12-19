@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(max_filter.generator SOURCES max_filter_generator.cpp)
@@ -39,22 +40,8 @@ target_link_libraries(
 add_custom_target(max_filter DEPENDS max_filter_filter)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgba.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME max_filter_filter COMMAND max_filter_filter ${IMAGE} out.png)
-    set_tests_properties(
-        max_filter_filter
-        PROPERTIES
-        LABELS "max_filter;gpu"
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-    if (COMMAND halide_register_gpu_test)
-        halide_register_gpu_test(
-            NAME max_filter_filter
-            TARGET max_filter_filter
-            ARGS "${IMAGE}" out.png
-            USE_WORK_DIR
-        )
-    endif ()
-endif ()
+add_app_test(
+    NAME max_filter_filter
+    COMMAND max_filter_filter @IMAGE_RGBA@ out.png
+    LABELS max_filter gpu
+)
