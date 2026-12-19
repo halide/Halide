@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(
@@ -46,14 +47,8 @@ target_link_libraries(
 add_custom_target(compositing DEPENDS compositing_process)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgba.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME compositing_process COMMAND compositing_process ${IMAGE} out.png)
-    set_tests_properties(
-        compositing_process
-        PROPERTIES
-        LABELS compositing
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_app_test(
+    NAME compositing_process
+    COMMAND compositing_process @IMAGE_RGBA@ out.png
+    LABELS compositing gpu
+)

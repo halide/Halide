@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(stencil_chain.generator SOURCES stencil_chain_generator.cpp)
@@ -41,25 +42,20 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME stencil_chain_process COMMAND stencil_chain_process ${IMAGE} out.png)
-    set_tests_properties(
-        stencil_chain_process
-        PROPERTIES
-        LABELS stencil_chain
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_app_test(
+    NAME stencil_chain_process
+    COMMAND stencil_chain_process @IMAGE_RGB@ out.png
+    LABELS stencil_chain gpu
+)
 
 # RunGen-based benchmark. Run every app benchmark at once with
 # `ctest -L benchmark_apps`.
 add_executable(stencil_chain_rungen ${stencil_chain_registration})
 target_link_libraries(stencil_chain_rungen PRIVATE Halide::RunGenMain stencil_chain_pipeline)
 add_custom_target(stencil_chain DEPENDS stencil_chain_process stencil_chain_rungen)
-add_test(
+add_app_test(
     NAME stencil_chain_benchmark
     COMMAND stencil_chain_rungen --benchmarks=all --estimate_all --parsable_output
+    LABELS stencil_chain benchmark_apps gpu
+    USE_EXIT_CODE_ONLY
 )
-set_tests_properties(stencil_chain_benchmark PROPERTIES LABELS "stencil_chain;benchmark_apps")

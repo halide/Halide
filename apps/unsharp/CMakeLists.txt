@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(unsharp.generator SOURCES unsharp_generator.cpp)
@@ -35,14 +36,4 @@ target_link_libraries(unsharp_filter PRIVATE Halide::ImageIO unsharp_pipeline un
 add_custom_target(unsharp DEPENDS unsharp_filter)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgba.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME unsharp_filter COMMAND unsharp_filter ${IMAGE} out.png)
-    set_tests_properties(
-        unsharp_filter
-        PROPERTIES
-        LABELS unsharp
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_app_test(NAME unsharp_filter COMMAND unsharp_filter @IMAGE_RGBA@ out.png LABELS unsharp gpu)

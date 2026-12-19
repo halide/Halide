@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
+include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(
@@ -45,11 +46,8 @@ target_link_libraries(
 add_custom_target(depthwise_separable_conv DEPENDS depthwise_separable_conv_process)
 
 # Test that the app actually works!
-add_test(NAME depthwise_separable_conv_process COMMAND depthwise_separable_conv_process)
-set_tests_properties(
-    depthwise_separable_conv_process
-    PROPERTIES
-    LABELS depthwise_separable_conv
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
+add_app_test(
+    NAME depthwise_separable_conv_process
+    COMMAND depthwise_separable_conv_process
+    LABELS depthwise_separable_conv gpu
 )
