@@ -55,7 +55,7 @@ if (Halide_TARGET MATCHES "metal")
 else ()
     add_test(
         NAME lens_blur_filter
-        COMMAND lens_blur_filter images/rgb_small.png 32 13 0.5 32 out.png
+        COMMAND lens_blur_filter images/rgb_small.png 32 13 0.5 32 out-lens-blur.png
     )
 endif ()
 

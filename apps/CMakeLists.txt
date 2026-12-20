@@ -70,12 +70,13 @@ endfunction()
 # Mea culpa: wrap CMake's built-in add_test() so individual app CMakeLists.txt
 # files stay self-contained, nothing-up-my-sleeves examples with bare add_test()
 # calls (referencing relative paths like `images/rgb.png`), while top-level
-# apps/ centrally stages referenced `apps/images/*` files into each app's build
-# directory and applies Halide CI's test conventions (labels, Success!/[SKIP]
-# regexes, missing-image guards, and Halide_GPUTests bundle registration). Apps
-# that need custom test properties (e.g. ENVIRONMENT, FIXTURES, or a custom
-# PASS_REGULAR_EXPRESSION) can still call set_tests_properties() after
-# add_test() to override the defaults set here.
+# apps/ centrally stages referenced `apps/images/*` files once into the build
+# root, defaults test WORKING_DIRECTORY there, and applies Halide CI's test
+# conventions (labels, Success!/[SKIP] regexes, missing-image guards, and
+# Halide_GPUTests bundle registration). Apps that need custom test properties
+# (e.g. WORKING_DIRECTORY, ENVIRONMENT, FIXTURES, or a custom
+# PASS_REGULAR_EXPRESSION) can still pass WORKING_DIRECTORY to add_test() or
+# call set_tests_properties() afterward to override the defaults set here.
 function(add_test)
     cmake_parse_arguments(
         ARG
@@ -90,8 +91,8 @@ function(add_test)
         return()
     endif ()
 
-    cmake_path(SET _images_dir NORMALIZE "${CMAKE_SOURCE_DIR}/images")
-    set(_uses_image FALSE)
+    cmake_path(SET _images_dir NORMALIZE "${Halide_apps_SOURCE_DIR}/images")
+    cmake_path(SET _staged_images_dir NORMALIZE "${Halide_apps_BINARY_DIR}/images")
     set(_bundle_args "")
     list(LENGTH ARG_COMMAND _cmd_len)
     if (_cmd_len GREATER 1)
@@ -107,13 +108,10 @@ function(add_test)
             if (NOT EXISTS "${_src_image}")
                 return()
             endif ()
-            file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/images")
-            file(COPY_FILE
-                "${_src_image}"
-                "${CMAKE_CURRENT_BINARY_DIR}/images/${_img_name}"
-                ONLY_IF_DIFFERENT
-            )
-            set(_uses_image TRUE)
+            if (NOT _images_dir STREQUAL _staged_images_dir)
+                file(MAKE_DIRECTORY "${_staged_images_dir}")
+                file(CREATE_LINK "${_src_image}" "${_staged_images_dir}/${_img_name}" COPY_ON_ERROR)
+            endif ()
             list(APPEND _bundle_args "${_src_image}")
         else ()
             list(APPEND _bundle_args "${_token}")
@@ -139,6 +137,10 @@ function(add_test)
         SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     )
 
+    if (NOT ARG_WORKING_DIRECTORY)
+        set_tests_properties("${ARG_NAME}" PROPERTIES WORKING_DIRECTORY "${Halide_apps_BINARY_DIR}")
+    endif ()
+
     if (_is_rungen_benchmark)
         set_tests_properties(
             "${ARG_NAME}"
@@ -154,17 +156,7 @@ function(add_test)
 
     if (_Halide_current_app_is_gpu AND COMMAND halide_register_gpu_test)
         list(GET ARG_COMMAND 0 _target)
-
-        set(_workdir_opt "")
-        if (_uses_image)
-            set(_workdir_opt USE_WORK_DIR)
-        endif ()
-
-        halide_register_gpu_test(
-            NAME "${ARG_NAME}"
-            TARGET "${_target}"
-            ARGS ${_bundle_args} ${_workdir_opt}
-        )
+        halide_register_gpu_test(NAME "${ARG_NAME}" TARGET "${_target}" ARGS ${_bundle_args})
     endif ()
 endfunction()
 

@@ -41,7 +41,10 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_test(NAME stencil_chain_process COMMAND stencil_chain_process images/rgb.png out.png)
+add_test(
+    NAME stencil_chain_process
+    COMMAND stencil_chain_process images/rgb.png out-stencil-chain.png
+)
 
 # RunGen-based benchmark. Run every app benchmark at once with
 # `ctest -L benchmark_apps`.

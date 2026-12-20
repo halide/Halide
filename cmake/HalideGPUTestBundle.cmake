@@ -27,15 +27,12 @@ endfunction()
 #   ARGS <arg>...              Optional arguments passed to the executable.
 #                              Existing source-tree files (e.g. apps/images/*)
 #                              are staged into `<bundle>/images/` and rewritten
-#                              to `${CMAKE_CURRENT_LIST_DIR}/images/<name>`.
+#                              to `images/<name>`.
 #   AMBIENT_JIT_TARGET         Rewrite `HL_TARGET`/`HL_JIT_TARGET` entries in
 #                              the test's ENVIRONMENT to honor ambient runner
 #                              environment overrides at CTest execution time.
-#   USE_WORK_DIR               Give the test its own writable working directory
-#                              under `<bundle>/work/<name>` (for apps that
-#                              write relative output files such as `out.png`).
 function(halide_register_gpu_test)
-    set(options AMBIENT_JIT_TARGET USE_WORK_DIR)
+    set(options AMBIENT_JIT_TARGET)
     set(oneValueArgs NAME TARGET)
     set(multiValueArgs ARGS)
     cmake_parse_arguments(ARG "${options}" "${oneValueArgs}" "${multiValueArgs}" ${ARGN})
@@ -92,22 +89,11 @@ function(halide_register_gpu_test)
                 set_property(GLOBAL APPEND PROPERTY _Halide_gpu_bundle_data_files "${_norm_arg}")
                 list(APPEND _staged_data "${_norm_arg}")
             endif ()
-            list(APPEND _rewritten_args "@BUNDLE_ROOT@/images/${_data_name}")
+            list(APPEND _rewritten_args "images/${_data_name}")
         else ()
             list(APPEND _rewritten_args "${_arg}")
         endif ()
     endforeach ()
-
-    if (ARG_USE_WORK_DIR)
-        set(_keep_file "${CMAKE_BINARY_DIR}/Halide_GPUTests/work/${ARG_NAME}/.keep")
-        file(WRITE "${_keep_file}" "")
-        install(
-            FILES "${_keep_file}"
-            DESTINATION "work/${ARG_NAME}"
-            COMPONENT Halide_GPUTests
-            EXCLUDE_FROM_ALL
-        )
-    endif ()
 
     set_property(GLOBAL APPEND PROPERTY _Halide_gpu_bundle_tests "${ARG_NAME}")
     set_property(GLOBAL PROPERTY "_Halide_gpu_bundle_target_${ARG_NAME}" "${ARG_TARGET}")
@@ -116,7 +102,6 @@ function(halide_register_gpu_test)
     set_property(GLOBAL PROPERTY
         "_Halide_gpu_bundle_ambient_${ARG_NAME}" "${ARG_AMBIENT_JIT_TARGET}"
     )
-    set_property(GLOBAL PROPERTY "_Halide_gpu_bundle_workdir_${ARG_NAME}" "${ARG_USE_WORK_DIR}")
 
     get_property(_finalizer_registered GLOBAL PROPERTY _Halide_gpu_bundle_finalizer_registered)
     if (NOT _finalizer_registered)
@@ -154,22 +139,11 @@ function(_Halide_finalize_gpu_test_bundle)
         get_property(_test_dir GLOBAL PROPERTY "_Halide_gpu_bundle_dir_${_name}")
         get_property(_args GLOBAL PROPERTY "_Halide_gpu_bundle_args_${_name}")
         get_property(_ambient GLOBAL PROPERTY "_Halide_gpu_bundle_ambient_${_name}")
-        get_property(_use_workdir GLOBAL PROPERTY "_Halide_gpu_bundle_workdir_${_name}")
 
-        if (_use_workdir)
-            set(_rel_root "../../")
-        else ()
-            set(_rel_root "")
-        endif ()
-
-        set(_cmd_line "add_test(\"${_name}\" \"${_rel_root}bin/$<TARGET_FILE_NAME:${_target}>\"")
+        set(_cmd_line "add_test(\"${_name}\" \"bin/$<TARGET_FILE_NAME:${_target}>\"")
         foreach (_arg IN LISTS _args)
-            if (_arg MATCHES "^@BUNDLE_ROOT@/(.*)$")
-                string(APPEND _cmd_line " \"${_rel_root}${CMAKE_MATCH_1}\"")
-            else ()
-                _Halide_gpu_bundle_quote(_qarg "${_arg}")
-                string(APPEND _cmd_line " ${_qarg}")
-            endif ()
+            _Halide_gpu_bundle_quote(_qarg "${_arg}")
+            string(APPEND _cmd_line " ${_qarg}")
         endforeach ()
         string(APPEND _cmd_line ")\n")
         string(APPEND _lines "${_cmd_line}")
@@ -234,10 +208,6 @@ function(_Halide_finalize_gpu_test_bundle)
                 _Halide_gpu_bundle_quote(_qmod "${_filtered_env_mod}")
                 string(APPEND _props " ENVIRONMENT_MODIFICATION ${_qmod}")
             endif ()
-        endif ()
-
-        if (_use_workdir)
-            string(APPEND _props " WORKING_DIRECTORY \"work/${_name}\"")
         endif ()
 
         if (_props)
