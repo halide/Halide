@@ -55,9 +55,6 @@ endif ()
 # header-only/interface targets. This never touches a compiled binary.
 ##
 
-include(CMakeFindDependencyMacro)
-find_dependency(Threads)
-
 set(Halide_HOST_TARGET @Halide_HOST_TARGET@)
 # Stash the sibling HalideAutoschedulers package location so add_halide_library()
 # can lazily load autoscheduler plugins even when Halide was located via Halide_DIR.
@@ -104,6 +101,8 @@ endif ()
 # via the `JIT` or `Python` components, since the point of this package is to
 # be usable without ever touching a platform-specific binary.
 ##
+
+include(CMakeFindDependencyMacro)
 
 if (Halide_comp_JIT OR Halide_comp_Python OR NOT CMAKE_CROSSCOMPILING)
     set(Halide_compiler_components "")
