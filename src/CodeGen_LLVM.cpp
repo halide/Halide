@@ -2928,9 +2928,10 @@ void CodeGen_LLVM::codegen_predicated_store(const Store *op) {
 
 llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::string &name, const Expr &base,
                                                const Buffer<> &image, const Parameter &param, const ModulusRemainder &alignment,
-                                               bool is_streaming, llvm::Value *vpred, bool slice_to_native, llvm::Value *stride) {
-    debug(4) << "Vectorize predicated dense vector load:\n\t"
-             << "(" << type << ")" << name << "[ramp(base, 1, " << type.lanes() << ")]\n";
+                                               bool is_streaming, llvm::Value *vpred, bool slice_to_native, const Expr &stride) {
+    const Expr step = stride.defined() ? cast(base.type(), stride) : make_one(base.type());
+    debug(4) << "Vectorize predicated vector load:\n\t"
+             << "(" << type << ")" << name << "[ramp(base, " << step << ", " << type.lanes() << ")]\n";
     int align_bytes = type.bytes();  // The size of a single element
 
     int native_bits = native_vector_bits();
@@ -2968,12 +2969,17 @@ llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::stri
     if (slice_to_native && is_streaming) {
         native_lanes = std::max(native_lanes, minimum_streaming_vector_bits / type.bits());
     }
+    // Halide ramps count elements, but VP strided loads count bytes.
+    Value *byte_stride = nullptr;
+    if (stride.defined()) {
+        byte_stride = codegen(cast(Int(get_target().bits), stride) * type.bytes());
+        align_bytes = type.bytes();
+    }
     vector<Value *> slices;
     for (int i = 0; i < load_lanes; i += native_lanes) {
         int slice_lanes = std::min(native_lanes, load_lanes - i);
-        Expr slice_base = simplify(base + i);
-        Expr slice_stride = make_one(slice_base.type());
-        Expr slice_index = slice_lanes == 1 ? slice_base : Ramp::make(slice_base, slice_stride, slice_lanes);
+        Expr slice_base = simplify(base + i * step);
+        Expr slice_index = slice_lanes == 1 ? slice_base : Ramp::make(slice_base, step, slice_lanes);
         llvm::Type *slice_type = get_vector_type(llvm_type_of(type.element_of()), slice_lanes);
         Value *vec_ptr = codegen_buffer_pointer(name, type.element_of(), slice_base);
 
@@ -2986,13 +2992,10 @@ llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::stri
         // level. Assume that if stride is passed, this is not dense, though
         // LLVM should codegen the same thing for a constant 1 strided load as
         // for a non-strided load.
-        if (stride) {
-            if (get_target().bits == 64 && !stride->getType()->isIntegerTy(64)) {
-                stride = builder->CreateIntCast(stride, i64_t, true);
-            }
+        if (byte_stride) {
             if (try_vector_predication_intrinsic("llvm.experimental.vp.strided.load", VPResultType(slice_type, 0),
                                                  slice_lanes, vp_slice_mask,
-                                                 {VPArg(vec_ptr, 1, align_bytes), VPArg(stride, 2)})) {
+                                                 {VPArg(vec_ptr, 1, align_bytes), VPArg(byte_stride, 2)})) {
                 load_inst = dyn_cast<Instruction>(value);
             } else {
                 internal_error << "Vector predicated strided load should not be requested if not supported.\n";
@@ -3006,7 +3009,10 @@ llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::stri
                     if (!slice_mask->getType()->isVectorTy()) {
                         slice_mask = create_broadcast(slice_mask, 1);
                     }
-                    load_inst = builder->CreateMaskedLoad(slice_type, vec_ptr, llvm::Align(align_bytes), slice_mask);
+                    // Halide defines inactive lanes as zero. LLVM's default
+                    // passthrough leaves those lanes unspecified.
+                    load_inst = builder->CreateMaskedLoad(slice_type, vec_ptr, llvm::Align(align_bytes),
+                                                          slice_mask, Constant::getNullValue(slice_type));
                 } else {
                     load_inst = builder->CreateAlignedLoad(slice_type, vec_ptr, llvm::Align(align_bytes));
                 }
@@ -3016,7 +3022,13 @@ llvm::Value *CodeGen_LLVM::codegen_vector_load(const Type &type, const std::stri
         if (is_streaming) {
             add_streaming_metadata(load_inst);
         }
-        slices.push_back(load_inst);
+        // VP loads have no passthrough operand and produce poison on
+        // inactive lanes. Materialize the same zeros as llvm.masked.load.
+        if (use_llvm_vp_intrinsics && slice_mask) {
+            slices.push_back(builder->CreateSelect(slice_mask, load_inst, Constant::getNullValue(slice_type)));
+        } else {
+            slices.push_back(load_inst);
+        }
     }
     value = concat_vectors(slices);
     return value;
@@ -3027,7 +3039,7 @@ Value *CodeGen_LLVM::codegen_dense_vector_load(const Load *load, Value *vpred, b
     internal_assert(ramp && is_const_one(ramp->stride)) << "Should be dense vector load\n";
 
     return codegen_vector_load(load->type, load->name, ramp->base, load->image, load->param,
-                               load->alignment, load->is_streaming, vpred, slice_to_native, nullptr);
+                               load->alignment, load->is_streaming, vpred, slice_to_native);
 }
 
 void CodeGen_LLVM::codegen_predicated_load(const Load *op) {
@@ -3042,9 +3054,8 @@ void CodeGen_LLVM::codegen_predicated_load(const Load *op) {
         value = codegen_dense_vector_load(op, vpred);
     } else if (use_llvm_vp_intrinsics && stride) {  // Case only handled by vector predication, otherwise must scalarize.
         Value *vpred = codegen(op->predicate);
-        Value *llvm_stride = codegen(stride);  // Not 1 (dense) as that was caught above.
         value = codegen_vector_load(op->type, op->name, ramp->base, op->image, op->param,
-                                    op->alignment, op->is_streaming, vpred, true, llvm_stride);
+                                    op->alignment, op->is_streaming, vpred, true, ramp->stride);
     } else if (ramp && stride && stride->value == -1) {
         debug(4) << "Predicated dense vector load with stride -1\n\t" << Expr(op) << "\n";
 

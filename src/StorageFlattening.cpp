@@ -12,6 +12,7 @@
 #include "Simplify.h"
 #include "Substitute.h"
 
+#include <cmath>
 #include <optional>
 #include <sstream>
 
@@ -343,6 +344,77 @@ public:
             Expr idx = mutate(flatten_args(op->name, op->args, Buffer<>(), output_buf));
             return Store::make(op->name, value, idx, output_buf, predicate, ModulusRemainder(), in_streaming_store);
         }
+    }
+
+    static void collect_bounds(const Expr &outside, vector<Expr> &bounds) {
+        if (const Or *o = outside.as<Or>()) {
+            collect_bounds(o->a, bounds);
+            collect_bounds(o->b, bounds);
+        } else {
+            // Keep both lower and upper bounds in terms of LT, which the
+            // simplifier can use directly as positive or negative facts.
+            bounds.push_back(outside.as<LE>() ? simplify(!outside) : !outside);
+        }
+    }
+
+    Expr visit(const Select *op) override {
+        // Keep constant_exterior's clamps through bounds inference. Once
+        // storage is fixed, a predicated read can return zero outside the
+        // domain and use the original coordinates on the active lanes.
+        const bool zero_true = is_const_zero(op->true_value);
+        const Expr &exterior = zero_true ? op->true_value : op->false_value;
+        const Expr &interior = zero_true ? op->false_value : op->true_value;
+        const Call *hint = interior.as<Call>();
+        if (!hint || !hint->is_intrinsic(Call::likely) || !is_const_zero(exterior) ||
+            std::signbit(as_const_float(exterior).value_or(0.0))) {
+            return IRMutator::visit(op);
+        }
+        const Call *read = hint->args[0].as<Call>();
+        if (!read || (read->call_type != Call::Image && read->call_type != Call::Halide) ||
+            !is_const_one(read->predicate) || !is_pure(op->condition)) {
+            return IRMutator::visit(op);
+        }
+
+        vector<Expr> bounds;
+        collect_bounds(zero_true ? op->condition : !op->condition, bounds);
+        vector<Expr> args = read->args;
+        bool changed = false;
+        for (Expr &arg : args) {
+            // Match clamp(likely(x), min, end - 1), possibly with one
+            // redundant bound already simplified away.
+            const Max *lower = arg.as<Max>();
+            const Expr &inner = lower ? lower->a : arg;
+            const Min *upper = inner.as<Min>();
+            const Call *coord = (upper ? upper->a : inner).as<Call>();
+            if ((!lower && !upper) || !coord || !coord->is_intrinsic(Call::likely) ||
+                arg.type() != Int(32) || !is_pure(arg)) {
+                continue;
+            }
+            const Expr &x = coord->args[0];
+            if (lower && !is_const_zero(simplify(x < lower->b, {}, {}, bounds))) {
+                continue;
+            }
+            if (upper) {
+                const Add *end_minus_one = upper->b.as<Add>();
+                if (end_minus_one && is_const(end_minus_one->b, -1)) {
+                    if (!is_const_one(simplify(x < end_minus_one->a, {}, {}, bounds))) {
+                        continue;
+                    }
+                } else if (!is_const_zero(simplify(upper->b < x, {}, {}, bounds))) {
+                    continue;
+                }
+            }
+            arg = x;
+            changed = true;
+        }
+        if (changed) {
+            Expr active = const_true();
+            for (const Expr &bound : bounds) {
+                active = active && likely(bound);
+            }
+            return mutate(read->with(args, active));
+        }
+        return IRMutator::visit(op);
     }
 
     Expr visit(const Call *op) override {
