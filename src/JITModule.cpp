@@ -1194,6 +1194,10 @@ JITModule &make_module(llvm::Module *for_module, Target target,
         }
         module->setModuleIdentifier(module_name);
 
+        if (one_gpu.has_feature(Target::TSAN)) {
+            CodeGen_LLVM::instrument_module_for_tsan(*module);
+        }
+
         std::set<std::string> halide_exports_unique;
 
         // Enumerate the functions.
