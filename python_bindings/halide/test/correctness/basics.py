@@ -763,6 +763,8 @@ def test_hoist_invariants_funcs():
     h[x] += p[r]
     with assert_throws(hl.HalideError, "no term of the update calls"):
         h.update().hoist_invariants([q])
+
+
 if __name__ == "__main__":
     test_float32_param_rounding()
     test_extern_scalar_param()
