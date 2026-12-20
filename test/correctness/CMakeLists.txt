@@ -201,6 +201,7 @@ tests(
     generator_cache.cpp
     generator_internal.cpp
     gpu_async_copy_errors.cpp
+    gpu_global_vector_load_codegen.cpp
     gpu_lanes_reduction_codegen.cpp
     gpu_shared_vector_codegen.cpp
     gpu_thread_extent_under_outer_split.cpp
@@ -629,6 +630,7 @@ tests(
     gpu_texture.cpp
     gpu_thread_barrier.cpp
     gpu_transpose.cpp
+    gpu_vector_load_of_crop.cpp
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
     gpu_vectorized_shared_memory.cpp
