@@ -2098,8 +2098,8 @@ Stage &Stage::vectorize(const VarOrRVar &var) {
     return *this;
 }
 
-Stage &Stage::vectorize(const VarOrRVar &var, VectorizeIn where) {
-    set_dim_type(var, where == VectorizeIn::SWAR ? ForType::VectorizedSWAR : ForType::Vectorized);
+Stage &Stage::vectorize(const VarOrRVar &var, Vector where) {
+    set_dim_type(var, where == Vector::SWAR ? ForType::VectorizedSWAR : ForType::Vectorized);
     return *this;
 }
 
@@ -2133,7 +2133,7 @@ Stage &Stage::vectorize(const VarOrRVar &var, const Expr &factor, TailStrategy t
     return *this;
 }
 
-Stage &Stage::vectorize(const VarOrRVar &var, const Expr &factor, VectorizeIn where, TailStrategy tail) {
+Stage &Stage::vectorize(const VarOrRVar &var, const Expr &factor, Vector where, TailStrategy tail) {
     if (var.is_rvar) {
         RVar tmp;
         split(var.rvar, var.rvar, tmp, factor, tail);
@@ -3099,13 +3099,13 @@ Func &Func::vectorize(const VarOrRVar &var, const Expr &factor, TailStrategy tai
     return *this;
 }
 
-Func &Func::vectorize(const VarOrRVar &var, VectorizeIn where) {
+Func &Func::vectorize(const VarOrRVar &var, Vector where) {
     invalidate_cache();
     Stage(func, func.definition(), 0).vectorize(var, where);
     return *this;
 }
 
-Func &Func::vectorize(const VarOrRVar &var, const Expr &factor, VectorizeIn where, TailStrategy tail) {
+Func &Func::vectorize(const VarOrRVar &var, const Expr &factor, Vector where, TailStrategy tail) {
     invalidate_cache();
     Stage(func, func.definition(), 0).vectorize(var, factor, where, tail);
     return *this;

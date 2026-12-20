@@ -180,8 +180,8 @@ std::ostream &operator<<(std::ostream &out, const MemoryType &t) {
     case MemoryType::Tile:
         out << "Tile";
         break;
-    case MemoryType::GPR:
-        out << "GPR";
+    case MemoryType::Scalar:
+        out << "Scalar";
         break;
     }
     return out;

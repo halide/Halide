@@ -3,7 +3,7 @@
 
 /** \file
  * Defines the lowering pass that moves the vectors of a loop vectorized
- * with VectorizeIn::SWAR into general-purpose integer registers.
+ * with Vector::SWAR into general-purpose integer registers.
  */
 
 #include "Expr.h"
@@ -17,7 +17,7 @@ struct Target;
 namespace Internal {
 
 /** Take the vectorized body of a loop scheduled with
- * VectorizeIn::SWAR (the output of vectorizing the loop named
+ * Vector::SWAR (the output of vectorizing the loop named
  * loop_name), and rewrite all of its vector values as unsigned integer
  * scalars that hold the lanes packed together ("SIMD within a
  * register"). Lane i of a vector of b-bit lanes occupies bits [b * i, b

@@ -213,7 +213,7 @@ protected:
         if (a == alloc) {
             if (const Ramp *r = index.as<Ramp>()) {
                 // Keep dense vector accesses (e.g. by words of packed lanes
-                // of a VectorizeIn::SWAR loop) recognizable as ramps.
+                // of a Vector::SWAR loop) recognizable as ramps.
                 return Ramp::make(r->base * lanes + var, r->stride * lanes, r->lanes);
             }
             return index * lanes + var;
@@ -876,12 +876,12 @@ protected:
         if (is_vectorized(op->for_type)) {
             const bool swar = op->for_type == ForType::VectorizedSWAR;
             internal_assert(in_swar_loop || !swar)
-                << "Loop " << op->name << " vectorized with VectorizeIn::SWAR should have been "
+                << "Loop " << op->name << " vectorized with Vector::SWAR should have been "
                 << "lowered before the enclosing SIMD loop " << vectorized_vars.front().name << "\n";
             user_assert(swar || !in_swar_loop)
-                << "Loop " << op->name << " is vectorized with VectorizeIn::SIMD, but it is "
+                << "Loop " << op->name << " is vectorized with Vector::SIMD, but it is "
                 << "nested inside loop " << vectorized_vars.front().name << ", which is "
-                << "vectorized with VectorizeIn::SWAR. A SIMD-vectorized loop can't "
+                << "vectorized with Vector::SWAR. A SIMD-vectorized loop can't "
                 << "be nested inside a SWAR-vectorized one. (The reverse "
                 << "is allowed: each SIMD lane then holds a word of packed lanes.)\n";
             Expr extent = simplify((max - min) + 1);
@@ -1453,7 +1453,7 @@ protected:
         }
     }
 
-    // Whether the outermost vectorized loop is vectorized with VectorizeIn::SWAR.
+    // Whether the outermost vectorized loop is vectorized with Vector::SWAR.
     const bool in_swar_loop;
 
     const Target &target;
@@ -1651,7 +1651,7 @@ protected:
     // host, if any.
     const For *device_loop = nullptr;
 
-    // Only vectorize loops vectorized with VectorizeIn::SWAR, leaving SIMD
+    // Only vectorize loops vectorized with Vector::SWAR, leaving SIMD
     // loops (but not the SWAR loops within them) to an enclosing pass.
     const bool only_swar;
 
@@ -1677,9 +1677,9 @@ protected:
             const bool swar = for_loop->for_type == ForType::VectorizedSWAR;
             if (swar && device_loop) {
                 user_error << "Loop " << for_loop->name
-                           << " is vectorized with VectorizeIn::SWAR, but it runs on device API "
+                           << " is vectorized with Vector::SWAR, but it runs on device API "
                            << device_loop->device_api << " (inside loop " << device_loop->name
-                           << "). VectorizeIn::SWAR is only supported for code that runs on the host CPU.\n";
+                           << "). Vector::SWAR is only supported for code that runs on the host CPU.\n";
             }
 
             Stmt body = for_loop->body;

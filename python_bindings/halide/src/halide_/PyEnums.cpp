@@ -62,7 +62,7 @@ void define_enums(py::module_ &m) {
         .value("VTCM", MemoryType::VTCM)
         .value("Tile", MemoryType::Tile)
         .value("GPUSharedAsync", MemoryType::GPUSharedAsync)
-        .value("GPR", MemoryType::GPR)
+        .value("Scalar", MemoryType::Scalar)
         // Deprecated alias for Tile.
         .value("AMXTile", MemoryType::Tile);
 
@@ -96,9 +96,9 @@ void define_enums(py::module_ &m) {
         .value("RoundUpAndBlend", TailStrategy::RoundUpAndBlend)
         .value("Auto", TailStrategy::Auto);
 
-    py::enum_<VectorizeIn>(m, "VectorizeIn")
-        .value("SIMD", VectorizeIn::SIMD)
-        .value("SWAR", VectorizeIn::SWAR);
+    py::enum_<Vector>(m, "Vector")
+        .value("SIMD", Vector::SIMD)
+        .value("SWAR", Vector::SWAR);
 
     // Predicate is deprecated in C++ (identical to GuardWithIf), but the
     // Python binding is kept for one release for backwards compatibility.
