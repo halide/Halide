@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(
@@ -46,10 +45,11 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_app_test(
+add_test(
     NAME camera_pipe_process
-    COMMAND camera_pipe_process @IMAGE_BAYER_RAW@ 3700 2.0 50 1.0 out.png
-    LABELS camera_pipe gpu
+    COMMAND
+        camera_pipe_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/bayer_raw.png" 3700 2.0 50 1.0
+        out.png
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -59,9 +59,7 @@ target_link_libraries(camera_pipe_rungen PRIVATE Halide::RunGenMain camera_pipe_
 
 add_custom_target(camera_pipe DEPENDS camera_pipe_process camera_pipe_rungen)
 
-add_app_test(
+add_test(
     NAME camera_pipe_benchmark
     COMMAND camera_pipe_rungen --benchmarks=all --estimate_all --parsable_output
-    LABELS camera_pipe benchmark_apps gpu
-    USE_EXIT_CODE_ONLY
 )

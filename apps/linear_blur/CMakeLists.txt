@@ -57,14 +57,8 @@ target_link_libraries(linear_blur_process PRIVATE Halide::ImageIO linear_blur_pi
 add_custom_target(linear_blur DEPENDS linear_blur_process)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME linear_blur_test COMMAND linear_blur_process 1 ${IMAGE} out.png)
-    set_tests_properties(
-        linear_blur_test
-        PROPERTIES
-        LABELS linear_blur
-        PASS_REGULAR_EXPRESSION "Using linear blur"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME linear_blur_test
+    COMMAND linear_blur_process 1 "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" out.png
+)
+set_tests_properties(linear_blur_test PROPERTIES PASS_REGULAR_EXPRESSION "Using linear blur")

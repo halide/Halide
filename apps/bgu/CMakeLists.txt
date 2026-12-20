@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(bgu.generator SOURCES bgu_generator.cpp)
@@ -45,4 +44,4 @@ target_link_libraries(bgu_filter PRIVATE Halide::ImageIO bgu_pipeline bgu_auto_s
 add_custom_target(bgu DEPENDS bgu_filter)
 
 # Test that the app actually works!
-add_app_test(NAME bgu_filter COMMAND bgu_filter @IMAGE_RGB@ out.png LABELS bgu gpu)
+add_test(NAME bgu_filter COMMAND bgu_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" out.png)

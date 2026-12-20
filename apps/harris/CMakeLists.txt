@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(harris.generator SOURCES harris_generator.cpp)
@@ -37,4 +36,7 @@ target_link_libraries(harris_filter PRIVATE Halide::ImageIO harris_pipeline harr
 add_custom_target(harris DEPENDS harris_filter)
 
 # Test that the app actually works!
-add_app_test(NAME harris_filter COMMAND harris_filter @IMAGE_RGBA@ out.png LABELS harris gpu)
+add_test(
+    NAME harris_filter
+    COMMAND harris_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out.png
+)

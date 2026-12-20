@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(nl_means.generator SOURCES nl_means_generator.cpp)
@@ -39,10 +38,9 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_app_test(
+add_test(
     NAME nl_means_process
-    COMMAND nl_means_process @IMAGE_RGB@ 7 7 0.12 out.png
-    LABELS nl_means gpu
+    COMMAND nl_means_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" 7 7 0.12 out.png
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -50,9 +48,7 @@ add_app_test(
 add_executable(nl_means_rungen ${nl_means_registration})
 target_link_libraries(nl_means_rungen PRIVATE Halide::RunGenMain nl_means_pipeline)
 add_custom_target(nl_means DEPENDS nl_means_process nl_means_rungen)
-add_app_test(
+add_test(
     NAME nl_means_benchmark
     COMMAND nl_means_rungen --benchmarks=all --estimate_all --parsable_output
-    LABELS nl_means benchmark_apps gpu
-    USE_EXIT_CODE_ONLY
 )

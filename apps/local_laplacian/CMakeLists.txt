@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(
@@ -51,10 +50,9 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_app_test(
+add_test(
     NAME local_laplacian_process
-    COMMAND local_laplacian_process @IMAGE_RGB@ 8 1 1 out.png
-    LABELS local_laplacian gpu
+    COMMAND local_laplacian_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" 8 1 1 out.png
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
@@ -62,9 +60,7 @@ add_app_test(
 add_executable(local_laplacian_rungen ${local_laplacian_registration})
 target_link_libraries(local_laplacian_rungen PRIVATE Halide::RunGenMain local_laplacian_pipeline)
 add_custom_target(local_laplacian DEPENDS local_laplacian_process local_laplacian_rungen)
-add_app_test(
+add_test(
     NAME local_laplacian_benchmark
     COMMAND local_laplacian_rungen --benchmarks=all --estimate_all --parsable_output
-    LABELS local_laplacian benchmark_apps gpu
-    USE_EXIT_CODE_ONLY
 )

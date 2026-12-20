@@ -44,7 +44,6 @@ set_tests_properties(
     rule_verifier_good_rules
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION
         "0 rule\\(s\\) were disproved by z3\n0 rule\\(s\\) could not be verified by z3\n0 rule\\(s\\) did not obey the reduction order\nSuccess!"
 )
@@ -60,7 +59,6 @@ set_tests_properties(
     rule_verifier_bad_rules
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION
         "2 rule\\(s\\) were disproved by z3\n0 rule\\(s\\) could not be verified by z3\n8 rule\\(s\\) did not obey the reduction order\nFailure!"
 )
@@ -76,7 +74,6 @@ set_tests_properties(
     rule_verifier_parser_rules
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION
         "0 rule\\(s\\) were disproved by z3\n0 rule\\(s\\) could not be verified by z3\n0 rule\\(s\\) did not obey the reduction order\nSuccess!"
 )
@@ -89,7 +86,6 @@ set_tests_properties(
     rule_verifier_narrow_int_rules
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION
         "0 rule\\(s\\) were disproved by z3\n0 rule\\(s\\) could not be verified by z3\n0 rule\\(s\\) did not obey the reduction order\nSuccess!"
 )
@@ -102,7 +98,6 @@ set_tests_properties(
     rule_verifier_synthesize_predicates
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION "rewrite\\(min\\(x\\*c0, y\\*c0\\), min\\(x, y\\)\\*c0, 0 <= c0\\)"
 )
 
@@ -114,7 +109,6 @@ set_tests_properties(
     rule_verifier_float_literals
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION "super_simplify\\(2500\\.000000f\\)"
 )
 
@@ -126,6 +120,5 @@ set_tests_properties(
     rule_verifier_super_simplify
     PROPERTIES
     ENVIRONMENT "HL_Z3=${Z3_EXECUTABLE}"
-    LABELS simplifier_rule_verifier
     PASS_REGULAR_EXPRESSION "select\\(x < y, x, y\\) -> min\\(x, y\\)"
 )

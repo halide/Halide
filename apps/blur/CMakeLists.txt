@@ -11,7 +11,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 # Find Halide
 find_package(Halide REQUIRED)
 find_package(OpenMP)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(blur.generator SOURCES halide_blur_generator.cpp)
@@ -31,4 +30,4 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_app_test(NAME blur_app COMMAND blur LABELS blur gpu)
+add_test(NAME blur_app COMMAND blur)

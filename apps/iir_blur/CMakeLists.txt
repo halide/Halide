@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(iir_blur.generator SOURCES iir_blur_generator.cpp)
@@ -50,9 +49,8 @@ if (Halide_TARGET MATCHES "opencl")
     # Error: OpenCL error: CL_INVALID_COMMAND_QUEUE clFinish failed
     message(WARNING "Skipping Mullapudi2016's GPU auto-schedules for OpenCL target.")
 else ()
-    add_app_test(
+    add_test(
         NAME iir_blur_filter
-        COMMAND iir_blur_filter @IMAGE_RGB@ out.png
-        LABELS iir_blur gpu
+        COMMAND iir_blur_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" out.png
     )
 endif ()

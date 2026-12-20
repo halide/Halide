@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(lens_blur.generator SOURCES lens_blur_generator.cpp)
@@ -54,10 +53,10 @@ if (Halide_TARGET MATCHES "metal")
     # threads per block because of the register pressure in lens_blur's GPU kernel.
     message("Pipeline lens_blur_auto_schedule skipped for target host-metal")
 else ()
-    add_app_test(
+    add_test(
         NAME lens_blur_filter
-        COMMAND lens_blur_filter @IMAGE_RGB_SMALL@ 32 13 0.5 32 out.png
-        LABELS lens_blur gpu
+        COMMAND
+            lens_blur_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb_small.png" 32 13 0.5 32 out.png
     )
 endif ()
 
@@ -66,9 +65,7 @@ endif ()
 add_executable(lens_blur_rungen ${lens_blur_registration})
 target_link_libraries(lens_blur_rungen PRIVATE Halide::RunGenMain lens_blur_pipeline)
 add_custom_target(lens_blur DEPENDS lens_blur_filter lens_blur_rungen)
-add_app_test(
+add_test(
     NAME lens_blur_benchmark
     COMMAND lens_blur_rungen --benchmarks=all --estimate_all --parsable_output
-    LABELS lens_blur benchmark_apps gpu
-    USE_EXIT_CODE_ONLY
 )

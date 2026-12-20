@@ -234,11 +234,16 @@ def check_apps() -> list[str]:
     top_cmake = strip_cmake_comments(
         (apps_dir / "CMakeLists.txt").read_text(encoding="utf-8")
     )
-    app_names = re.findall(r"\badd_app\s*\(\s*([A-Za-z0-9_]+)\s*\)", top_cmake)
     errors: list[str] = []
     matched_apps: set[str] = set()
 
-    for app in app_names:
+    for match in re.finditer(r"(?m)^\s*add_app\s*\(([^)]+)\)", top_cmake):
+        tokens = match.group(1).split()
+        if not tokens:
+            continue
+        app = tokens[0]
+        is_no_gpu = "NO_GPU" in tokens[1:]
+
         app_path = apps_dir / app
         app_cmake = app_path / "CMakeLists.txt"
         if not app_cmake.is_file():
@@ -256,27 +261,17 @@ def check_apps() -> list[str]:
                     is_gpu = True
                     break
 
-        has_gpu_label = bool(
-            re.search(r'\bLABELS\s+"[^"]*\bgpu\b[^"]*"', cmake_text)
-            or re.search(
-                r"\badd_app_test\s*\([^)]*\bLABELS\b[^)]*\bgpu\b", cmake_text, re.DOTALL
-            )
-        )
-        has_register = (
-            "halide_register_gpu_test(" in cmake_text or "add_app_test(" in cmake_text
-        )
-
         if is_gpu:
             matched_apps.add(app)
-            if app not in APPS_ALLOWLIST:
-                if not has_gpu_label:
-                    errors.append(
-                        f"apps/{app}/CMakeLists.txt: GPU-capable app is missing `gpu` in CTest LABELS"
-                    )
-                if not has_register:
-                    errors.append(
-                        f"apps/{app}/CMakeLists.txt: GPU-capable app is missing add_app_test() or halide_register_gpu_test()"
-                    )
+            if is_no_gpu and app not in APPS_ALLOWLIST:
+                errors.append(
+                    f"apps/CMakeLists.txt: GPU-capable app `{app}` is marked NO_GPU"
+                )
+            elif not is_no_gpu and app in APPS_ALLOWLIST:
+                errors.append(
+                    f"apps/{app}: no longer marked NO_GPU; remove from APPS_ALLOWLIST in "
+                    "tools/check_gpu_test_labels.py"
+                )
 
     errors.extend(
         f"apps/{allowed}: stale allowlist entry in tools/check_gpu_test_labels.py"

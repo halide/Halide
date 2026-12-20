@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(gaussian_blur.generator SOURCES gaussian_blur_generator.cpp)
@@ -46,8 +45,7 @@ target_link_libraries(gaussian_blur PRIVATE Halide::ImageIO ${VARIANTS})
 target_include_directories(gaussian_blur PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Test that the app actually works!
-add_app_test(
+add_test(
     NAME gaussian_blur_filter
-    COMMAND gaussian_blur @IMAGE_GRAY@ 10
-    LABELS gaussian_blur gpu
+    COMMAND gaussian_blur "${CMAKE_CURRENT_SOURCE_DIR}/../images/gray.png" 10
 )

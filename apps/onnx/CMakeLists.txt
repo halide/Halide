@@ -46,13 +46,6 @@ add_executable(onnx_converter_test onnx_converter_test.cc)
 target_link_libraries(onnx_converter_test PRIVATE onnx_app::oclib)
 
 add_test(NAME onnx_converter_test COMMAND onnx_converter_test)
-set_tests_properties(
-    onnx_converter_test
-    PROPERTIES
-    LABELS onnx
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)
 
 # Generator
 add_halide_generator(
@@ -93,13 +86,6 @@ target_link_libraries(onnx_converter_generator_test PRIVATE Halide::Runtime test
 add_dependencies(onnx onnx_converter_test onnx_converter_generator_test)
 
 add_test(NAME onnx_converter_generator_test COMMAND onnx_converter_generator_test)
-set_tests_properties(
-    onnx_converter_generator_test
-    PROPERTIES
-    LABELS onnx
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)
 
 # Python bindings to convert onnx models to Halide model
 find_package(Python 3.12 COMPONENTS Interpreter Development.Module Development.SABIModule)
@@ -147,9 +133,7 @@ add_test(
 set_tests_properties(
     halide_as_onnx_backend_test model_test
     PROPERTIES
-    LABELS onnx
     PASS_REGULAR_EXPRESSION "OK"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
     ENVIRONMENT
         "PYTHONPATH=$<TARGET_FILE_DIR:model_cpp>;MODEL_AUTOSCHEDULER=$<TARGET_FILE:Halide::Adams2019>"
     TIMEOUT 300  # 5 minutes

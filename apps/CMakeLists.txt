@@ -28,10 +28,131 @@ else ()
 endif ()
 
 function(add_app app_name)
+    set(options NO_GPU EXIT_CODE_ONLY)
+    cmake_parse_arguments(ARG "${options}" "" "" ${ARGN})
+
     string(TOUPPER "ENABLE_APPS_${app_name}" opt)
     option(${opt} "Build apps/${app_name}" ON)
-    if (${opt})
-        add_subdirectory(${app_name})
+    if (NOT ${opt})
+        return()
+    endif ()
+
+    set(_Halide_current_app_name "${app_name}")
+    if (ARG_NO_GPU)
+        set(_Halide_current_app_is_gpu FALSE)
+    else ()
+        set(_Halide_current_app_is_gpu TRUE)
+    endif ()
+    set(_Halide_current_app_exit_code_only "${ARG_EXIT_CODE_ONLY}")
+    set_property(GLOBAL PROPERTY _Halide_current_app_test_dirs "")
+    set_property(GLOBAL PROPERTY _Halide_current_app_test_names "")
+
+    add_subdirectory(${app_name})
+
+    # Re-ensure the gpu label survives even if an app explicitly called
+    # set_tests_properties(... PROPERTIES LABELS ...).
+    if (_Halide_current_app_is_gpu)
+        get_property(_test_dirs GLOBAL PROPERTY _Halide_current_app_test_dirs)
+        get_property(_test_names GLOBAL PROPERTY _Halide_current_app_test_names)
+        foreach (_test_dir _test_name IN ZIP_LISTS _test_dirs _test_names)
+            get_property(_labels TEST "${_test_name}" DIRECTORY "${_test_dir}" PROPERTY LABELS)
+            if (NOT "gpu" IN_LIST _labels)
+                set_property(TEST "${_test_name}"
+                    DIRECTORY "${_test_dir}"
+                    APPEND
+                    PROPERTY LABELS gpu
+                )
+            endif ()
+        endforeach ()
+    endif ()
+endfunction()
+
+# Mea culpa: wrap CMake's built-in add_test() so individual app CMakeLists.txt
+# files stay self-contained, nothing-up-my-sleeves examples with bare add_test()
+# calls, while top-level apps/ centrally applies Halide CI's test conventions
+# (labels, Success!/[SKIP] regexes, missing-image guards, and Halide_GPUTests
+# bundle registration). Apps that need custom test properties (e.g. ENVIRONMENT,
+# FIXTURES, or a custom PASS_REGULAR_EXPRESSION) can still call
+# set_tests_properties() after add_test() to override the defaults set here.
+function(add_test)
+    cmake_parse_arguments(
+        ARG
+        "COMMAND_EXPAND_LISTS"
+        "NAME;WORKING_DIRECTORY"
+        "COMMAND;CONFIGURATIONS"
+        ${ARGN}
+    )
+
+    if (NOT ARG_NAME OR NOT ARG_COMMAND)
+        _add_test(${ARGN})
+        return()
+    endif ()
+
+    cmake_path(SET _images_dir NORMALIZE "${CMAKE_SOURCE_DIR}/images")
+    set(_uses_image FALSE)
+    foreach (_token IN LISTS ARG_COMMAND)
+        if (IS_ABSOLUTE "${_token}")
+            cmake_path(SET _norm_token NORMALIZE "${_token}")
+            cmake_path(IS_PREFIX _images_dir "${_norm_token}" _in_images)
+            if (_in_images)
+                if (NOT EXISTS "${_norm_token}")
+                    return()
+                endif ()
+                set(_uses_image TRUE)
+            endif ()
+        endif ()
+    endforeach ()
+
+    _add_test(${ARGN})
+
+    set(_labels "${_Halide_current_app_name}")
+    set(_is_rungen_benchmark FALSE)
+    if ("--benchmarks=all" IN_LIST ARG_COMMAND AND "--parsable_output" IN_LIST ARG_COMMAND)
+        set(_is_rungen_benchmark TRUE)
+        list(APPEND _labels benchmark_apps)
+    endif ()
+    if (_Halide_current_app_is_gpu)
+        list(APPEND _labels gpu)
+    endif ()
+
+    set_tests_properties(
+        "${ARG_NAME}"
+        PROPERTIES
+        LABELS "${_labels}"
+        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
+    )
+
+    if (_is_rungen_benchmark)
+        set_tests_properties(
+            "${ARG_NAME}"
+            PROPERTIES
+            PASS_REGULAR_EXPRESSION "BEST_TIME_MSEC_PER_ITER"
+        )
+    elseif (NOT _Halide_current_app_exit_code_only)
+        set_tests_properties("${ARG_NAME}" PROPERTIES PASS_REGULAR_EXPRESSION "Success!")
+    endif ()
+
+    set_property(GLOBAL APPEND PROPERTY _Halide_current_app_test_dirs "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_property(GLOBAL APPEND PROPERTY _Halide_current_app_test_names "${ARG_NAME}")
+
+    if (_Halide_current_app_is_gpu AND COMMAND halide_register_gpu_test)
+        list(GET ARG_COMMAND 0 _target)
+        set(_args "")
+        list(LENGTH ARG_COMMAND _cmd_len)
+        if (_cmd_len GREATER 1)
+            list(SUBLIST ARG_COMMAND 1 -1 _args)
+        endif ()
+
+        set(_workdir_opt "")
+        if (_uses_image)
+            set(_workdir_opt USE_WORK_DIR)
+        endif ()
+
+        halide_register_gpu_test(
+            NAME "${ARG_NAME}"
+            TARGET "${_target}"
+            ARGS ${_args} ${_workdir_opt}
+        )
     endif ()
 endfunction()
 
@@ -53,37 +174,37 @@ endif ()
 add_app(bgu)
 add_app(bilateral_grid)
 add_app(blur)
-add_app(c_backend)
+add_app(c_backend NO_GPU)
 add_app(camera_pipe)
 add_app(compositing)
 add_app(conv_layer)
 add_app(cuda_mat_mul)
 add_app(depthwise_separable_conv)
-add_app(fft)
+add_app(fft NO_GPU)
 add_app(gaussian_blur)
-add_app(hannk)
+add_app(hannk NO_GPU EXIT_CODE_ONLY)
 add_app(harris)
 # add_app(HelloAndroid)  # don't build HelloAndroid here because it is driven by gradle
 # add_app(HelloBaremetal)  # cross-compiles for a bare-metal ARM target; see apps/HelloBaremetal/README.md
 # add_app(HelloiOS)  # don't build HelloiOS here because it isn't universal.
-add_app(HelloPyTorch)
+add_app(HelloPyTorch NO_GPU)
 # add_app(HelloWasm)  # driven by its own super-build; see apps/HelloWasm/README.md
-add_app(hexagon_benchmarks)
-add_app(hexagon_dma)
+add_app(hexagon_benchmarks NO_GPU)
+add_app(hexagon_dma NO_GPU)
 add_app(hist)
 add_app(iir_blur)
 add_app(interpolate)
 add_app(lens_blur)
-add_app(linear_algebra)
-add_app(linear_blur)
+add_app(linear_algebra NO_GPU)
+add_app(linear_blur NO_GPU)
 add_app(local_laplacian)
 add_app(max_filter)
 add_app(nl_means)
-add_app(onnx)
-add_app(resize)
-add_app(resnet_50)
-add_app(simplifier_rule_verifier)
+add_app(onnx NO_GPU)
+add_app(resize NO_GPU)
+add_app(resnet_50 NO_GPU)
+add_app(simplifier_rule_verifier NO_GPU)
 add_app(stencil_chain)
 add_app(unsharp)
-add_app(wavelet)
+add_app(wavelet NO_GPU)
 # keep-sorted end

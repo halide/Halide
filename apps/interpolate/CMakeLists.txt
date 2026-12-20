@@ -10,7 +10,6 @@ set(CMAKE_CXX_EXTENSIONS NO)
 
 # Find Halide
 find_package(Halide REQUIRED)
-include("${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideAppHelpers.cmake")
 
 # Generator
 add_halide_generator(interpolate.generator SOURCES interpolate_generator.cpp)
@@ -42,8 +41,7 @@ target_link_libraries(
 add_custom_target(interpolate DEPENDS interpolate_filter)
 
 # Test that the app actually works!
-add_app_test(
+add_test(
     NAME interpolate_filter
-    COMMAND interpolate_filter @IMAGE_RGBA@ out.png
-    LABELS interpolate gpu
+    COMMAND interpolate_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out.png
 )

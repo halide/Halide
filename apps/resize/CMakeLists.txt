@@ -63,45 +63,28 @@ list(TRANSFORM VARIANTS PREPEND "resize_" OUTPUT_VARIABLE FILTERS)
 target_link_libraries(resize PRIVATE Halide::ImageIO ${FILTERS})
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
-if (EXISTS ${IMAGE})
+set(IMAGE "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png")
+add_test(
+    NAME resize_initial_downsample
+    COMMAND resize "${IMAGE}" rgb_small.png -i lanczos -t float32 -f 0.125
+)
+set_tests_properties(resize_initial_downsample PROPERTIES FIXTURES_SETUP rgb_small)
+
+foreach (VARIANT IN LISTS VARIANTS)
+    string(REPLACE "_" ";" VLIST ${VARIANT})
+    list(GET VLIST 0 INTERP)
+    list(GET VLIST 1 TYPE)
+    list(GET VLIST 2 DIR)
+    if ("${DIR}" STREQUAL "up")
+        set(F 4.0)
+        set(INPUT rgb_small.png)
+    else ()
+        set(F 0.5)
+        set(INPUT "${IMAGE}")
+    endif ()
     add_test(
-        NAME resize_initial_downsample
-        COMMAND resize ${IMAGE} rgb_small.png -i lanczos -t float32 -f 0.125
+        NAME resize_${VARIANT}
+        COMMAND resize "${INPUT}" out_${VARIANT}.png -i ${INTERP} -t ${TYPE} -f ${F}
     )
-
-    set_tests_properties(
-        resize_initial_downsample
-        PROPERTIES
-        FIXTURES_SETUP rgb_small
-        LABELS resize
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-
-
-    foreach (VARIANT IN LISTS VARIANTS)
-        string(REPLACE "_" ";" VLIST ${VARIANT})
-        list(GET VLIST 0 INTERP)
-        list(GET VLIST 1 TYPE)
-        list(GET VLIST 2 DIR)
-        if ("${DIR}" STREQUAL "up")
-            set(F 4.0)
-            set(INPUT rgb_small.png)
-        else ()
-            set(F 0.5)
-            set(INPUT ${IMAGE})
-        endif ()
-        add_test(
-            NAME resize_${VARIANT}
-            COMMAND resize ${INPUT} out_${VARIANT}.png -i ${INTERP} -t ${TYPE} -f ${F}
-        )
-        set_tests_properties(
-            resize_${VARIANT}
-            PROPERTIES
-            FIXTURES_REQUIRED rgb_small
-            LABELS resize
-            PASS_REGULAR_EXPRESSION "Success!"
-            SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-        )
-    endforeach ()
-endif ()
+    set_tests_properties(resize_${VARIANT} PROPERTIES FIXTURES_REQUIRED rgb_small)
+endforeach ()
