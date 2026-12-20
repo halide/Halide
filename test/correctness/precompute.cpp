@@ -540,6 +540,110 @@ int jit_reentrancy() {
     return 0;
 }
 
+// Schedules on a precomputed Func and its helpers are preserved during
+// compile-time evaluation. A 30-deep diamond DAG would blow up exponentially
+// (2^30 ops) if helper compute_root() schedules were discarded, and a helper
+// whose schedule references an external Func (via compute_with() or an
+// external in() wrapper) still precomputes cleanly.
+int preserves_schedules() {
+    Var x("x");
+    {
+        // Deep diamond DAG where each layer is compute_root().
+        constexpr int depth = 30;
+        std::vector<Func> layers(depth + 1);
+        layers[0](x) = x + 1;
+        layers[0].compute_root();
+        for (int d = 1; d <= depth; d++) {
+            layers[d](x) = (layers[d - 1](x) + layers[d - 1](x + 1)) % 1000003;
+            if (d < depth) {
+                layers[d].compute_root().vectorize(x, 4);
+            }
+        }
+        Func lut = layers[depth];
+        Func g("g");
+        g(x) = lut(x % 8);
+        lut.precompute().vectorize(x, 4);
+
+        Buffer<int> actual = g.realize({32});
+        std::vector<int> vals(8 + depth);
+        for (int i = 0; i < 8 + depth; i++) {
+            vals[i] = i + 1;
+        }
+        for (int d = 1; d <= depth; d++) {
+            std::vector<int> next(8 + depth - d);
+            for (size_t i = 0; i < next.size(); i++) {
+                next[i] = (vals[i] + vals[i + 1]) % 1000003;
+            }
+            vals = std::move(next);
+        }
+        for (int i = 0; i < 32; i++) {
+            CHECK(actual(i) == vals[i % 8]);
+        }
+    }
+    {
+        // Normalized filter kernel with compute_root() intermediates.
+        constexpr int n = 256;
+        RDom r(0, n, "r");
+        Func unnorm("unnorm"), total("total"), norm("norm"), g("g");
+        unnorm(x) = cast<float>(x + 1);
+        total() = 0.0f;
+        total() += unnorm(r);
+        norm(x) = unnorm(x) / total();
+        g(x) = norm(x % n);
+
+        unnorm.compute_root().vectorize(x, 4);
+        total.compute_root();
+        norm.precompute().vectorize(x, 4);
+
+        Buffer<float> actual = g.realize({n});
+        const float expected_sum = n * (n + 1) / 2.0f;
+        for (int i = 0; i < n; i++) {
+            CHECK(std::abs(actual(i) - (i + 1) / expected_sum) < 1e-6f);
+        }
+    }
+    {
+        // Helper fused via compute_with() with an external Func falls back to
+        // standalone compute_root() during precomputation.
+        Func shared("shared"), other("other"), lut("lut"), g("g");
+        shared(x) = x * x + 3;
+        other(x) = x * 5 - 1;
+        lut(x) = shared(x) + 1;
+        g(x) = lut(x % 8) + shared(x) + other(x);
+
+        shared.compute_root();
+        other.compute_root();
+        shared.compute_with(other, x);
+        lut.precompute();
+
+        Buffer<int> actual = g.realize({32});
+        for (int i = 0; i < 32; i++) {
+            int expected = ((i % 8) * (i % 8) + 4) + (i * i + 3) + (i * 5 - 1);
+            CHECK(actual(i) == expected);
+        }
+    }
+    {
+        // Shared helper with a wrapper targeting an external consumer still
+        // precomputes cleanly.
+        Var xo("xo"), xi("xi");
+        Func shared("shared"), lut("lut"), g("g");
+        shared(x) = x * x + 3;
+        lut(x) = shared(x) + 1;
+        g(x) = lut(x % 8) + shared(x);
+
+        g.split(x, xo, xi, 8);
+        shared.compute_root();
+        shared.in(g).compute_at(g, xo);
+        lut.precompute();
+
+        Buffer<int> actual = g.realize({32});
+        for (int i = 0; i < 32; i++) {
+            int expected = ((i % 8) * (i % 8) + 4) + (i * i + 3);
+            CHECK(actual(i) == expected);
+        }
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -562,6 +666,7 @@ int main(int argc, char **argv) {
         {"float_warnings", float_warnings},
         {"gpu", gpu},
         {"jit_reentrancy", jit_reentrancy},
+        {"preserves_schedules", preserves_schedules},
     };
     for (const Test &t : tests) {
         printf("Running %s\n", t.name);
