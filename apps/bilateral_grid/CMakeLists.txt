@@ -55,10 +55,7 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_test(
-    NAME bilateral_grid_process
-    COMMAND bilateral_grid_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/gray.png" out.png 0.1
-)
+add_test(NAME bilateral_grid_process COMMAND bilateral_grid_process images/gray.png out.png 0.1)
 
 # RunGen-based benchmark. Run every app benchmark at once with
 # `ctest -L benchmark_apps`.

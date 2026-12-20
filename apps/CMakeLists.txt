@@ -69,11 +69,13 @@ endfunction()
 
 # Mea culpa: wrap CMake's built-in add_test() so individual app CMakeLists.txt
 # files stay self-contained, nothing-up-my-sleeves examples with bare add_test()
-# calls, while top-level apps/ centrally applies Halide CI's test conventions
-# (labels, Success!/[SKIP] regexes, missing-image guards, and Halide_GPUTests
-# bundle registration). Apps that need custom test properties (e.g. ENVIRONMENT,
-# FIXTURES, or a custom PASS_REGULAR_EXPRESSION) can still call
-# set_tests_properties() after add_test() to override the defaults set here.
+# calls (referencing relative paths like `images/rgb.png`), while top-level
+# apps/ centrally stages referenced `apps/images/*` files into each app's build
+# directory and applies Halide CI's test conventions (labels, Success!/[SKIP]
+# regexes, missing-image guards, and Halide_GPUTests bundle registration). Apps
+# that need custom test properties (e.g. ENVIRONMENT, FIXTURES, or a custom
+# PASS_REGULAR_EXPRESSION) can still call set_tests_properties() after
+# add_test() to override the defaults set here.
 function(add_test)
     cmake_parse_arguments(
         ARG
@@ -90,16 +92,31 @@ function(add_test)
 
     cmake_path(SET _images_dir NORMALIZE "${CMAKE_SOURCE_DIR}/images")
     set(_uses_image FALSE)
-    foreach (_token IN LISTS ARG_COMMAND)
-        if (IS_ABSOLUTE "${_token}")
-            cmake_path(SET _norm_token NORMALIZE "${_token}")
-            cmake_path(IS_PREFIX _images_dir "${_norm_token}" _in_images)
-            if (_in_images)
-                if (NOT EXISTS "${_norm_token}")
-                    return()
-                endif ()
-                set(_uses_image TRUE)
+    set(_bundle_args "")
+    list(LENGTH ARG_COMMAND _cmd_len)
+    if (_cmd_len GREATER 1)
+        list(SUBLIST ARG_COMMAND 1 -1 _raw_args)
+    else ()
+        set(_raw_args "")
+    endif ()
+
+    foreach (_token IN LISTS _raw_args)
+        if (_token MATCHES "^images/([^/]+)$")
+            set(_img_name "${CMAKE_MATCH_1}")
+            set(_src_image "${_images_dir}/${_img_name}")
+            if (NOT EXISTS "${_src_image}")
+                return()
             endif ()
+            file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/images")
+            file(COPY_FILE
+                "${_src_image}"
+                "${CMAKE_CURRENT_BINARY_DIR}/images/${_img_name}"
+                ONLY_IF_DIFFERENT
+            )
+            set(_uses_image TRUE)
+            list(APPEND _bundle_args "${_src_image}")
+        else ()
+            list(APPEND _bundle_args "${_token}")
         endif ()
     endforeach ()
 
@@ -137,11 +154,6 @@ function(add_test)
 
     if (_Halide_current_app_is_gpu AND COMMAND halide_register_gpu_test)
         list(GET ARG_COMMAND 0 _target)
-        set(_args "")
-        list(LENGTH ARG_COMMAND _cmd_len)
-        if (_cmd_len GREATER 1)
-            list(SUBLIST ARG_COMMAND 1 -1 _args)
-        endif ()
 
         set(_workdir_opt "")
         if (_uses_image)
@@ -151,7 +163,7 @@ function(add_test)
         halide_register_gpu_test(
             NAME "${ARG_NAME}"
             TARGET "${_target}"
-            ARGS ${_args} ${_workdir_opt}
+            ARGS ${_bundle_args} ${_workdir_opt}
         )
     endif ()
 endfunction()

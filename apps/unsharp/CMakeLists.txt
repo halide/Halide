@@ -35,7 +35,4 @@ target_link_libraries(unsharp_filter PRIVATE Halide::ImageIO unsharp_pipeline un
 add_custom_target(unsharp DEPENDS unsharp_filter)
 
 # Test that the app actually works!
-add_test(
-    NAME unsharp_filter
-    COMMAND unsharp_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out.png
-)
+add_test(NAME unsharp_filter COMMAND unsharp_filter images/rgba.png out.png)

@@ -41,4 +41,4 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_test(NAME wavelet COMMAND wavelet "${CMAKE_CURRENT_SOURCE_DIR}/../images/gray.png" .)
+add_test(NAME wavelet COMMAND wavelet images/gray.png .)

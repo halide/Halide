@@ -36,7 +36,4 @@ target_link_libraries(harris_filter PRIVATE Halide::ImageIO harris_pipeline harr
 add_custom_target(harris DEPENDS harris_filter)
 
 # Test that the app actually works!
-add_test(
-    NAME harris_filter
-    COMMAND harris_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out.png
-)
+add_test(NAME harris_filter COMMAND harris_filter images/rgba.png out.png)

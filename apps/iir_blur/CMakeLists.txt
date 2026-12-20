@@ -49,8 +49,5 @@ if (Halide_TARGET MATCHES "opencl")
     # Error: OpenCL error: CL_INVALID_COMMAND_QUEUE clFinish failed
     message(WARNING "Skipping Mullapudi2016's GPU auto-schedules for OpenCL target.")
 else ()
-    add_test(
-        NAME iir_blur_filter
-        COMMAND iir_blur_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" out.png
-    )
+    add_test(NAME iir_blur_filter COMMAND iir_blur_filter images/rgb.png out.png)
 endif ()

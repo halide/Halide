@@ -38,10 +38,7 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-add_test(
-    NAME nl_means_process
-    COMMAND nl_means_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" 7 7 0.12 out.png
-)
+add_test(NAME nl_means_process COMMAND nl_means_process images/rgb.png 7 7 0.12 out.png)
 
 # RunGen-based benchmark. Run every app benchmark at once with
 # `ctest -L benchmark_apps`.

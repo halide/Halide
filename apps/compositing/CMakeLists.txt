@@ -46,7 +46,4 @@ target_link_libraries(
 add_custom_target(compositing DEPENDS compositing_process)
 
 # Test that the app actually works!
-add_test(
-    NAME compositing_process
-    COMMAND compositing_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out.png
-)
+add_test(NAME compositing_process COMMAND compositing_process images/rgba.png out.png)
