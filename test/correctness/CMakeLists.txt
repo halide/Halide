@@ -507,6 +507,7 @@ tests(
     skip_stages_cse_bug.cpp
     skip_stages_external_array_functions.cpp
     skip_stages_memoize.cpp
+    skip_stages_specialize.cpp
     sliding_backwards.cpp
     sliding_over_guard_with_if.cpp
     sliding_reduction.cpp
@@ -539,6 +540,7 @@ tests(
     stable_realization_order.cpp
     stack_allocations.cpp
     stage_strided_loads.cpp
+    stage_value.cpp
     stencil_chain_in_update_definitions.cpp
     stmt_to_html.cpp
     storage_folding.cpp
@@ -560,6 +562,7 @@ tests(
     struct_nested_field_store.cpp
     struct_type.cpp
     struct_type_dot_product.cpp
+    struct_type_host_alignment.cpp
     struct_type_record_field_reads.cpp
     sve_codegen_predicated.cpp
     sve_codegen_reinterpret.cpp

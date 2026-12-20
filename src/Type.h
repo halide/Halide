@@ -342,6 +342,12 @@ public:
      * size of the whole struct. */
     int bytes() const;
 
+    /** The natural alignment in bytes of a single scalar value of this type.
+     * Ignores vector lanes. For a struct type, this is the alignment of its
+     * most aligned naturally aligned field (at least 1), rather than its
+     * packed byte size. */
+    int alignment() const;
+
     /** Construct a packed, named-field aggregate type, matching a C struct
      * with no alignment padding. The resulting Type has its own honest type
      * code (Type::Struct); its packed byte size is recorded so it survives
@@ -729,6 +735,11 @@ struct StructTypeInfo {
     /** True if every instance of this field in an array of this struct is
      * naturally addressable in units of the field's scalar type. */
     bool field_is_aligned(int field_index) const;
+
+    /** The alignment a C compiler gives this struct: that of its most
+     * aligned naturally aligned field (field_is_aligned), at least 1. Not
+     * total_bytes: the struct is packed. */
+    int alignment() const;
 };
 
 /** Constructing a signed integer type */
