@@ -68,7 +68,7 @@ function(add_wasm_executable TARGET)
         list(APPEND SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${S}")
     endforeach ()
 
-    set(INCLUDES "$<LIST:TRANSFORM,$<LIST:REMOVE_EMPTY,${args_INCLUDES}>,PREPEND,-I>")
+    set(INCLUDES "$<LIST:TRANSFORM,$<LIST:FILTER,${args_INCLUDES},EXCLUDE,^$>,PREPEND,-I>")
 
     set(DEPS)
     foreach (D IN LISTS args_DEPS)
@@ -79,7 +79,7 @@ function(add_wasm_executable TARGET)
         OUTPUT
             "${TARGET}.wasm"
             "${TARGET}.js"
-        COMMAND ${EMCXX} ${EMCC_FLAGS} ${INCLUDES} ${SRCS} ${DEPS} -o "${TARGET}.js"
+        COMMAND ${EMCXX} ${EMCC_FLAGS} "${INCLUDES}" ${SRCS} ${DEPS} -o "${TARGET}.js"
         DEPENDS ${EMCXX} ${SRCS} ${DEPS}
         COMMAND_EXPAND_LISTS VERBATIM
     )
