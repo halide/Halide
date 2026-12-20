@@ -1402,6 +1402,54 @@ llvm::Type *CodeGen_LLVM::llvm_type_of(const Type &t) const {
     return llvm_type_of(context, t, effective_vscale);
 }
 
+namespace {
+
+bool should_sanitize_thread(const llvm::Function &function) {
+    // Do not annotate any of Halide's low-level synchronization code as it has
+    // tsan interface calls to mark its behavior and is much faster if
+    // it is not analyzed instruction by instruction.
+    return !(function.getName().starts_with("_ZN6Halide7Runtime8Internal15Synchronization") ||
+             // TODO: this is a benign data race that re-initializes the detected features;
+             // we should really fix it properly inside the implementation, rather than disabling
+             // it here as a band-aid.
+             function.getName().starts_with("halide_default_can_use_target_features") ||
+             function.getName().starts_with("halide_mutex_") ||
+             function.getName().starts_with("halide_cond_"));
+}
+
+}  // namespace
+
+void CodeGen_LLVM::instrument_module_for_tsan(llvm::Module &module) {
+    for (auto &function : module) {
+        if (should_sanitize_thread(function)) {
+            function.addFnAttr(Attribute::SanitizeThread);
+        }
+    }
+
+#if LLVM_VERSION >= 240
+    llvm::PassBuilder pb(module.getContext());
+#else
+    llvm::PassBuilder pb;
+#endif
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    pb.registerModuleAnalyses(mam);
+    pb.registerCGSCCAnalyses(cgam);
+    pb.registerFunctionAnalyses(fam);
+    pb.registerLoopAnalyses(lam);
+    pb.crossRegisterProxies(lam, fam, cgam, mam);
+
+    ModulePassManager mpm;
+    mpm.addPass(createModuleToFunctionPassAdaptor(ThreadSanitizerPass()));
+    mpm.run(module, mam);
+
+    if (llvm::verifyModule(module, &errs())) {
+        report_fatal_error("ThreadSanitizer instrumentation resulted in an invalid module\n");
+    }
+}
+
 void CodeGen_LLVM::optimize_module() {
     debug(3) << "Optimizing module\n";
 
@@ -1520,16 +1568,7 @@ void CodeGen_LLVM::optimize_module() {
             function.addFnAttr(Attribute::SanitizeMemory);
         }
         if (get_target().has_feature(Target::TSAN)) {
-            // Do not annotate any of Halide's low-level synchronization code as it has
-            // tsan interface calls to mark its behavior and is much faster if
-            // it is not analyzed instruction by instruction.
-            if (!(function.getName().starts_with("_ZN6Halide7Runtime8Internal15Synchronization") ||
-                  // TODO: this is a benign data race that re-initializes the detected features;
-                  // we should really fix it properly inside the implementation, rather than disabling
-                  // it here as a band-aid.
-                  function.getName().starts_with("halide_default_can_use_target_features") ||
-                  function.getName().starts_with("halide_mutex_") ||
-                  function.getName().starts_with("halide_cond_"))) {
+            if (should_sanitize_thread(function)) {
                 function.addFnAttr(Attribute::SanitizeThread);
             }
         }

@@ -1462,7 +1462,8 @@ public:
 
 class InjectThreadBarriers : public IRMutator {
 protected:
-    bool in_threads = false, injected_barrier = false;
+    bool in_threads = false;
+    int injected_barrier_mask = 0;
 
     using IRMutator::visit;
 
@@ -1506,17 +1507,19 @@ protected:
                                           op->for_type == ForType::GPUThread ||
                                           op->for_type == ForType::GPULane));
 
-        ScopedValue<bool> old_injected_barrier(injected_barrier, false);
+        ScopedValue<int> old_injected_barrier_mask(injected_barrier_mask, 0);
 
         if (!is_parallel(op->for_type)) {
             Stmt body = mutate(op->body);
             // Serial for loops at the block level with internal
             // synchronization also need synchronization after each
-            // loop iteration.
-            if (!in_threads && injected_barrier) {
-                // Any memory access fences should be handled by the
-                // synchronizations within the block
-                body = Block::make(body, make_barrier(0));
+            // loop iteration. Fence the same memory spaces synchronized
+            // inside the loop so loop-carried hazards (e.g. overwriting
+            // shared memory before the previous iteration's reads complete)
+            // are ordered on backends like Metal and OpenCL where mask 0
+            // omits the memory fence.
+            if (!in_threads && injected_barrier_mask) {
+                body = Block::make(body, make_barrier(injected_barrier_mask));
             }
             return op->with(op->min, op->max, body);
         } else {
@@ -1642,7 +1645,7 @@ protected:
             int mask = here.conflict(pending);
             if (mask) {
                 result.push_back(make_barrier(mask));
-                injected_barrier = true;
+                injected_barrier_mask |= mask;
                 pending.clear(mask);
             }
             pending.add(here);
@@ -1692,8 +1695,8 @@ protected:
             debug(3) << "Extracted register-level allocations:\n"
                      << body << "\n\n";
 
-            if (register_allocs.has_thread_loop) {
-                // If there's no loop over threads, everything is already synchronous.
+            if (register_allocs.has_thread_loop || register_allocs.has_lane_loop) {
+                // If there's no loop over threads or lanes, everything is already synchronous.
                 InjectThreadBarriers i{block_allocations, register_allocs};
                 body = i(body);
             }

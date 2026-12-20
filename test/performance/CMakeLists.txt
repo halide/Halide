@@ -53,6 +53,7 @@ tests(
     memory_profiler.cpp
     parallel_performance.cpp
     parallel_scenarios.cpp
+    parallel_wakeup_cost.cpp
     profiler.cpp
     rfactor.cpp
     sort.cpp
