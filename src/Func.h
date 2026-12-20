@@ -2541,18 +2541,21 @@ public:
      * compilation fails; use bound() to fix it. Reads outside the region
      * fail the usual bounds check on the embedded Buffer.
      *
-     * The Func is evaluated by JIT on the host, with a default schedule, so
-     * scheduling directives on it that don't change the region (vectorize,
-     * parallel, store_in, ...) are ignored. Target queries such as
-     * target_arch_is() are answered for the compilation target. Floating-point
-     * results are those of the host; compilation warns if the Func computes
-     * floating-point values for a target with a different architecture, bit
-     * width, or OS, unless strict_float is in use. The Func may not be an
-     * output of the pipeline, and may not be computed anywhere but at root.
-     * Wrappers created with in() or clone_in() read the embedded Buffer, so
-     * the table can still be staged, e.g. into GPU shared memory. Identical
-     * precomputed Buffers (same type, shape and contents) are embedded only
-     * once per Module.
+     * The Func and the Funcs it depends on are evaluated by JIT on the host,
+     * preserving their schedules (so e.g. a compute_root() helper or
+     * vectorized stage runs as scheduled rather than falling back to inlining).
+     * Tracing and debug_to_file directives are suppressed during compile-time
+     * evaluation, and any helper whose schedule references a Func outside the
+     * precomputed Func's dependency graph (e.g. via compute_with()) is
+     * evaluated at compute_root(). Target queries such as target_arch_is() are answered for
+     * the compilation target. Floating-point results are those of the host;
+     * compilation warns if the Func computes floating-point values for a target
+     * with a different architecture, bit width, or OS, unless strict_float is
+     * in use. The Func may not be an output of the pipeline, and may not be
+     * computed anywhere but at root. Wrappers created with in() or clone_in()
+     * read the embedded Buffer, so the table can still be staged, e.g. into GPU
+     * shared memory. Identical precomputed Buffers (same type, shape and
+     * contents) are embedded only once per Module.
      *
      * Unlike memoize(), which is a run-time cache keyed on the values of
      * Params, and has to look up (and may evict and recompute) its entries on

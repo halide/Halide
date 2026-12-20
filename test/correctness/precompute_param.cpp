@@ -82,6 +82,28 @@ void extern_definition() {
     g.compile_to_module({});
 }
 
+void schedule_param_specialize() {
+    Var x("x");
+    Param<bool> p("p");
+    Func lut("lut"), g("g");
+    lut(x) = x * 2;
+    g(x) = lut(x % 8);
+    lut.precompute();
+    lut.specialize(p).vectorize(x, 4);
+    g.compile_to_module({p});
+}
+
+void schedule_param_split() {
+    Var x("x"), xo("xo"), xi("xi");
+    Param<int> p("p");
+    Func lut("lut"), g("g");
+    lut(x) = x * 2;
+    g(x) = lut(x % 8);
+    lut.precompute();
+    lut.split(x, xo, xi, p);
+    g.compile_to_module({p});
+}
+
 int main(int argc, char **argv) {
     if (!exceptions_enabled()) {
         printf("[SKIP] Halide was compiled without exceptions.\n");
@@ -95,6 +117,8 @@ int main(int argc, char **argv) {
     failures += !expect_user_error("transitive", "the Func \"a\", which it depends on, reads the Param \"p\"", transitive);
     failures += !expect_user_error("rdom_bound", "reads the Param \"p\"", rdom_bound);
     failures += !expect_user_error("extern_definition", "extern definition", extern_definition);
+    failures += !expect_user_error("schedule_param_specialize", "reads the Param \"p\"", schedule_param_specialize);
+    failures += !expect_user_error("schedule_param_split", "reads the Param \"p\"", schedule_param_split);
     if (failures != 0) {
         printf("%d scenario(s) failed to produce the expected error\n", failures);
         return 1;
