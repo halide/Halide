@@ -455,16 +455,15 @@ enum class MemoryType {
      * no such instruction this is ordinary shared memory. */
     GPUSharedAsync,
 
-    /** General-purpose register memory, on CPU targets. Like Register,
-     * but the allocation is held as integer words in the general-purpose
-     * registers rather than as vectors in the SIMD registers: each dense
-     * vector load or store of it is done as a single integer, so a
-     * consumer that reads it one element at a time extracts the elements
-     * with shifts and masks. Dense vector loads and stores of it must fit
-     * in one general-purpose register (32 or 64 bits, depending on the
-     * target). This is the natural storage for a Func vectorized with
-     * VectorizeIn::SWAR, though either choice works with the other. */
-    GPR,
+    /** Scalar-word memory, on CPU targets. Like Register, but each dense
+     * vector load or store of the allocation is lowered as a single scalar
+     * integer word rather than a SIMD vector, so a consumer that reads it one
+     * element at a time extracts the elements with shifts and masks (leaving
+     * register placement to LLVM). Dense vector loads and stores of it must
+     * fit in one machine word (32 or 64 bits, depending on the target). This
+     * is the natural storage for a Func vectorized with Vector::SWAR, though
+     * either choice works with the other. */
+    Scalar,
 
     /** Deprecated alias for Tile, which covers the tile storage of every
      * target's matrix unit rather than just x86's. */

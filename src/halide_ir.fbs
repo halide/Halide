@@ -119,7 +119,7 @@ enum MemoryType: byte {
     VTCM,
     Tile,
     GPUSharedAsync,
-    GPR,
+    Scalar,
 }
 
 table Range {

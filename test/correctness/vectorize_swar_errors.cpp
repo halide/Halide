@@ -6,7 +6,7 @@
 
 using namespace Halide;
 
-// Schedules that vectorize with VectorizeIn::SWAR a loop containing
+// Schedules that vectorize with Vector::SWAR a loop containing
 // something that can't be done lane-wise in a general-purpose register
 // should be rejected with an error that says what the problem is.
 
@@ -20,7 +20,7 @@ void compile_swar(const std::function<Expr(Var, Func, Func)> &algorithm, int lan
     fa(x) = a(x);
     fc(x) = c(x);
     f(x) = algorithm(x, fa, fc);
-    f.vectorize(x, lanes, VectorizeIn::SWAR);
+    f.vectorize(x, lanes, Vector::SWAR);
     f.compile_jit();
 }
 
@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
         f(x) = cast<uint8_t>(x);
         f(x) = f(x) * f(x);
         f.bound(x, 0, 16);
-        f.update().vectorize(x, 4, VectorizeIn::SWAR);
+        f.update().vectorize(x, 4, Vector::SWAR);
         f.compile_jit();
     });
 
@@ -84,7 +84,7 @@ int main(int argc, char **argv) {
         Func f("f");
         Var x("x"), y("y");
         f(x, y) = cast<uint8_t>(x + y);
-        f.vectorize(y, 2, VectorizeIn::SWAR).vectorize(x, 2);
+        f.vectorize(y, 2, Vector::SWAR).vectorize(x, 2);
         f.compile_jit();
     });
 
@@ -96,37 +96,37 @@ int main(int argc, char **argv) {
             .split(xi, xi, xii, 4)
             .gpu_blocks(xo)
             .gpu_threads(xi)
-            .vectorize(xii, 4, VectorizeIn::SWAR);
+            .vectorize(xii, 4, Vector::SWAR);
         f.compile_to_module({}, "f", get_host_target().with_feature(Target::CUDA));
     });
 
-    ok &= expect_user_error("gpr_storage_too_wide", "does not fit in a", [=] {
+    ok &= expect_user_error("scalar_storage_too_wide", "does not fit in a", [=] {
         Func f("f"), g("g");
         Var x("x");
         f(x) = cast<uint8_t>(x);
         g(x) = f(x) + f(x + 1);
         g.bound(x, 0, 64);
-        f.compute_root().store_in(MemoryType::GPR).vectorize(x, word_bits / 8 * 2);
+        f.compute_root().store_in(MemoryType::Scalar).vectorize(x, word_bits / 8 * 2);
         g.compile_jit();
     });
 
-    ok &= expect_user_error("gpr_storage_dynamic_size", "has a dynamic size", [] {
+    ok &= expect_user_error("scalar_storage_dynamic_size", "has a dynamic size", [] {
         ImageParam in(UInt(8), 1, "in");
         Func f("f"), g("g");
         Var x("x");
         f(x) = in(x);
         g(x) = f(x);
-        f.compute_root().store_in(MemoryType::GPR);
+        f.compute_root().store_in(MemoryType::Scalar);
         g.compile_jit();
     });
 
-    ok &= expect_user_error("gpr_storage_gpu", "only supported on CPU targets", [] {
+    ok &= expect_user_error("scalar_storage_gpu", "only supported on CPU targets", [] {
         Func f("f"), g("g");
         Var x("x"), xo("xo"), xi("xi");
         f(x) = cast<uint8_t>(x);
         g(x) = f(x) * 2;
         g.gpu_tile(x, xo, xi, 16);
-        f.compute_at(g, xi).store_in(MemoryType::GPR);
+        f.compute_at(g, xi).store_in(MemoryType::Scalar);
         g.compile_to_module({}, "g", get_host_target().with_feature(Target::CUDA));
     });
 

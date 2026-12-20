@@ -13,7 +13,7 @@ using namespace Halide::Internal;
 namespace {
 
 // Look for vector values in the producer of a Func vectorized with
-// VectorizeIn::SWAR. The only vectors allowed are dense loads and stores of
+// Vector::SWAR. The only vectors allowed are dense loads and stores of
 // words, which appear as reinterprets between a vector load or store and
 // a scalar word.
 class FindVectors : public IRVisitor {
@@ -125,7 +125,7 @@ public:
     }
 };
 
-// For a Func vectorized with VectorizeIn::SWAR inside a SIMD loop, look
+// For a Func vectorized with Vector::SWAR inside a SIMD loop, look
 // for vector arithmetic on the narrow lanes in its producer. Each SIMD
 // lane should instead hold a word of packed narrow lanes, so the only
 // narrow vectors allowed are loads (including lane-by-lane predicated
@@ -231,7 +231,7 @@ public:
 };
 
 // Compile the pipeline, checking that the producer of swar_func, vectorized
-// with VectorizeIn::SWAR inside a SIMD loop, computes on SIMD vectors of
+// with Vector::SWAR inside a SIMD loop, computes on SIMD vectors of
 // words of packed lanes rather than on SIMD vectors of the lanes.
 bool check_words_in_simd(Pipeline p, const Func &swar_func, int lane_bits, int word_bits) {
     FindNarrowVectorOpsPass checker(swar_func.name(), lane_bits, word_bits);
@@ -383,7 +383,7 @@ bool test_kscales(int lanes) {
     Var k("k"), b("b"), j("j"), i("i");
     in_f(i, b) = in(i, b);
     f(k, b) = kscales_decode(in_f, k, b);
-    f.bound(k, 0, 16).split(k, j, i, lanes).unroll(j).vectorize(i, lanes, VectorizeIn::SWAR);
+    f.bound(k, 0, 16).split(k, j, i, lanes).unroll(j).vectorize(i, lanes, Vector::SWAR);
 
     if (!check_no_vectors(Pipeline(f), f)) {
         return false;
@@ -393,11 +393,13 @@ bool test_kscales(int lanes) {
 }
 
 // A SWAR producer computed per block inside a SIMD consumer, which is how
-// the scales get used in the q4_K dot product.
-bool test_kscales_consumer(MemoryType storage) {
+// the scales get used in the q4_K dot product. When storage is
+// MemoryType::Scalar, the SIMD consumer's dense vector load of f lowers
+// through CodeGen_LLVM::visit(Load)'s scalar-word path.
+bool test_kscales_consumer(MemoryType storage, int consumer_lanes = 8) {
     const int nb = 23;
     Buffer<uint8_t> in = random_buffer<uint8_t>({12, nb});
-    Buffer<int16_t> bs = random_buffer<int16_t>({8, nb});
+    Buffer<int16_t> bs = random_buffer<int16_t>({consumer_lanes, nb});
 
     Func in_f("in_f"), f("kscales"), g("g");
     Var k("k"), b("b"), j("j"), i("i");
@@ -405,31 +407,31 @@ bool test_kscales_consumer(MemoryType storage) {
     f(k, b) = kscales_decode(in_f, k, b);
     g(k, b) = cast<int32_t>(f(k + 8, b)) * cast<int32_t>(bs(k, b));
 
-    g.bound(k, 0, 8).vectorize(k, 8);
-    f.compute_at(g, b).bound(k, 0, 16).split(k, j, i, 4).unroll(j).vectorize(i, 4, VectorizeIn::SWAR);
+    g.bound(k, 0, consumer_lanes).vectorize(k, consumer_lanes);
+    f.compute_at(g, b).bound(k, 0, 16).split(k, j, i, 4).unroll(j).vectorize(i, 4, Vector::SWAR);
     f.store_in(storage);
 
     if (!check_vectors(Pipeline(g), {f}, {g})) {
         return false;
     }
-    Buffer<int32_t> out = g.realize({8, nb});
+    Buffer<int32_t> out = g.realize({consumer_lanes, nb});
     Buffer<uint8_t> scales = kscales_reference(in);
-    Buffer<int32_t> ref(8, nb);
+    Buffer<int32_t> ref(consumer_lanes, nb);
     for (int bb = 0; bb < nb; bb++) {
-        for (int kk = 0; kk < 8; kk++) {
+        for (int kk = 0; kk < consumer_lanes; kk++) {
             ref(kk, bb) = (int32_t)scales(kk + 8, bb) * (int32_t)bs(kk, bb);
         }
     }
     return check_equal("kscales_consumer", out, ref);
 }
 
-// Index bytes staged per block in MemoryType::GPR, by a SIMD- or a
+// Index bytes staged per block in MemoryType::Scalar, by a SIMD- or a
 // SWAR-vectorized loop, and read one at a time by a table lookup, which is
 // how GGML's iq3_xxs reads its grid indices. Each 8-byte word of the stage
 // is held in a general-purpose register, so the lookups extract the
 // indices with shifts rather than from a SIMD register, or by reloading
 // them from memory.
-bool test_staged_indices(MemoryType storage, VectorizeIn where, int lanes, bool check_words = false) {
+bool test_staged_indices(MemoryType storage, Vector where, int lanes, bool check_words = false) {
     const int nb = 21, per_block = 16;
     Buffer<uint8_t> in = random_buffer<uint8_t>({per_block, nb});
     Buffer<int32_t> table = random_buffer<int32_t>({256});
@@ -468,13 +470,13 @@ bool test_staged_indices(MemoryType storage, VectorizeIn where, int lanes, bool 
             return s.str();
         };
         const std::string word_vector = "<" + std::to_string(lanes) + " x i8>";
-        const std::string gpr_ir = llvm_ir(MemoryType::GPR), stack_ir = llvm_ir(MemoryType::Stack);
+        const std::string scalar_ir = llvm_ir(MemoryType::Scalar), stack_ir = llvm_ir(MemoryType::Stack);
         idx.store_in(storage);
         if (stack_ir.find(word_vector) == std::string::npos) {
             printf("staged_indices: LLVM no longer keeps the stack stage in %s vectors; skipping the check\n",
                    word_vector.c_str());
-        } else if (gpr_ir.find(word_vector) != std::string::npos) {
-            printf("staged_indices: the stage in MemoryType::GPR still uses %s vectors\n", word_vector.c_str());
+        } else if (scalar_ir.find(word_vector) != std::string::npos) {
+            printf("staged_indices: the stage in MemoryType::Scalar still uses %s vectors\n", word_vector.c_str());
             return false;
         }
     }
@@ -499,7 +501,7 @@ bool test_kscales_wrapper() {
     acc.bound(k, 0, 8).vectorize(k, 8);
     acc.update().reorder(k, r).vectorize(k, 8);
     Func wrapper = f.in(acc);
-    wrapper.compute_at(acc, r).split(k, j, i, 4).unroll(j).vectorize(i, 4, VectorizeIn::SWAR);
+    wrapper.compute_at(acc, r).split(k, j, i, 4).unroll(j).vectorize(i, 4, Vector::SWAR);
 
     if (!check_vectors(Pipeline(acc), {wrapper}, {acc})) {
         return false;
@@ -517,7 +519,7 @@ bool test_kscales_wrapper() {
     return check_equal("kscales_wrapper", out, ref);
 }
 
-// Update stages can be vectorized with VectorizeIn::SWAR too, while a
+// Update stages can be vectorized with Vector::SWAR too, while a
 // sibling Func computed in the same loop nest stays in SIMD registers.
 bool test_update_and_sibling() {
     const int nb = 29;
@@ -540,9 +542,9 @@ bool test_update_and_sibling() {
     out(k, b) = f(k, b) - s(k, b);
 
     out.bound(k, 0, 16);
-    f.compute_at(out, b).split(k, j, i, 4).unroll(j).vectorize(i, 4, VectorizeIn::SWAR);
-    f.update(0).vectorize(k, 4, VectorizeIn::SWAR);
-    f.update(1).vectorize(r, 4, VectorizeIn::SWAR);
+    f.compute_at(out, b).split(k, j, i, 4).unroll(j).vectorize(i, 4, Vector::SWAR);
+    f.update(0).vectorize(k, 4, Vector::SWAR);
+    f.update(1).vectorize(r, 4, Vector::SWAR);
     s.compute_at(out, b).vectorize(k, 16);
 
     if (!check_vectors(Pipeline(out), {f}, {s})) {
@@ -572,7 +574,7 @@ bool test_kscales_simd_blocks(int simd_lanes) {
     Var k("k"), b("b"), j("j"), i("i");
     in_f(i, b) = in(i, b);
     f(k, b) = kscales_decode(in_f, k, b);
-    f.bound(k, 0, 16).split(k, j, i, 4).unroll(j).vectorize(i, 4, VectorizeIn::SWAR).vectorize(b, simd_lanes);
+    f.bound(k, 0, 16).split(k, j, i, 4).unroll(j).vectorize(i, 4, Vector::SWAR).vectorize(b, simd_lanes);
 
     if (!check_words_in_simd(Pipeline(f), f, 8, 32)) {
         printf("  in test kscales_simd_blocks with %d SIMD lanes\n", simd_lanes);
@@ -595,7 +597,7 @@ bool test_kscales_in_simd_consumer() {
     g(k, b) = cast<int32_t>(f(k + 8, b)) * cast<int32_t>(bs(k, b));
 
     g.bound(k, 0, 8).split(b, bo, bi, 4).reorder(bi, k, bo).vectorize(bi);
-    f.compute_at(g, bi).bound(k, 0, 16).split(k, j, i, 4).unroll(j).vectorize(i, 4, VectorizeIn::SWAR);
+    f.compute_at(g, bi).bound(k, 0, 16).split(k, j, i, 4).unroll(j).vectorize(i, 4, Vector::SWAR);
 
     if (!check_words_in_simd(Pipeline(g), f, 8, 32)) {
         printf("  in test kscales_in_simd_consumer\n");
@@ -638,14 +640,14 @@ bool test_elementwise(const char *name, int lanes,
         Var xo("xo"), xw("xw"), y("y"), xi("xi");
         f.split(x, xw, xi, lanes, tail)
             .split(xw, xo, y, simd_lanes, TailStrategy::GuardWithIf)
-            .vectorize(xi, VectorizeIn::SWAR)
+            .vectorize(xi, Vector::SWAR)
             .vectorize(y);
         if (!check_words_in_simd(Pipeline(f), f, sizeof(T) * 8, sizeof(T) * 8 * lanes)) {
             printf("  in test %s with %d lanes in %d SIMD lanes\n", name, lanes, simd_lanes);
             return false;
         }
     } else {
-        f.vectorize(x, lanes, VectorizeIn::SWAR, tail);
+        f.vectorize(x, lanes, Vector::SWAR, tail);
         if (!check_no_vectors(Pipeline(f), f)) {
             printf("  in test %s with %d lanes\n", name, lanes);
             return false;
@@ -685,21 +687,24 @@ int main(int argc, char **argv) {
     }
     ok = ok && test_kscales_consumer(MemoryType::Auto);
     ok = ok && test_kscales_consumer(MemoryType::Register);
-    ok = ok && test_kscales_consumer(MemoryType::GPR);
+    ok = ok && test_kscales_consumer(MemoryType::Scalar, 4);
+    if (word_bits >= 64) {
+        ok = ok && test_kscales_consumer(MemoryType::Scalar, 8);
+    }
     ok = ok && test_kscales_wrapper();
     ok = ok && test_update_and_sibling();
     // SIMD loops around SWAR loops.
     ok = ok && test_kscales_simd_blocks(4);
     ok = ok && test_kscales_simd_blocks(8);
     ok = ok && test_kscales_in_simd_consumer();
-    // Bytes staged in MemoryType::GPR.
+    // Bytes staged in MemoryType::Scalar.
     for (int lanes : {4, word_bits / 8}) {
-        for (MemoryType m : {MemoryType::Stack, MemoryType::GPR}) {
-            ok = ok && test_staged_indices(m, VectorizeIn::SIMD, lanes);
-            ok = ok && test_staged_indices(m, VectorizeIn::SWAR, lanes);
+        for (MemoryType m : {MemoryType::Stack, MemoryType::Scalar}) {
+            ok = ok && test_staged_indices(m, Vector::SIMD, lanes);
+            ok = ok && test_staged_indices(m, Vector::SWAR, lanes);
         }
     }
-    ok = ok && test_staged_indices(MemoryType::GPR, VectorizeIn::SIMD, word_bits / 8, true);
+    ok = ok && test_staged_indices(MemoryType::Scalar, Vector::SIMD, word_bits / 8, true);
 
     std::vector<int> u8_lanes = {2, 4};
     std::vector<int> u16_lanes = {2};

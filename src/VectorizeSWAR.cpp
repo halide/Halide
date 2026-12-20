@@ -80,10 +80,10 @@ class LowerSWARVectors : public IRMutator {
         (why << ... << args);
         user_error << "In the schedule for Func " << func_name_of_loop(loop_name)
                    << ", loop " << loop_name
-                   << " is vectorized with VectorizeIn::SWAR, but it contains an "
+                   << " is vectorized with Vector::SWAR, but it contains an "
                    << "operation that cannot be done lane-wise in a general-purpose register: "
                    << why.str() << ":\n  " << e << "\n"
-                   << "Use VectorizeIn::SIMD (the default) to vectorize this loop in SIMD registers instead.\n";
+                   << "Use Vector::SIMD (the default) to vectorize this loop in SIMD registers instead.\n";
         return Expr();
     }
 

@@ -160,8 +160,8 @@ Serialize::MemoryType Serializer::serialize_memory_type(const MemoryType &memory
         return Serialize::MemoryType::VTCM;
     case MemoryType::Tile:
         return Serialize::MemoryType::Tile;
-    case MemoryType::GPR:
-        return Serialize::MemoryType::GPR;
+    case MemoryType::Scalar:
+        return Serialize::MemoryType::Scalar;
     default:
         user_error << "Unsupported memory type\n";
         return Serialize::MemoryType::Auto;

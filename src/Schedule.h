@@ -131,7 +131,7 @@ enum class TailStrategy {
 
 /** How the lanes of a vectorized loop are computed on. See
  * Func::vectorize. */
-enum class VectorizeIn {
+enum class Vector {
     /** Each lane occupies one lane of a SIMD register. This is the
      * default. */
     SIMD,
@@ -151,7 +151,7 @@ enum class VectorizeIn {
      * tails predicated by the tail strategy, are done one lane at a
      * time. Inside an enclosing SIMD-vectorized loop, each SIMD lane
      * holds one such word. Where the words are stored between Funcs is
-     * a separate choice: see MemoryType::GPR. */
+     * a separate choice: see MemoryType::Scalar. */
     SWAR,
 };
 
