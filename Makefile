@@ -450,6 +450,7 @@ SOURCE_FILES = \
   AlignLoads.cpp \
   AllocationBoundsInference.cpp \
   ApplySplit.cpp \
+  Approximation.cpp \
   Argument.cpp \
   AssociativeOpsTable.cpp \
   Associativity.cpp \
@@ -659,6 +660,7 @@ HEADER_FILES = \
   AlignLoads.h \
   AllocationBoundsInference.h \
   ApplySplit.h \
+  Approximation.h \
   Argument.h \
   AssociativeOpsTable.h \
   Associativity.h \
@@ -1724,6 +1726,14 @@ $(FILTERS_DIR)/multitarget.a: $(BIN_DIR)/multitarget.generator
 		target=$(TARGET)-no_bounds_query-no_runtime-c_plus_plus_name_mangling,$(TARGET)-no_runtime-c_plus_plus_name_mangling  \
 		-e assembly,bitcode,c_source,c_header,stmt_html,static_library,stmt
 
+# approximation_codec builds its decode half from the same generator.
+$(FILTERS_DIR)/approximation_codec_decode.a: $(BIN_DIR)/approximation_codec.generator
+	@mkdir -p $(@D)
+	$(CURDIR)/$< -g approximation_codec -f approximation_codec_decode $(GEN_AOT_OUTPUTS) -o $(CURDIR)/$(FILTERS_DIR) target=$(TARGET)-no_runtime direction=decode
+
+$(BIN_DIR)/$(TARGET)/generator_aot_approximation_codec: $(FILTERS_DIR)/approximation_codec_decode.a
+
+$(BIN_DIR)/$(TARGET)/generator_aotcpp_approximation_codec: $(FILTERS_DIR)/approximation_codec_decode.halide_generated.cpp
 $(FILTERS_DIR)/msan.a: $(BIN_DIR)/msan.generator
 	@mkdir -p $(@D)
 	$(CURDIR)/$< -g msan -f msan $(GEN_AOT_OUTPUTS) -o $(CURDIR)/$(FILTERS_DIR) target=$(TARGET)-msan
@@ -2442,6 +2452,8 @@ install: $(LIB_DIR)/libHalide.a $(BIN_DIR)/libHalide.$(SHARED_EXT) $(INCLUDE_DIR
 	cp $(ROOT_DIR)/tools/RunGenMain.cpp $(PREFIX)/share/halide/tools
 	cp $(ROOT_DIR)/tools/halide_image.h $(PREFIX)/share/halide/tools
 	cp $(ROOT_DIR)/tools/halide_image_io.h $(PREFIX)/share/halide/tools
+	cp $(ROOT_DIR)/tools/halide_approximation_codec.h $(PREFIX)/share/halide/tools
+	cp $(ROOT_DIR)/tools/halide_approximation_testing.h $(PREFIX)/share/halide/tools
 	cp $(ROOT_DIR)/tools/halide_image_info.h $(PREFIX)/share/halide/tools
 	cp $(ROOT_DIR)/tools/halide_malloc_trace.h $(PREFIX)/share/halide/tools
 	cp $(ROOT_DIR)/tools/halide_thread_pool.h $(PREFIX)/share/halide/tools
