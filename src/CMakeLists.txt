@@ -539,7 +539,13 @@ foreach (backend IN LISTS Halide_LLVM_COMPONENTS)
 endforeach ()
 
 # GPU backends
-find_package(SPIRV-Headers 1.5.5 REQUIRED HINTS "${Halide_SOURCE_DIR}/dependencies/spirv")
+# CMAKE_FIND_ROOT_PATH_BOTH allows falling back to the vendored headers even
+# when a cross-compilation or vcpkg toolchain sets
+# CMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY with an older SPIRV-Headers package.
+find_package(
+    SPIRV-Headers 1.202610.0 REQUIRED
+    HINTS "${Halide_SOURCE_DIR}/dependencies/spirv" CMAKE_FIND_ROOT_PATH_BOTH
+)
 
 target_link_libraries(Halide PRIVATE "$<BUILD_LOCAL_INTERFACE:SPIRV-Headers::SPIRV-Headers>")
 

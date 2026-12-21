@@ -769,7 +769,10 @@ target_link_libraries(correctness_gpu_allocation_cache PRIVATE Halide::ThreadPoo
 # Halide library itself is unconditionally built with. The SPIRV-Headers
 # import target set up in src/CMakeLists.txt is directory-scoped there, so we
 # need our own find_package call to see it here.
-find_package(SPIRV-Headers 1.5.5 REQUIRED HINTS "${Halide_SOURCE_DIR}/dependencies/spirv")
+find_package(
+    SPIRV-Headers 1.202610.0 REQUIRED
+    HINTS "${Halide_SOURCE_DIR}/dependencies/spirv" CMAKE_FIND_ROOT_PATH_BOTH
+)
 target_include_directories(correctness_spirv_ir PRIVATE "${Halide_SOURCE_DIR}/src")
 target_link_libraries(correctness_spirv_ir PRIVATE SPIRV-Headers::SPIRV-Headers)
 target_compile_definitions(correctness_spirv_ir PRIVATE WITH_SPIRV)
