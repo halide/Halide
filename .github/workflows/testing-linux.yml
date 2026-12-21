@@ -15,6 +15,7 @@ on:
       - ".lldbinit"
       - ".github/**"
       - "!.github/workflows/testing-linux.yml"
+      - "!.github/scripts/**"
       - "packaging/**"
       - "tools/halidoscope/**"
       - "**/Makefile"
@@ -53,30 +54,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo dpkg --add-architecture i386
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 \
+          .github/scripts/apt-install.sh \
             gcc-multilib \
             g++-multilib \
             libpython3.12-stdlib:i386 \
@@ -85,22 +63,14 @@ jobs:
             libjpeg-dev:i386
           # Unpack the interpreter privately rather than replacing system Python.
           cd "$RUNNER_TEMP"
-          apt_run apt-get download -o Acquire::Retries=5 python3.12-minimal:i386
+          "${GITHUB_WORKSPACE}/.github/scripts/retry.sh" \
+            apt-get download -o Acquire::Retries=5 python3.12-minimal:i386
           dpkg-deb --extract python3.12-minimal_*_i386.deb python32
           echo "${RUNNER_TEMP}/python32/usr/bin" >> "$GITHUB_PATH"
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry setarch i686 bash -ec "
+          .github/scripts/retry.sh setarch i686 bash -ec "
             CC='gcc -m32' CXX='g++ -m32' AR=gcc-ar RANLIB=gcc-ranlib \
             uv sync --frozen --python 'cpython-3.12-linux-x86-gnu' --group '${{ matrix.uv_group }}' --no-install-workspace
           "
@@ -156,42 +126,11 @@ jobs:
       - uses: astral-sh/setup-uv@v7
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev zstd
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev zstd
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -253,42 +192,11 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -358,42 +266,11 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -466,42 +343,11 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -630,42 +476,11 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -734,42 +549,11 @@ jobs:
           node-version: "25"
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-llvm-main --group ci-wasm --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-llvm-main --group ci-wasm --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -812,42 +596,11 @@ jobs:
       - uses: astral-sh/setup-uv@v7
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
 
       - name: Sync CI environment
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-llvm-main --no-install-workspace
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-llvm-main --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -908,29 +661,7 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev python3-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev python3-dev
 
       - uses: actions/setup-java@v6
         with:
@@ -1018,30 +749,7 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 \
-            libpng-dev libjpeg-dev python3-dev ninja-build gcc-arm-none-eabi qemu-system-arm
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev python3-dev ninja-build gcc-arm-none-eabi qemu-system-arm
 
       - name: Build HelloBaremetal (host target)
         working-directory: apps/HelloBaremetal
