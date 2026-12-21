@@ -51,7 +51,7 @@ add_test(
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(camera_pipe_rungen ${camera_pipe_registration})
 target_link_libraries(camera_pipe_rungen PRIVATE Halide::RunGenMain camera_pipe_pipeline)
 

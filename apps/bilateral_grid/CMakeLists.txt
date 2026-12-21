@@ -61,7 +61,7 @@ add_test(
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(bilateral_grid_rungen ${bilateral_grid_registration})
 target_link_libraries(bilateral_grid_rungen PRIVATE Halide::RunGenMain bilateral_grid_pipeline)
 add_test(

@@ -60,7 +60,7 @@ else ()
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(lens_blur_rungen ${lens_blur_registration})
 target_link_libraries(lens_blur_rungen PRIVATE Halide::RunGenMain lens_blur_pipeline)
 add_custom_target(lens_blur DEPENDS lens_blur_filter lens_blur_rungen)

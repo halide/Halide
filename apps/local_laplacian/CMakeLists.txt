@@ -56,7 +56,7 @@ add_test(
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(local_laplacian_rungen ${local_laplacian_registration})
 target_link_libraries(local_laplacian_rungen PRIVATE Halide::RunGenMain local_laplacian_pipeline)
 add_custom_target(local_laplacian DEPENDS local_laplacian_process local_laplacian_rungen)

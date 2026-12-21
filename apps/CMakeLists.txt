@@ -7,9 +7,8 @@ project(Halide_apps)
 
 enable_testing()
 
-if (CMAKE_SYSTEM_NAME MATCHES "Windows")
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
-endif ()
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/images" DESTINATION "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 
 if (CMAKE_SYSTEM_NAME MATCHES "Windows" AND VCPKG_APPLOCAL_DEPS)
     # vcpkg's z-applocal deployment tool can crash the build if it loses a race
@@ -27,6 +26,20 @@ else ()
     option(ENABLE_APPS_HANNK "Build apps/hannk" ON)
 endif ()
 
+function(_Halide_collect_subdirs dir out_var)
+    set(_result "${dir}")
+    get_directory_property(_subs DIRECTORY "${dir}" SUBDIRECTORIES)
+    foreach (_sub IN LISTS _subs)
+        _Halide_collect_subdirs("${_sub}" _nested)
+        list(APPEND _result ${_nested})
+    endforeach ()
+    set(${out_var} "${_result}" PARENT_SCOPE)
+endfunction()
+
+# Add an example app subdirectory and apply Halide CI's test conventions
+# (labels, default WORKING_DIRECTORY in bin/, Success!/[SKIP] regexes, and
+# Halide_GPUTests target registration) without requiring boilerplate inside
+# individual app CMakeLists.txt files.
 function(add_app app_name)
     set(options NO_GPU EXIT_CODE_ONLY)
     cmake_parse_arguments(ARG "${options}" "" "" ${ARGN})
@@ -37,127 +50,76 @@ function(add_app app_name)
         return()
     endif ()
 
-    set(_Halide_current_app_name "${app_name}")
-    if (ARG_NO_GPU)
-        set(_Halide_current_app_is_gpu FALSE)
-    else ()
-        set(_Halide_current_app_is_gpu TRUE)
-    endif ()
-    set(_Halide_current_app_exit_code_only "${ARG_EXIT_CODE_ONLY}")
-    set_property(GLOBAL PROPERTY _Halide_current_app_test_dirs "")
-    set_property(GLOBAL PROPERTY _Halide_current_app_test_names "")
-
     add_subdirectory(${app_name})
 
-    # Re-ensure the gpu label survives even if an app explicitly called
-    # set_tests_properties(... PROPERTIES LABELS ...).
-    if (_Halide_current_app_is_gpu)
-        get_property(_test_dirs GLOBAL PROPERTY _Halide_current_app_test_dirs)
-        get_property(_test_names GLOBAL PROPERTY _Halide_current_app_test_names)
-        foreach (_test_dir _test_name IN ZIP_LISTS _test_dirs _test_names)
-            get_property(_labels TEST "${_test_name}" DIRECTORY "${_test_dir}" PROPERTY LABELS)
-            if (NOT "gpu" IN_LIST _labels)
-                set_property(TEST "${_test_name}"
-                    DIRECTORY "${_test_dir}"
+    _Halide_collect_subdirs("${CMAKE_CURRENT_SOURCE_DIR}/${app_name}" _app_dirs)
+    foreach (_dir IN LISTS _app_dirs)
+        get_directory_property(_tests DIRECTORY "${_dir}" TESTS)
+        foreach (_test IN LISTS _tests)
+            get_property(_labels TEST "${_test}" DIRECTORY "${_dir}" PROPERTY LABELS)
+            if (NOT "${app_name}" IN_LIST _labels)
+                set_property(TEST "${_test}"
+                    DIRECTORY "${_dir}"
                     APPEND
-                    PROPERTY LABELS gpu
+                    PROPERTY LABELS "${app_name}"
                 )
             endif ()
+            if (NOT ARG_NO_GPU AND NOT "gpu" IN_LIST _labels)
+                set_property(TEST "${_test}" DIRECTORY "${_dir}" APPEND PROPERTY LABELS gpu)
+            endif ()
+
+            get_property(_wd TEST "${_test}" DIRECTORY "${_dir}" PROPERTY WORKING_DIRECTORY)
+            if (NOT _wd)
+                set_property(TEST "${_test}"
+                    DIRECTORY "${_dir}"
+                    PROPERTY WORKING_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
+                )
+            endif ()
+
+            get_property(
+                _skip_re
+                TEST "${_test}"
+                DIRECTORY "${_dir}"
+                PROPERTY SKIP_REGULAR_EXPRESSION
+            )
+            if (NOT _skip_re)
+                set_property(TEST "${_test}"
+                    DIRECTORY "${_dir}"
+                    PROPERTY SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
+                )
+            endif ()
+
+            if (NOT ARG_EXIT_CODE_ONLY)
+                get_property(
+                    _pass_re
+                    TEST "${_test}"
+                    DIRECTORY "${_dir}"
+                    PROPERTY PASS_REGULAR_EXPRESSION
+                )
+                if (NOT _pass_re)
+                    set_property(TEST "${_test}"
+                        DIRECTORY "${_dir}"
+                        PROPERTY PASS_REGULAR_EXPRESSION "Success!|BEST_TIME_MSEC_PER_ITER"
+                    )
+                endif ()
+            endif ()
         endforeach ()
-    endif ()
-endfunction()
 
-# Mea culpa: wrap CMake's built-in add_test() so individual app CMakeLists.txt
-# files stay self-contained, nothing-up-my-sleeves examples with bare add_test()
-# calls (referencing relative paths like `images/rgb.png`), while top-level
-# apps/ centrally stages referenced `apps/images/*` files once into the build
-# root, defaults test WORKING_DIRECTORY there, and applies Halide CI's test
-# conventions (labels, Success!/[SKIP] regexes, missing-image guards, and
-# Halide_GPUTests bundle registration). Apps that need custom test properties
-# (e.g. WORKING_DIRECTORY, ENVIRONMENT, FIXTURES, or a custom
-# PASS_REGULAR_EXPRESSION) can still pass WORKING_DIRECTORY to add_test() or
-# call set_tests_properties() afterward to override the defaults set here.
-function(add_test)
-    cmake_parse_arguments(
-        ARG
-        "COMMAND_EXPAND_LISTS"
-        "NAME;WORKING_DIRECTORY"
-        "COMMAND;CONFIGURATIONS"
-        ${ARGN}
-    )
-
-    if (NOT ARG_NAME OR NOT ARG_COMMAND)
-        _add_test(${ARGN})
-        return()
-    endif ()
-
-    cmake_path(SET _images_dir NORMALIZE "${Halide_apps_SOURCE_DIR}/images")
-    cmake_path(SET _staged_images_dir NORMALIZE "${Halide_apps_BINARY_DIR}/images")
-    set(_bundle_args "")
-    list(LENGTH ARG_COMMAND _cmd_len)
-    if (_cmd_len GREATER 1)
-        list(SUBLIST ARG_COMMAND 1 -1 _raw_args)
-    else ()
-        set(_raw_args "")
-    endif ()
-
-    foreach (_token IN LISTS _raw_args)
-        if (_token MATCHES "^images/([^/]+)$")
-            set(_img_name "${CMAKE_MATCH_1}")
-            set(_src_image "${_images_dir}/${_img_name}")
-            if (NOT EXISTS "${_src_image}")
-                return()
-            endif ()
-            if (NOT _images_dir STREQUAL _staged_images_dir)
-                file(MAKE_DIRECTORY "${_staged_images_dir}")
-                file(CREATE_LINK "${_src_image}" "${_staged_images_dir}/${_img_name}" COPY_ON_ERROR)
-            endif ()
-            list(APPEND _bundle_args "${_src_image}")
-        else ()
-            list(APPEND _bundle_args "${_token}")
+        if (NOT ARG_NO_GPU AND COMMAND halide_register_gpu_target)
+            get_directory_property(_targets DIRECTORY "${_dir}" BUILDSYSTEM_TARGETS)
+            foreach (_target IN LISTS _targets)
+                get_target_property(_target_type "${_target}" TYPE)
+                if (NOT _target_type STREQUAL "EXECUTABLE")
+                    continue()
+                endif ()
+                get_target_property(_link_libs "${_target}" LINK_LIBRARIES)
+                if ("Halide::Generator" IN_LIST _link_libs)
+                    continue()
+                endif ()
+                halide_register_gpu_target("${_target}")
+            endforeach ()
         endif ()
     endforeach ()
-
-    _add_test(${ARGN})
-
-    set(_labels "${_Halide_current_app_name}")
-    set(_is_rungen_benchmark FALSE)
-    if ("--benchmarks=all" IN_LIST ARG_COMMAND AND "--parsable_output" IN_LIST ARG_COMMAND)
-        set(_is_rungen_benchmark TRUE)
-        list(APPEND _labels benchmark_apps)
-    endif ()
-    if (_Halide_current_app_is_gpu)
-        list(APPEND _labels gpu)
-    endif ()
-
-    set_tests_properties(
-        "${ARG_NAME}"
-        PROPERTIES
-        LABELS "${_labels}"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-
-    if (NOT ARG_WORKING_DIRECTORY)
-        set_tests_properties("${ARG_NAME}" PROPERTIES WORKING_DIRECTORY "${Halide_apps_BINARY_DIR}")
-    endif ()
-
-    if (_is_rungen_benchmark)
-        set_tests_properties(
-            "${ARG_NAME}"
-            PROPERTIES
-            PASS_REGULAR_EXPRESSION "BEST_TIME_MSEC_PER_ITER"
-        )
-    elseif (NOT _Halide_current_app_exit_code_only)
-        set_tests_properties("${ARG_NAME}" PROPERTIES PASS_REGULAR_EXPRESSION "Success!")
-    endif ()
-
-    set_property(GLOBAL APPEND PROPERTY _Halide_current_app_test_dirs "${CMAKE_CURRENT_SOURCE_DIR}")
-    set_property(GLOBAL APPEND PROPERTY _Halide_current_app_test_names "${ARG_NAME}")
-
-    if (_Halide_current_app_is_gpu AND COMMAND halide_register_gpu_test)
-        list(GET ARG_COMMAND 0 _target)
-        halide_register_gpu_test(NAME "${ARG_NAME}" TARGET "${_target}" ARGS ${_bundle_args})
-    endif ()
 endfunction()
 
 # TODO: most of the apps need to be smartened to be crosscompilable under wasm.
@@ -172,6 +134,12 @@ endif ()
 if (EXISTS "${CMAKE_CURRENT_LIST_DIR}/../cmake/HalideGPUTestBundle.cmake")
     list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/../cmake")
     include(HalideGPUTestBundle)
+    install(
+        DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/images"
+        DESTINATION .
+        COMPONENT Halide_GPUTests
+        EXCLUDE_FROM_ALL
+    )
 endif ()
 
 # keep-sorted start case=no ignore_prefixes=#

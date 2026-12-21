@@ -131,18 +131,7 @@ function(add_halide_test TARGET)
     endforeach ()
 
     if ("gpu" IN_LIST args_GROUPS)
-        set(_gpu_test_args "")
-        list(LENGTH args_COMMAND _cmd_len)
-        if (_cmd_len GREATER 1)
-            list(SUBLIST args_COMMAND 1 -1 _gpu_test_args)
-        endif ()
-        list(APPEND _gpu_test_args ${args_ARGS})
-        halide_register_gpu_test(
-            NAME "${TARGET}"
-            TARGET "${TARGET}"
-            ARGS ${_gpu_test_args}
-            AMBIENT_JIT_TARGET
-        )
+        halide_register_gpu_target("${TARGET}")
     endif ()
 
 endfunction()

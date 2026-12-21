@@ -41,7 +41,7 @@ target_link_libraries(
 add_test(NAME nl_means_process COMMAND nl_means_process images/rgb.png 7 7 0.12 out-nl-means.png)
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(nl_means_rungen ${nl_means_registration})
 target_link_libraries(nl_means_rungen PRIVATE Halide::RunGenMain nl_means_pipeline)
 add_custom_target(nl_means DEPENDS nl_means_process nl_means_rungen)

@@ -47,7 +47,7 @@ add_test(
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(stencil_chain_rungen ${stencil_chain_registration})
 target_link_libraries(stencil_chain_rungen PRIVATE Halide::RunGenMain stencil_chain_pipeline)
 add_custom_target(stencil_chain DEPENDS stencil_chain_process stencil_chain_rungen)
