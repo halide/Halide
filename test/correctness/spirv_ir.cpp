@@ -1,11 +1,82 @@
 #include "Halide.h"
+#include "halide_test_dirs.h"
 
 // SpirvIR.h is an internal-only header (not part of the public Halide.h
 // umbrella) used to construct SPIR-V modules for the Vulkan backend.
 #include "SpirvIR.h"
 
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
 using namespace Halide;
 using namespace Halide::Internal;
+namespace fs = std::filesystem;
+
+namespace {
+
+void set_spirv_dump_file(const std::string &name) {
+#ifdef _WIN32
+    internal_assert(_putenv_s("HL_SPIRV_DUMP_FILE", name.c_str()) == 0);
+#else
+    internal_assert(setenv("HL_SPIRV_DUMP_FILE", name.c_str(), 1) == 0);
+#endif
+}
+
+void verify_vulkan_spirv_version(const std::string &name, const Target &target,
+                                 bool dynamic_workgroup, uint32_t expected_version) {
+    Var x("x"), xo("xo"), xi("xi");
+    ImageParam input(Int(32), 1, "input");
+    Param<int> block_size("block_size");
+    Func output(name);
+    output(x) = input(x) + 1;
+    if (dynamic_workgroup) {
+        output.gpu_tile(x, xo, xi, block_size);
+    } else {
+        output.gpu_tile(x, xo, xi, 32);
+    }
+
+    for (const auto &entry : fs::directory_iterator(".")) {
+        const fs::path path = entry.path();
+        if (path.extension() == ".spv" && path.filename().string().rfind(name + "_k", 0) == 0) {
+            fs::remove(path);
+        }
+    }
+
+    set_spirv_dump_file(name + ".spv");
+    if (dynamic_workgroup) {
+        output.compile_to_object(get_test_tmp_dir() + name + ".obj", {input, block_size}, name, target);
+    } else {
+        output.compile_to_object(get_test_tmp_dir() + name + ".obj", {input}, name, target);
+    }
+
+    int modules = 0;
+    for (const auto &entry : fs::directory_iterator(".")) {
+        const fs::path path = entry.path();
+        if (path.extension() != ".spv" || path.filename().string().rfind(name + "_k", 0) != 0) {
+            continue;
+        }
+        ++modules;
+        std::ifstream file(path, std::ios::binary);
+        std::vector<char> bytes((std::istreambuf_iterator<char>(file)), {});
+        file.close();
+        internal_assert(bytes.size() % sizeof(uint32_t) == 0);
+        std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+        std::memcpy(words.data(), bytes.data(), bytes.size());
+        internal_assert(words.size() >= 5 && words[0] == SpvMagicNumber);
+        internal_assert(words[1] == expected_version)
+            << "Expected SPIR-V version 0x" << std::hex << expected_version
+            << ", got 0x" << words[1] << std::dec << " for target " << target.to_string() << "\n";
+        fs::remove(path);
+    }
+    internal_assert(modules > 0) << "No SPIR-V dump for " << name << "\n";
+}
+
+}  // namespace
 
 int main(int argc, char **argv) {
     SpvBinary binary;
@@ -53,6 +124,11 @@ int main(int argc, char **argv) {
 
     binary.clear();
     builder.encode(binary);
+
+    // Verify SPIR-V version selection and dynamic workgroup compilation for Vulkan targets.
+    verify_vulkan_spirv_version("spirv_vk_v10", Target("host-vulkan-vk_v10"), false, 0x00010000);
+    verify_vulkan_spirv_version("spirv_vk_v13", Target("host-vulkan-vk_v13"), true, 0x00010200);
+    verify_vulkan_spirv_version("spirv_vk_v14", Target("host-vulkan-vk_v14"), true, 0x00010200);
 
     printf("Success!\n");
     return 0;

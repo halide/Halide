@@ -7,10 +7,11 @@ cd -- "$(dirname -- "$0")" || exit 1
 GIT_BRANCH="$1"
 if [ -z "$GIT_BRANCH" ]; then
     echo "error: usage: $0 <git-branch>"
-    echo "remark: the current <git-branch> is vulkan-sdk-1.3.296"
+    echo "remark: the current <git-branch> is vulkan-sdk-1.4.328"
     exit 1
 fi
 
+rm -rf vulkan
 mkdir -p vulkan
 
 cleanup() {

@@ -1667,6 +1667,7 @@ typedef enum halide_target_feature_t {
     halide_target_feature_no_metadata,            ///< Don't emit the _argv() and _metadata() entry points for exported functions, keeping the argument names and target string out of the binary.
     halide_target_feature_arm64e,                 ///< Enable Apple ARM64e pointer authentication ABI (requires ARMv8.3a; 64-bit iOS/macOS only).
     halide_target_feature_arm64e_x1,              ///< Enable Apple ARM64e.x1 pointer authentication and checked pointer arithmetic ABI (FEAT_PAuth_LR and FEAT_CPA2; 64-bit iOS/macOS only).
+    halide_target_feature_vulkan_version14,       ///< Enable Vulkan v1.4 runtime target support.
     halide_target_feature_end                     ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
 } halide_target_feature_t;
 

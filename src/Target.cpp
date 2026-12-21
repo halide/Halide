@@ -470,8 +470,10 @@ Target::Feature calculate_host_vulkan_capability(Target t) {
         return Target::VulkanV10;
     } else if (ver < 13) {
         return Target::VulkanV12;
-    } else {
+    } else if (ver < 14) {
         return Target::VulkanV13;
+    } else {
+        return Target::VulkanV14;
     }
 }
 
@@ -695,6 +697,7 @@ const std::map<std::string, Target::Feature> feature_name_map = {
     {"vk_v10", Target::VulkanV10},
     {"vk_v12", Target::VulkanV12},
     {"vk_v13", Target::VulkanV13},
+    {"vk_v14", Target::VulkanV14},
     {"semihosting", Target::Semihosting},
     {"avx10_1", Target::AVX10_1},
     {"x86apx", Target::X86APX},
@@ -887,7 +890,8 @@ bool merge_string(Target &t, const std::string &target) {
         t.has_feature(Target::Vulkan) &&
         !t.has_feature(Target::VulkanV10) &&
         !t.has_feature(Target::VulkanV12) &&
-        !t.has_feature(Target::VulkanV13)) {
+        !t.has_feature(Target::VulkanV13) &&
+        !t.has_feature(Target::VulkanV14)) {
         // Detect host vulkan capability
         t.set_feature(get_host_vulkan_capability(t));
     }
@@ -1611,6 +1615,9 @@ int Target::get_vulkan_capability_lower_bound() const {
     if (has_feature(Target::VulkanV13)) {
         return 13;
     }
+    if (has_feature(Target::VulkanV14)) {
+        return 14;
+    }
     return 10;
 }
 
@@ -1962,6 +1969,7 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
         VulkanV10,
         VulkanV12,
         VulkanV13,
+        VulkanV14,
 
         HLSL_SM60,
         HLSL_SM61,
@@ -2125,6 +2133,9 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
     }
     if (vulkan_capability < 13) {
         output.features.reset(VulkanV13);
+    }
+    if (vulkan_capability < 14) {
+        output.features.reset(VulkanV14);
     }
 
     // Pick tight lower bound for D3D12Compute SM version. Use fall-through to clear redundant features
