@@ -62,14 +62,26 @@ jobs:
           arch: ${{ matrix.arch }}
 
       - name: Sync CI environment
+        env:
+          UV_HTTP_TIMEOUT: 120
         run: |
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+
           # Use a supported 64-bit tooling Python, but keep LLVM and the C++
           # target 32-bit. halide-llvm's prefix helper is platform-independent.
           LLVM_VER=$(uv export --group '${{ matrix.uv_group }}' --no-emit-project \
             | awk -F'==' '/^halide-llvm==/ { gsub(/ .*/, "", $2); print $2 }')
 
-          uv sync --frozen --python '${{ matrix.python }}' --group ci-base --no-install-workspace
-          uv pip install --python-platform i686-pc-windows-msvc --only-binary :all: \
+          retry uv sync --frozen --python '${{ matrix.python }}' --group ci-base --no-install-workspace
+          retry uv pip install --python-platform i686-pc-windows-msvc --only-binary :all: \
             --extra-index-url https://pypi.halide-lang.org/simple/ \
             "halide-llvm==${LLVM_VER}"
 
