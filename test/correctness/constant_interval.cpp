@@ -69,6 +69,15 @@ void test_constant_integer_bounds_of_select() {
 int main(int argc, char **argv) {
     test_constant_integer_bounds_of_select();
 
+    // The quotient INT64_MIN / -1 is 2^63, which has no int64 upper bound.
+    {
+        ConstantInterval q = ConstantInterval(INT64_MIN, -((int64_t)1 << 62)) / ConstantInterval(-2, -1);
+        if (q.max_defined) {
+            std::cout << "Error: [INT64_MIN, -2^62] / [-2, -1] = " << q << "\n";
+            exit(1);
+        }
+    }
+
     for (int i = 0; i < 1000; i++) {
         std::vector<std::pair<ConstantInterval, int64_t>> values;
         for (int j = 0; j < 10; j++) {

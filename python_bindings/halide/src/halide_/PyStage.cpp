@@ -1,9 +1,18 @@
 #include "PyStage.h"
 
 #include "PyScheduleMethods.h"
+#include "PyTuple.h"
 
 namespace Halide {
 namespace PythonBindings {
+
+namespace {
+
+py::tuple stage_values(const Stage &stage) {
+    return to_python_tuple(stage.values());
+}
+
+}  // namespace
 
 void define_stage(py::module_ &m) {
     auto stage_class =
@@ -13,6 +22,8 @@ void define_stage(py::module_ &m) {
 
             .def("dump_argument_list", &Stage::dump_argument_list)
             .def("name", &Stage::name)
+            .def("value", &Stage::value)
+            .def("values", &stage_values)
 
             .def("stream_stores", &Stage::stream_stores)
             .def("stream_loads", static_cast<Stage &(Stage::*)()>(&Stage::stream_loads))

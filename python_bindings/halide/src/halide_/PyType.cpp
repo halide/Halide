@@ -89,12 +89,14 @@ void define_type(py::module_ &m) {
         .def_ro("fields", &StructTypeInfo::fields)
         .def_ro("offsets", &StructTypeInfo::offsets)
         .def_ro("total_bytes", &StructTypeInfo::total_bytes)
+        .def("alignment", &StructTypeInfo::alignment)
         .def("find_field", &StructTypeInfo::find_field, py::arg("name"));
 
     py::class_<Type>(m, "Type")
         .def(py::init<>())
         .def(py::init<halide_type_code_t, int, int>(), py::arg("code"), py::arg("bits"), py::arg("lanes"))
         .def("bytes", &Type::bytes)
+        .def("alignment", &Type::alignment)
         .def("code", &Type::code)
         .def("bits", &Type::bits)
         .def("lanes", &Type::lanes)

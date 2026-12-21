@@ -140,6 +140,8 @@ struct thread_parker {
 }  // namespace Runtime
 }  // namespace Halide
 
+// No clock module is linked into QuRT runtimes.
+#define HALIDE_SPIN_WITHOUT_CLOCK
 #include "synchronization_common.h"
 
 #include "thread_pool_common.h"

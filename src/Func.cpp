@@ -371,6 +371,17 @@ bool dim_match(const Dim &candidate, const VarOrRVar &var) {
 
 }  // namespace
 
+Expr Stage::value() const {
+    user_assert(definition.values().size() == 1)
+        << "Can't call Stage::value() on " << name()
+        << ", because it has multiple values. Use Stage::values() instead.\n";
+    return definition.values()[0];
+}
+
+Tuple Stage::values() const {
+    return Tuple(definition.values());
+}
+
 std::string Stage::name() const {
     std::string stage_name = (stage_index == 0) ? function.name() : function.name() + ".update(" + std::to_string(stage_index - 1) + ")";
     return stage_name;
@@ -2974,6 +2985,20 @@ Func &Func::gpu_max_registers(DeviceAPI device_api, int n) {
                      << ", which offers no equivalent and will ignore it.\n";
     }
     func.schedule().gpu_max_registers() = n;
+    return *this;
+}
+
+Func &Func::gpu_min_resident_blocks(DeviceAPI device_api, int n) {
+    invalidate_cache();
+    user_assert(n >= 0) << "gpu_min_resident_blocks must be given a non-negative number "
+                        << "of blocks, but " << name() << " was given " << n
+                        << ".\n";
+    if (device_api != DeviceAPI::CUDA) {
+        user_warning << "gpu_min_resident_blocks only has an effect when compiling for "
+                     << "CUDA. " << name() << " requested it for "
+                     << device_api << ", which offers no equivalent and will ignore it.\n";
+    }
+    func.schedule().gpu_min_resident_blocks() = n;
     return *this;
 }
 

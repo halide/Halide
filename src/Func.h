@@ -119,6 +119,20 @@ public:
     /** Return the name of this stage, e.g. "f.update(2)" */
     std::string name() const;
 
+    /** The right-hand side of the definition this Stage refers to: the pure
+     * definition for Stage(f), the update definition for f.update(i), and the
+     * specialization's own definition for a Stage returned by specialize()
+     * (whereas Func::value() and Func::update_value() always return the
+     * unspecialized definition). The result reflects every schedule-time
+     * rewrite of that definition so far, e.g. by eager_inline(), rfactor(),
+     * or hoist_invariants(). It may contain Let nodes. value() is an error if
+     * the definition is Tuple-valued; values() returns a Tuple with one
+     * element for a single-valued definition. */
+    // @{
+    Expr value() const;
+    Tuple values() const;
+    // @}
+
     /** Calling rfactor() on an associative update definition a Func will split
      * the update into an intermediate which computes the partial results and
      * replaces the current update definition with a new definition which merges
@@ -2857,6 +2871,17 @@ public:
      * has no effect. Even for CUDA it only takes effect when the PTX version in
      * use has the .maxnreg directive. */
     Func &gpu_max_registers(DeviceAPI device_api, int n);
+
+    /** Tell the GPU compiler how many blocks of the kernel this Func's loop
+     * over gpu blocks becomes should fit on one of the GPU's processors at
+     * once. The compiler limits per-block resources, such as registers, to
+     * meet that target. Zero, which is what an unscheduled Func gets, leaves
+     * the choice to the compiler.
+     *
+     * The device API must be given explicitly and must be DeviceAPI::CUDA,
+     * where this becomes the .minnctapersm directive; passing anything else
+     * warns and has no effect. */
+    Func &gpu_min_resident_blocks(DeviceAPI device_api, int n);
 
     /** Use non-temporal (streaming) loads for every direct read this Func's
      * pure (initial) definition makes of another Func. Equivalent to calling
