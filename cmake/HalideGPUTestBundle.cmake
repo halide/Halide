@@ -51,7 +51,8 @@ function(halide_register_gpu_target TARGET_NAME)
     endif ()
 
     install(
-        TARGETS "${TARGET_NAME}" RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
+        TARGETS "${TARGET_NAME}"
+        RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
         RUNTIME DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
     )
 
@@ -123,8 +124,10 @@ function(_Halide_finalize_gpu_test_bundle)
             ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ww][Ii][Nn][Ss][Xx][Ss][/\\\\].*"
         )
         install(
-            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps PRE_EXCLUDE_REGEXES ${_pre_exclude}
-            POST_EXCLUDE_REGEXES ${_post_exclude} DIRECTORIES ${_search_dirs}
+            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
+            PRE_EXCLUDE_REGEXES ${_pre_exclude}
+            POST_EXCLUDE_REGEXES ${_post_exclude}
+            DIRECTORIES ${_search_dirs}
             RUNTIME DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
             LIBRARY DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
@@ -181,8 +184,10 @@ function(_Halide_finalize_gpu_test_bundle)
     elseif (APPLE)
         set(_mac_exclude "^/System/Library/.*" "^/usr/lib/.*")
         install(
-            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps PRE_EXCLUDE_REGEXES ${_mac_exclude}
-            POST_EXCLUDE_REGEXES ${_mac_exclude} DIRECTORIES ${_search_dirs}
+            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
+            PRE_EXCLUDE_REGEXES ${_mac_exclude}
+            POST_EXCLUDE_REGEXES ${_mac_exclude}
+            DIRECTORIES ${_search_dirs}
             LIBRARY DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
             FRAMEWORK DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
@@ -212,9 +217,11 @@ function(_Halide_finalize_gpu_test_bundle)
         )
         set(_post_exclude "^/lib/.*" "^/lib64/.*" "^/usr/lib/.*" "^/usr/lib64/.*")
         install(
-            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps PRE_EXCLUDE_REGEXES ${_pre_exclude}
-            POST_INCLUDE_REGEXES ${_post_include} POST_EXCLUDE_REGEXES ${_post_exclude} DIRECTORIES
-            ${_search_dirs}
+            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
+            PRE_EXCLUDE_REGEXES ${_pre_exclude}
+            POST_INCLUDE_REGEXES ${_post_include}
+            POST_EXCLUDE_REGEXES ${_post_exclude}
+            DIRECTORIES ${_search_dirs}
             LIBRARY DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
     endif ()

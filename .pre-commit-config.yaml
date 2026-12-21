@@ -118,7 +118,7 @@ repos:
       - id: taplo-format
 
   - repo: https://github.com/halide/cmtk-pre-commit
-    rev: v0.2.1
+    rev: v0.3.0
     hooks:
       - id: cmtk
 
