@@ -37,6 +37,7 @@ GPU_SOURCE_RE = re.compile(
 # requiring a GPU or gating their execution on HL_JIT_TARGET having a GPU.
 CORRECTNESS_ALLOWLIST: frozenset[str] = frozenset(
     {
+        "constant_blob_placement.cpp",
         "device_target_mismatch.cpp",
         "extern_device_function_with_no_target_support.cpp",
         "gpu_async_copy_errors.cpp",
