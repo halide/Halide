@@ -2,90 +2,103 @@
 
 #include "ConstantBounds.h"
 #include "Error.h"
+#include "Float16.h"
 #include "IROperator.h"
 #include "IRPrinter.h"
 #include "Interval.h"
-#include "Util.h"
+#include <cfloat>
+#include <cmath>
+#include <limits>
 #include <optional>
+#include <type_traits>
 
 namespace Halide {
 namespace Internal {
 
 namespace {
 
-struct FloatIntFormat {
-    int precision;            // significand bits including implicit leading 1
-    uint64_t max_finite_mag;  // largest finite integer magnitude, clamped to UINT64_MAX
-};
-
-std::optional<FloatIntFormat> float_int_format(Type t) {
-    if (t.is_bfloat()) {
-        if (t.bits() == 16) {
-            return FloatIntFormat{8, UINT64_MAX};
+template<typename F>
+F next_float_toward(F x, bool up) {
+    if constexpr (std::is_same_v<F, float>) {
+        return std::nextafterf(x, up ? std::numeric_limits<float>::infinity() :
+                                       -std::numeric_limits<float>::infinity());
+    } else if constexpr (std::is_same_v<F, double>) {
+        return std::nextafter(x, up ? std::numeric_limits<double>::infinity() :
+                                      -std::numeric_limits<double>::infinity());
+    } else {
+        // IEEE-754 sign-magnitude ordering: incrementing the raw bits moves
+        // away from zero and decrementing moves toward zero (including from
+        // +/-inf to +/-max_finite).
+        internal_assert(!x.is_nan());
+        if (x.is_zero()) {
+            return F::make_from_bits(up ? 1 : (F::sign_mask | 1));
         }
-        return std::nullopt;
-    }
-    if (t.is_float()) {
-        switch (t.bits()) {
-        case 16:
-            return FloatIntFormat{11, 65504};
-        case 32:
-            return FloatIntFormat{24, UINT64_MAX};
-        case 64:
-            return FloatIntFormat{53, UINT64_MAX};
-        default:
-            return std::nullopt;
+        const bool move_away = (up != x.is_negative());
+        if (x.is_infinity() && move_away) {
+            return x;
         }
+        const uint16_t bits = x.to_bits();
+        return F::make_from_bits(static_cast<uint16_t>(move_away ? (bits + 1) : (bits - 1)));
     }
-    return std::nullopt;
 }
 
 // Round integer `v` outward (down if !round_up, up if round_up) to the
-// nearest finite integer representable in the given IEEE floating-point
-// format. Returns std::nullopt if the outward-rounded value overflows the
-// float format or int64_t.
-std::optional<int64_t> round_to_float_int(const FloatIntFormat &fmt, int64_t v, bool round_up) {
-    const bool neg = v < 0;
-    const uint64_t mag = neg ? ((uint64_t)0 - (uint64_t)v) : (uint64_t)v;
-    const bool away = (round_up != neg);
-
-    uint64_t new_mag = mag;
-    if (mag > fmt.max_finite_mag) {
-        if (away) {
+// nearest finite integer representable in floating-point type `F`. Returns
+// std::nullopt if the outward-rounded value overflows `F` or `int64_t`.
+template<typename F>
+std::optional<int64_t> round_to_float_int(int64_t v, bool round_up) {
+    F y = F(v);
+    double d = (double)y;
+    if (!std::isfinite(d) || d >= 0x1p63) {
+        // v rounded to +/-inf or +2^63. Overflow in the outward direction has
+        // no finite int64_t bound; otherwise step one ULP inward to the
+        // largest finite value representable in both F and int64_t.
+        if (round_up == (v > 0)) {
             return std::nullopt;
         }
-        new_mag = fmt.max_finite_mag;
-    } else if (mag > ((uint64_t)1 << fmt.precision)) {
-        const int k = 63 - clz64(mag);
-        const int shift = k - (fmt.precision - 1);
-        const uint64_t step = (uint64_t)1 << shift;
-        const uint64_t mask = step - 1;
-        if ((mag & mask) != 0) {
-            new_mag = away ? ((mag & ~mask) + step) : (mag & ~mask);
-            if (new_mag > fmt.max_finite_mag) {
-                return std::nullopt;
-            }
+        y = next_float_toward(y, round_up);
+        d = (double)y;
+    } else {
+        // -2^63 <= d < 2^63 and d is finite. Because v is an integer, y is an
+        // exact integer as well; if it rounded inward, bump one ULP outward.
+        const int64_t iv = (int64_t)d;
+        if ((round_up && iv < v) || (!round_up && iv > v)) {
+            y = next_float_toward(y, round_up);
+            d = (double)y;
         }
     }
-
-    if (neg) {
-        if (new_mag == ((uint64_t)1 << 63)) {
-            return INT64_MIN;
-        }
-        return -(int64_t)new_mag;
-    }
-    if (new_mag > (uint64_t)INT64_MAX) {
+    if (!std::isfinite(d) || d < -0x1p63 || d >= 0x1p63) {
         return std::nullopt;
     }
-    return (int64_t)new_mag;
+    return (int64_t)d;
 }
 
 }  // namespace
 
 ConstantInterval float_exact_integer_bounds(Type t) {
-    auto fmt = float_int_format(t);
-    internal_assert(fmt.has_value()) << "float_exact_integer_bounds called on unsupported type: " << t << "\n";
-    const int64_t bound = (int64_t)1 << fmt->precision;
+    int precision = 0;
+    if (t.is_bfloat()) {
+        internal_assert(t.bits() == 16)
+            << "float_exact_integer_bounds called on unsupported type: " << t << "\n";
+        precision = bfloat16_t::mantissa_bits + 1;
+    } else if (t.is_float()) {
+        switch (t.bits()) {
+        case 16:
+            precision = float16_t::mantissa_bits + 1;
+            break;
+        case 32:
+            precision = FLT_MANT_DIG;
+            break;
+        case 64:
+            precision = DBL_MANT_DIG;
+            break;
+        default:
+            internal_error << "float_exact_integer_bounds called on unsupported type: " << t << "\n";
+        }
+    } else {
+        internal_error << "float_exact_integer_bounds called on unsupported type: " << t << "\n";
+    }
+    const int64_t bound = (int64_t)1 << precision;
     return ConstantInterval(-bound, bound);
 }
 
@@ -329,13 +342,20 @@ void ConstantInterval::cast_to(const Type &t) {
         // is an exact integer. Round each defined endpoint outward to the
         // nearest representable integer in `t`, dropping it only on overflow
         // of `t` or `int64_t`.
-        auto fmt = float_int_format(t);
-        if (!fmt) {
-            *this = ConstantInterval::everything();
-            return;
-        }
+        auto round = [&](int64_t v, bool round_up) -> std::optional<int64_t> {
+            if (t.is_bfloat() && t.bits() == 16) {
+                return round_to_float_int<bfloat16_t>(v, round_up);
+            } else if (!t.is_bfloat() && t.bits() == 16) {
+                return round_to_float_int<float16_t>(v, round_up);
+            } else if (!t.is_bfloat() && t.bits() == 32) {
+                return round_to_float_int<float>(v, round_up);
+            } else if (!t.is_bfloat() && t.bits() == 64) {
+                return round_to_float_int<double>(v, round_up);
+            }
+            return std::nullopt;
+        };
         if (min_defined) {
-            if (auto rounded = round_to_float_int(*fmt, min, /*round_up=*/false)) {
+            if (auto rounded = round(min, /*round_up=*/false)) {
                 min = *rounded;
             } else {
                 min_defined = false;
@@ -343,7 +363,7 @@ void ConstantInterval::cast_to(const Type &t) {
             }
         }
         if (max_defined) {
-            if (auto rounded = round_to_float_int(*fmt, max, /*round_up=*/true)) {
+            if (auto rounded = round(max, /*round_up=*/true)) {
                 max = *rounded;
             } else {
                 max_defined = false;

@@ -3779,6 +3779,112 @@ bool is_self_reference(const Expr &e, const string &fname) {
     return false;
 }
 
+// Return whether a floating-point expression `e` provably evaluates to a
+// finite exact integer without float arithmetic rounding (an integer-to-float
+// promotion may round, since every finite float produced from an integer is
+// still an exact integer and retype_leaf() preserves rounding promotions as
+// casts).
+bool is_exact_float_integer(const Expr &e,
+                            const FuncValueBounds &fvb,
+                            Scope<ConstantInterval> &bounds_scope,
+                            Scope<bool> &exact_vars,
+                            std::map<Expr, ConstantInterval, ExprCompare> *bounds_cache) {
+    internal_assert(e.type().is_float());
+    const ConstantInterval bounds =
+        constant_integer_bounds(e, bounds_scope, bounds_cache, &fvb);
+    if (!bounds.is_bounded()) {
+        return false;
+    }
+    if (const FloatImm *op = e.as<FloatImm>()) {
+        return Int(64).can_represent(op->value);
+    } else if (const Cast *op = e.as<Cast>()) {
+        if (op->value.type().is_int_or_uint()) {
+            return true;
+        }
+        return op->value.type().is_float() &&
+               is_exact_float_integer(op->value, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Broadcast *op = e.as<Broadcast>()) {
+        return is_exact_float_integer(op->value, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Add *op = e.as<Add>()) {
+        return e.type().can_represent(bounds) &&
+               is_exact_float_integer(op->a, fvb, bounds_scope, exact_vars, bounds_cache) &&
+               is_exact_float_integer(op->b, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Sub *op = e.as<Sub>()) {
+        return e.type().can_represent(bounds) &&
+               is_exact_float_integer(op->a, fvb, bounds_scope, exact_vars, bounds_cache) &&
+               is_exact_float_integer(op->b, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Mul *op = e.as<Mul>()) {
+        return e.type().can_represent(bounds) &&
+               is_exact_float_integer(op->a, fvb, bounds_scope, exact_vars, bounds_cache) &&
+               is_exact_float_integer(op->b, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Min *op = e.as<Min>()) {
+        return is_exact_float_integer(op->a, fvb, bounds_scope, exact_vars, bounds_cache) &&
+               is_exact_float_integer(op->b, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Max *op = e.as<Max>()) {
+        return is_exact_float_integer(op->a, fvb, bounds_scope, exact_vars, bounds_cache) &&
+               is_exact_float_integer(op->b, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const Select *op = e.as<Select>()) {
+        return is_exact_float_integer(op->true_value, fvb, bounds_scope, exact_vars, bounds_cache) &&
+               is_exact_float_integer(op->false_value, fvb, bounds_scope, exact_vars, bounds_cache);
+    } else if (const VectorReduce *op = e.as<VectorReduce>()) {
+        switch (op->op) {
+        case VectorReduce::Add:
+            return float_exact_integer_bounds(e.type()).contains(bounds) &&
+                   is_exact_float_integer(op->value, fvb, bounds_scope, exact_vars, bounds_cache);
+        case VectorReduce::Min:
+        case VectorReduce::Max:
+            return is_exact_float_integer(op->value, fvb, bounds_scope, exact_vars, bounds_cache);
+        default:
+            return false;
+        }
+    } else if (const Shuffle *op = e.as<Shuffle>()) {
+        for (const Expr &v : op->vectors) {
+            if (!is_exact_float_integer(v, fvb, bounds_scope, exact_vars, bounds_cache)) {
+                return false;
+            }
+        }
+        return true;
+    } else if (const Let *op = e.as<Let>()) {
+        const bool val_exact =
+            !op->value.type().is_float() ||
+            is_exact_float_integer(op->value, fvb, bounds_scope, exact_vars, bounds_cache);
+        const ConstantInterval val_bounds =
+            constant_integer_bounds(op->value, bounds_scope, bounds_cache, &fvb);
+        ScopedBinding<ConstantInterval> bind_bounds(bounds_scope, op->name, val_bounds);
+        ScopedBinding<bool> bind_exact(exact_vars, op->name, val_exact);
+        return is_exact_float_integer(op->body, fvb, bounds_scope, exact_vars, nullptr);
+    } else if (const Variable *op = e.as<Variable>()) {
+        const bool *exact = exact_vars.find(op->name);
+        return exact && *exact;
+    } else if (const Call *op = e.as<Call>()) {
+        if (op->is_intrinsic(Call::abs)) {
+            return is_exact_float_integer(op->args[0], fvb, bounds_scope, exact_vars, bounds_cache);
+        } else if (op->is_intrinsic(Call::absd)) {
+            return e.type().can_represent(bounds) &&
+                   is_exact_float_integer(op->args[0], fvb, bounds_scope, exact_vars, bounds_cache) &&
+                   is_exact_float_integer(op->args[1], fvb, bounds_scope, exact_vars, bounds_cache);
+        } else if (op->is_intrinsic(Call::if_then_else) && op->args.size() == 3) {
+            return is_exact_float_integer(op->args[1], fvb, bounds_scope, exact_vars, bounds_cache) &&
+                   is_exact_float_integer(op->args[2], fvb, bounds_scope, exact_vars, bounds_cache);
+        }
+    }
+    return false;
+}
+
+// Integer bounds of `e`, requiring a floating-point `e` to provably compute
+// an exact integer without float arithmetic rounding.
+ConstantInterval exact_integer_bounds(const Expr &e, const FuncValueBounds &fvb) {
+    std::map<Expr, ConstantInterval, ExprCompare> bounds_cache;
+    if (e.type().is_float()) {
+        Scope<ConstantInterval> bounds_scope;
+        Scope<bool> exact_vars;
+        if (!is_exact_float_integer(e, fvb, bounds_scope, exact_vars, &bounds_cache)) {
+            return ConstantInterval::everything();
+        }
+    }
+    return constant_integer_bounds(e, Scope<ConstantInterval>::empty_scope(), &bounds_cache, &fvb);
+}
+
 // Rewrite a factor-free leaf expression `e` to type `t`
 Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
     if (e.type() == t) {
@@ -3786,12 +3892,12 @@ Expr retype_leaf(const Expr &e, Type t, const FuncValueBounds &fvb) {
     }
 
     // An integer retype of a float term is exact only if the term computes an
-    // integer exactly (which constant_integer_bounds() proves iff its result is
-    // bounded). The fold below replaces a float op with a conversion of its
-    // exact result, so it must not see any other term. Truncate it with a
-    // single cast instead, which change_type_prove_safe() then rejects.
-    if (t.is_int_or_uint() && e.type().is_float() && !as_const_float(e) &&
-        !constant_integer_bounds(e, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb).is_bounded()) {
+    // integer without float rounding. The fold below replaces a float op with
+    // a conversion of its exact result, so it must not see any other term.
+    // Truncate it with a single cast instead, which change_type_prove_safe()
+    // then rejects.
+    if (t.is_int_or_uint() && e.type().is_float() &&
+        !exact_integer_bounds(e, fvb).is_bounded()) {
         return Cast::make(t, e);
     }
 
@@ -4074,7 +4180,7 @@ std::optional<std::string> change_type_prove_safe(
         if (const Cast *c = v.as<Cast>()) {
             v = c->value;
         }
-        return constant_integer_bounds(v, Scope<ConstantInterval>::empty_scope(), nullptr, &fvb);
+        return exact_integer_bounds(v, fvb);
     };
 
     // The initial accumulator value must be representable at the new type. Carry
