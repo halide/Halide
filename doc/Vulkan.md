@@ -281,6 +281,45 @@ layers enabled like so:
 $ VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation HL_JIT_TARGET=host-vulkan-vk_int8-vk_int16-vk_int64-vk_float16-vk_float64-vk_v13-debug ./build/test/correctness/correctness_hello_gpu
 ```
 
+## Custom Contexts and Memory Allocators
+
+Applications that already manage their own Vulkan `VkInstance`,
+`VkPhysicalDevice`, `VkDevice`, and `VkQueue` can share them with Halide by
+overriding `halide_vulkan_acquire_context` and `halide_vulkan_release_context`
+(via `halide_set_vulkan_acquire_context` / `halide_set_vulkan_release_context`
+in AOT builds, or `JITHandlers::custom_vulkan_acquire_context` /
+`custom_vulkan_release_context` in JIT builds).
+
+To replace Halide's built-in Vulkan block sub-allocator with a custom allocator
+(such as AMD's VMA), populate a `halide_vulkan_memory_allocator`
+(`{ user_data, allocate, deallocate }`, declared in `HalideRuntimeVulkan.h`) and
+return it from `halide_vulkan_acquire_context` or
+`halide_set_vulkan_create_memory_allocator`:
+
+- `allocate` receives standard Vulkan `VkDeviceSize` (`size`),
+  `VkBufferUsageFlags` (`usage_flags`), and required/preferred
+  `VkMemoryPropertyFlags`, and outputs a bound `VkBuffer`, a persistently mapped
+  `void *` host pointer when `VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT` is requested
+  (e.g. via `VMA_ALLOCATION_CREATE_MAPPED_BIT`), and an opaque allocation token
+  (e.g. `VmaAllocation`) passed back to `deallocate`.
+- Applications keeping Halide's default Vulkan context can override just the
+  allocator via `halide_set_vulkan_create_memory_allocator` and
+  `halide_set_vulkan_destroy_memory_allocator`; applications overriding
+  `acquire_context` without replacing the allocator can call
+  `halide_vulkan_create_memory_allocator` /
+  `halide_vulkan_destroy_memory_allocator`.
+- Buffer cropping (`halide_device_crop` / `halide_device_slice`) and external
+  `VkBuffer` wrapping (`halide_vulkan_wrap_vk_buffer` /
+  `halide_vulkan_detach_vk_buffer`) are handled by Halide's runtime on top of
+  any allocator.
+- Before destroying a custom allocator and `VkDevice`, call
+  `halide_device_release(user_context, halide_vulkan_device_interface())` so
+  Halide frees cached `VkShaderModule`s, `VkPipeline`s, and scalar uniform
+  buffers associated with that device.
+
+See `apps/vulkan_vma/` for a complete example integrating Khronos `Vulkan-Hpp`
+(`vk::raii`) and AMD's Vulkan Memory Allocator (VMA).
+
 ## Current Status
 
 All correctness tests are now passing on tested configs for Linux & Windows
