@@ -111,22 +111,18 @@ function(_Halide_finalize_gpu_test_bundle)
     endif ()
 
     if (WIN32)
-        set(_pre_exclude
-            "api-ms-.*"
-            "ext-ms-.*"
-            "^hvsifiletrust\\.dll$"
-            "^pdmutilities\\.dll$"
-            "(?i)^(nvcuda|opencl|vulkan-1|d3d12|dxgi)\\.dll$"
-            "(?i)^(vcruntime|msvcp|ucrtbase|concrt).*\\.dll$"
-        )
-        set(_post_exclude
-            ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\].*"
-            ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ww][Ii][Nn][Ss][Xx][Ss][/\\\\].*"
-        )
         install(
             RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
-            PRE_EXCLUDE_REGEXES ${_pre_exclude}
-            POST_EXCLUDE_REGEXES ${_post_exclude}
+            PRE_EXCLUDE_REGEXES
+                "api-ms-.*"
+                "ext-ms-.*"
+                "^hvsifiletrust\\.dll$"
+                "^pdmutilities\\.dll$"
+                "(?i)^(nvcuda|opencl|vulkan-1|d3d12|dxgi)\\.dll$"
+                "(?i)^(vcruntime|msvcp|ucrtbase|concrt).*\\.dll$"
+            POST_EXCLUDE_REGEXES
+                ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\].*"
+                ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ww][Ii][Nn][Ss][Xx][Ss][/\\\\].*"
             DIRECTORIES ${_search_dirs}
             RUNTIME DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
             LIBRARY DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
@@ -182,45 +178,43 @@ function(_Halide_finalize_gpu_test_bundle)
             endif ()
         endif ()
     elseif (APPLE)
-        set(_mac_exclude "^/System/Library/.*" "^/usr/lib/.*")
         install(
             RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
-            PRE_EXCLUDE_REGEXES ${_mac_exclude}
-            POST_EXCLUDE_REGEXES ${_mac_exclude}
+            PRE_EXCLUDE_REGEXES "^/System/Library/.*" "^/usr/lib/.*"
+            POST_EXCLUDE_REGEXES "^/System/Library/.*" "^/usr/lib/.*"
             DIRECTORIES ${_search_dirs}
             LIBRARY DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
             FRAMEWORK DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
     else ()
-        set(_pre_exclude
-            ".*libcuda\\.so.*"
-            ".*libnvidia-.*"
-            ".*libOpenCL\\.so.*"
-            ".*libvulkan\\.so.*"
-            ".*libGL.*"
-            ".*libEGL.*"
-            ".*libdrm.*"
-            ".*ld-linux.*"
-            ".*libc\\.so.*"
-            ".*libm\\.so.*"
-            ".*libdl\\.so.*"
-            ".*libpthread\\.so.*"
-            ".*librt\\.so.*"
-            ".*libstdc\\+\\+\\.so.*"
-            ".*libgcc_s\\.so.*"
-        )
-        set(_post_include
-            ".*libHalide\\.so.*"
-            ".*libcudart\\.so.*"
-            ".*libcublas\\.so.*"
-            ".*libcublasLt\\.so.*"
-        )
-        set(_post_exclude "^/lib/.*" "^/lib64/.*" "^/usr/lib/.*" "^/usr/lib64/.*")
         install(
             RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
-            PRE_EXCLUDE_REGEXES ${_pre_exclude}
-            POST_INCLUDE_REGEXES ${_post_include}
-            POST_EXCLUDE_REGEXES ${_post_exclude}
+            PRE_EXCLUDE_REGEXES
+                ".*libcuda\\.so.*"
+                ".*libnvidia-.*"
+                ".*libOpenCL\\.so.*"
+                ".*libvulkan\\.so.*"
+                ".*libGL.*"
+                ".*libEGL.*"
+                ".*libdrm.*"
+                ".*ld-linux.*"
+                ".*libc\\.so.*"
+                ".*libm\\.so.*"
+                ".*libdl\\.so.*"
+                ".*libpthread\\.so.*"
+                ".*librt\\.so.*"
+                ".*libstdc\\+\\+\\.so.*"
+                ".*libgcc_s\\.so.*"
+            POST_INCLUDE_REGEXES
+                ".*libHalide\\.so.*"
+                ".*libcudart\\.so.*"
+                ".*libcublas\\.so.*"
+                ".*libcublasLt\\.so.*"
+            POST_EXCLUDE_REGEXES
+                "^/lib/.*"
+                "^/lib64/.*"
+                "^/usr/lib/.*"
+                "^/usr/lib64/.*"
             DIRECTORIES ${_search_dirs}
             LIBRARY DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
