@@ -27,7 +27,7 @@ uint16_t float_to_float16(T value) {
 
     int exp;
     // Get exponent, with bias already subtracted.
-    std::frexp(value, &exp);
+    (void)std::frexp(value, &exp);
     if (exp > 16) {
         // Too large, return infinity. Per initialization, bits only
         // contains the sign bit, so this is +/-inf.
