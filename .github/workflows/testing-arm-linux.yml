@@ -151,10 +151,18 @@ jobs:
       - name: Build generators (host)
         run: |
           read -r -a app_args <<< "$APPS_CMAKE_ARGS"
-          cmake -G Ninja -S test/generator -B build-generator-host \
+          cmake -G Ninja -S test -B build-generator-host \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local"
-          cmake --build build-generator-host --target Halide_generator_tests-halide_generators
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_CORRECTNESS=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_PERFORMANCE=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF \
+            -DWITH_TEST_GENERATOR=ON
+          cmake --build build-generator-host --target Halide_tests-halide_generators
 
           cmake -G Ninja -S apps -B build-apps-host \
             -DCMAKE_BUILD_TYPE=Release \
@@ -170,10 +178,11 @@ jobs:
 
       - name: Build and test generator tests (arm-32, qemu)
         run: |
-          cmake -G Ninja -S test/generator -B build-generator-arm-32 \
+          cmake -G Ninja -S test -B build-generator-arm-32 \
             --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host"
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host" \
+            -DWITH_TEST_GENERATOR=ON
           cmake --build build-generator-arm-32
           ctest --test-dir build-generator-arm-32 --output-on-failure -j "$(nproc)"
 
