@@ -117,6 +117,17 @@ nanobind_add_module(
     NB_SUPPRESS_WARNINGS model.cpp benchmarking_utils.h common_types.h denormal_disabler.h
 )
 target_link_libraries(model_cpp PRIVATE Halide::Halide onnx_app::oclib)
+if (WIN32)
+    # Python 3.8+ on Windows does not search PATH when loading .pyd extensions;
+    # place runtime DLLs (notably Halide.dll) next to model_cpp.pyd.
+    add_custom_command(
+        TARGET model_cpp
+        POST_BUILD
+        COMMAND
+            "$<$<BOOL:$<TARGET_RUNTIME_DLLS:model_cpp>>:${CMAKE_COMMAND};-E;copy_if_different;$<TARGET_RUNTIME_DLLS:model_cpp>;$<TARGET_FILE_DIR:model_cpp>>"
+        COMMAND_EXPAND_LISTS VERBATIM
+    )
+endif ()
 add_dependencies(onnx model_cpp)
 
 add_test(
