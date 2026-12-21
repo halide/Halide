@@ -23,6 +23,7 @@ tests(
     associativity.cpp
     async_device_copy.cpp
     async_require_fail.cpp
+    atomics_cas_loop.cpp
     atomics_gpu_8_bit.cpp
     atomics_gpu_mutex.cpp
     atomics_self_reference.cpp
@@ -56,6 +57,7 @@ tests(
     bad_rvar_order.cpp
     bad_schedule.cpp
     bad_store_at.cpp
+    benchmark_environment.cpp
     bit_counting.cpp
     bits_known.cpp
     bitwise_ops.cpp
@@ -154,6 +156,7 @@ tests(
     dead_realization_in_specialization.cpp
     debug_helpers.cpp
     debug_log_file.cpp
+    debug_symbols.cpp
     debug_to_file.cpp
     debug_to_file_multiple_outputs.cpp
     debug_to_file_reorder.cpp
@@ -166,6 +169,7 @@ tests(
     deinterleave_lets.cpp
     deinterleave_vector.cpp
     deinterleave_vector_based_ramp.cpp
+    deinterleave_vector_reduce.cpp
     dense_multiramp_index.cpp
     device_buffer_copies_with_profile.cpp
     device_buffer_copy.cpp
@@ -261,6 +265,7 @@ tests(
     gpu_free_sync.cpp
     gpu_give_input_buffers_device_allocations.cpp
     gpu_jit_explicit_copy_to_device.cpp
+    gpu_lanes_conditional_allocation.cpp
     gpu_lanes_reduction.cpp
     gpu_lanes_reduction_codegen.cpp
     gpu_large_alloc.cpp
@@ -286,6 +291,7 @@ tests(
     gpu_register_stored_by_one_thread.cpp
     gpu_register_stored_by_one_warp.cpp
     gpu_reuse_shared_memory.cpp
+    gpu_shared_alloc_loop_liveness.cpp
     gpu_shared_vector_codegen.cpp
     gpu_specialize.cpp
     gpu_store_in_register_with_no_lanes_loop.cpp
@@ -294,6 +300,7 @@ tests(
     gpu_texture.cpp
     gpu_thread_barrier.cpp
     gpu_thread_extent_under_outer_split.cpp
+    gpu_tile_with_amx_host.cpp
     gpu_transpose.cpp
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
@@ -346,6 +353,7 @@ tests(
     intrinsics.cpp
     invalid_gpu_loop_nests.cpp
     inverse.cpp
+    ios_runtime_symbols.cpp
     ir_equality.cpp
     ir_printer.cpp
     irmatch.cpp
@@ -501,6 +509,7 @@ tests(
     skip_stages_cse_bug.cpp
     skip_stages_external_array_functions.cpp
     skip_stages_memoize.cpp
+    skip_stages_specialize.cpp
     sliding_backwards.cpp
     sliding_over_guard_with_if.cpp
     sliding_reduction.cpp
@@ -533,6 +542,7 @@ tests(
     stable_realization_order.cpp
     stack_allocations.cpp
     stage_strided_loads.cpp
+    stage_value.cpp
     stencil_chain_in_update_definitions.cpp
     stmt_to_html.cpp
     storage_folding.cpp
@@ -554,6 +564,7 @@ tests(
     struct_nested_field_store.cpp
     struct_type.cpp
     struct_type_dot_product.cpp
+    struct_type_host_alignment.cpp
     struct_type_record_field_reads.cpp
     sve_codegen_predicated.cpp
     sve_codegen_reinterpret.cpp

@@ -29,8 +29,9 @@
  *     uint64_t get_hwcap();
  *     uint64_t get_hwcap2();
  *
- * Whether a detected feature implies scalable vector registers is returned in
- * ArmDetection, so that a caller who cares can measure their width.
+ * Whether a detected feature implies scalable vector registers or SME2 (and any
+ * OS-reported SME streaming vector length) is returned in ArmDetection, so that
+ * a caller who cares can measure or validate their width.
  */
 
 #ifndef HALIDE_RUNTIME_ARM_CPU_DETECT_H
@@ -72,7 +73,7 @@ struct SysctlByNameOps : Base {
 
     inline bool sysctl_get_int(const char *name, int *value) {
         size_t size = sizeof(*value);
-        return sysctlbyname(name, value, &size, nullptr, 0) == 0;
+        return sysctlbyname(name, value, &size, nullptr, 0) == 0 && size == sizeof(*value);
     }
 };
 #endif
@@ -103,10 +104,16 @@ struct ArmDetection {
      * their width; the runtime doesn't need to do anything with this. */
     bool have_scalable_vector;
 
-    /** SME2 was detected. This is set unconditionally from the hardware
-     * capability bit; libHalide additionally needs local compiler support to
-     * measure the streaming vector length, which this doesn't know about. */
+    /** SME2 was detected. On platforms that do not report the streaming vector
+     * length through the OS (Linux, Windows), libHalide additionally needs
+     * local compiler support to measure it via rdsvl. */
     bool have_sme2;
+
+    /** SME streaming vector length in bits if reported directly by the OS
+     * (e.g., via sysctl on Apple platforms), or 0 if not reported. When
+     * nonzero, the corresponding halide_target_feature_sme_svl* feature has
+     * already been passed to ops.set_feature(). */
+    int sme_streaming_vector_bits;
 };
 
 /** We know how to detect SVE (as opposed to SVE2) on every platform below, but
@@ -131,14 +138,35 @@ void for_each_detectable_arm_feature(Fn fn) {
     fn(halide_target_feature_sve);
     fn(halide_target_feature_sve2);
     fn(halide_target_feature_sme2);
-    // The streaming vector length isn't autodetected (it requires entering
-    // streaming mode to measure, which the runtime doesn't do), but it's still
-    // something the runtime knows how to be asked about.
+    // On Apple platforms, the streaming vector length is detected via sysctl
+    // (hw.optional.arm.sme_max_svl_b) without entering streaming mode. On Linux
+    // and Windows the runtime does not probe the streaming vector length, so
+    // these remain known-but-unavailable there unless a caller overrides
+    // halide_can_use_target_features.
     fn(halide_target_feature_sme_svl128);
     fn(halide_target_feature_sme_svl256);
     fn(halide_target_feature_sme_svl512);
     fn(halide_target_feature_sme_svl1024);
     fn(halide_target_feature_sme_svl2048);
+}
+
+/** Map an SME streaming vector length in bits to its halide_target_feature_t,
+ * or halide_target_feature_end if unsupported. */
+constexpr halide_target_feature_t sme_svl_feature_from_bits(int bits) {
+    switch (bits) {
+    case 128:
+        return halide_target_feature_sme_svl128;
+    case 256:
+        return halide_target_feature_sme_svl256;
+    case 512:
+        return halide_target_feature_sme_svl512;
+    case 1024:
+        return halide_target_feature_sme_svl1024;
+    case 2048:
+        return halide_target_feature_sme_svl2048;
+    default:
+        return halide_target_feature_end;
+    }
 }
 
 namespace detail {
@@ -220,6 +248,13 @@ bool set_sme2_if_present(Ops &ops, bool present) {
     return false;
 }
 
+constexpr halide_target_feature_t sme_svl_feature_from_bytes(int bytes) {
+    if (bytes <= 0 || bytes > 256) {
+        return halide_target_feature_end;
+    }
+    return sme_svl_feature_from_bits(bytes * 8);
+}
+
 }  // namespace detail
 
 /** Detect ARM features from the Linux/Android auxiliary vector. */
@@ -235,7 +270,7 @@ ArmDetection detect_arm_features(Ops &ops, ArmArch arch, AuxvSource) {
         ops.set_feature(halide_target_feature_arm_fp16);
     }
 
-    ArmDetection detection{false, false};
+    ArmDetection detection{false, false, 0};
     if (arch == ArmArch::Arm64) {
         const bool have_sve =
             detail::set_sve_if_enabled(ops, [&] { return (hwcap & detail::hwcap_sve) != 0; });
@@ -266,10 +301,30 @@ ArmDetection detect_arm_features(Ops &ops, ArmArch arch, SysctlSource) {
         ops.set_feature(halide_target_feature_arm_fp16);
     }
 
-    const bool have_sme2 = detail::set_sme2_if_present(
-        ops, detail::sysctl_is_set(ops, "hw.optional.arm.FEAT_SME2"));
+    ArmDetection detection{false, false, 0};
+    if (arch == ArmArch::Arm64 &&
+        detail::sysctl_is_set(ops, "hw.optional.arm.FEAT_SME2")) {
+        // hw.optional.arm.sme_max_svl_b is a base SME (v1+) sysctl in XNU, so
+        // we check FEAT_SME2 first to confirm SME2 specifically (and avoid
+        // querying sme_max_svl_b on non-SME2 hardware). Reading sme_max_svl_b
+        // supplies the exact SVL to both libHalide and the AOT runtime without
+        // executing rdsvl; fail closed if the sysctl is absent, 0, or an
+        // unsupported width rather than advertising SME2 without a matching
+        // sme_svl* feature.
+        int svl_bytes = 0;
+        if (ops.sysctl_get_int("hw.optional.arm.sme_max_svl_b", &svl_bytes)) {
+            const halide_target_feature_t svl_feature =
+                detail::sme_svl_feature_from_bytes(svl_bytes);
+            if (svl_feature != halide_target_feature_end) {
+                ops.set_feature(halide_target_feature_sme2);
+                ops.set_feature(svl_feature);
+                detection.have_sme2 = true;
+                detection.sme_streaming_vector_bits = svl_bytes * 8;
+            }
+        }
+    }
 
-    return {false, have_sme2};
+    return detection;
 }
 
 /** Detect ARM features via IsProcessorFeaturePresent, on Windows. */
@@ -286,7 +341,7 @@ ArmDetection detect_arm_features(Ops &ops, ArmArch arch, WindowsSource) {
         ops.set_feature(halide_target_feature_arm_dot_prod);
     }
 
-    ArmDetection detection{false, false};
+    ArmDetection detection{false, false, 0};
     if (arch == ArmArch::Arm64) {
         const bool have_sve = detail::set_sve_if_enabled(ops, [&]() {
             return ops.processor_feature_present(detail::pf_arm_sve_instructions_available);
@@ -302,7 +357,7 @@ ArmDetection detect_arm_features(Ops &ops, ArmArch arch, WindowsSource) {
 
 template<typename Ops>
 ArmDetection detect_arm_features(Ops &, ArmArch, NullSource) {
-    return {false, false};
+    return {false, false, 0};
 }
 
 /** Detect ARM features via the operation source selected by Ops. */
