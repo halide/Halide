@@ -47,7 +47,9 @@ target_link_libraries(
 # Test that the app actually works!
 add_test(
     NAME camera_pipe_process
-    COMMAND camera_pipe_process images/bayer_raw.png 3700 2.0 50 1.0 out-camera-pipe.png
+    COMMAND
+        camera_pipe_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/bayer_raw.png" 3700 2.0 50 1.0
+        out-camera-pipe.png
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with

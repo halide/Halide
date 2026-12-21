@@ -9,6 +9,7 @@
 #
 # Expected input variables set by the caller:
 #   _Halide_gpu_ctest           Path to the ctest executable
+#   _Halide_gpu_source_dir      Top-level CMake source directory
 #   _Halide_gpu_binary_dir      Top-level CMake binary directory
 #   _Halide_gpu_default_target  Default HL_JIT_TARGET when unset in ENV
 #   _Halide_gpu_registered_bins Semicolon-separated list of installed bin/<exe>
@@ -50,6 +51,11 @@ string(APPEND _lines "if (NOT \"\$ENV{HL_TARGET}\" STREQUAL \"\")\n")
 string(APPEND _lines "    set(_halide_target \"\$ENV{HL_TARGET}\")\n")
 string(APPEND _lines "endif ()\n\n")
 
+set(_real_images_dir "")
+if (DEFINED _Halide_gpu_source_dir AND EXISTS "${_Halide_gpu_source_dir}/images")
+    file(REAL_PATH "${_Halide_gpu_source_dir}/images" _real_images_dir)
+endif ()
+
 string(JSON _num_tests LENGTH "${_json}" tests)
 if (_num_tests GREATER 0)
     math(EXPR _last_test "${_num_tests} - 1")
@@ -86,6 +92,20 @@ if (_num_tests GREATER 0)
             math(EXPR _last_arg "${_cmd_len} - 1")
             foreach (_a RANGE 1 ${_last_arg})
                 string(JSON _arg GET "${_json}" tests ${_i} command ${_a})
+                if (_real_images_dir)
+                    cmake_path(IS_ABSOLUTE _arg _is_abs)
+                    if (_is_abs AND EXISTS "${_arg}" AND NOT IS_DIRECTORY "${_arg}")
+                        file(REAL_PATH "${_arg}" _real_arg)
+                        cmake_path(IS_PREFIX _real_images_dir "${_real_arg}" NORMALIZE _in_images)
+                        if (_in_images)
+                            cmake_path(RELATIVE_PATH _real_arg
+                                BASE_DIRECTORY "${_real_images_dir}"
+                                OUTPUT_VARIABLE _rel_img
+                            )
+                            set(_arg "images/${_rel_img}")
+                        endif ()
+                    endif ()
+                endif ()
                 _Halide_gpu_bundle_quote(_qarg "${_arg}")
                 string(APPEND _cmd_line " ${_qarg}")
             endforeach ()

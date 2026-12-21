@@ -8,7 +8,6 @@ project(Halide_apps)
 enable_testing()
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
-file(COPY "${CMAKE_CURRENT_SOURCE_DIR}/images" DESTINATION "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
 
 if (CMAKE_SYSTEM_NAME MATCHES "Windows" AND VCPKG_APPLOCAL_DEPS)
     # vcpkg's z-applocal deployment tool can crash the build if it loses a race
@@ -37,9 +36,8 @@ function(_Halide_collect_subdirs dir out_var)
 endfunction()
 
 # Add an example app subdirectory and apply Halide CI's test conventions
-# (labels, default WORKING_DIRECTORY in bin/, Success!/[SKIP] regexes, and
-# Halide_GPUTests target registration) without requiring boilerplate inside
-# individual app CMakeLists.txt files.
+# (labels, Success!/[SKIP] regexes, and Halide_GPUTests target registration)
+# without requiring boilerplate inside individual app CMakeLists.txt files.
 function(add_app app_name)
     set(options NO_GPU EXIT_CODE_ONLY)
     cmake_parse_arguments(ARG "${options}" "" "" ${ARGN})
@@ -66,14 +64,6 @@ function(add_app app_name)
             endif ()
             if (NOT ARG_NO_GPU AND NOT "gpu" IN_LIST _labels)
                 set_property(TEST "${_test}" DIRECTORY "${_dir}" APPEND PROPERTY LABELS gpu)
-            endif ()
-
-            get_property(_wd TEST "${_test}" DIRECTORY "${_dir}" PROPERTY WORKING_DIRECTORY)
-            if (NOT _wd)
-                set_property(TEST "${_test}"
-                    DIRECTORY "${_dir}"
-                    PROPERTY WORKING_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
-                )
             endif ()
 
             get_property(

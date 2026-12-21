@@ -65,7 +65,9 @@ target_link_libraries(resize PRIVATE Halide::ImageIO ${FILTERS})
 # Test that the app actually works!
 add_test(
     NAME resize_initial_downsample
-    COMMAND resize images/rgb.png rgb_small.png -i lanczos -t float32 -f 0.125
+    COMMAND
+        resize "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" rgb_small.png -i lanczos -t float32
+        -f 0.125
 )
 set_tests_properties(resize_initial_downsample PROPERTIES FIXTURES_SETUP rgb_small)
 
@@ -79,7 +81,7 @@ foreach (VARIANT IN LISTS VARIANTS)
         set(INPUT rgb_small.png)
     else ()
         set(F 0.5)
-        set(INPUT images/rgb.png)
+        set(INPUT "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png")
     endif ()
     add_test(
         NAME resize_${VARIANT}

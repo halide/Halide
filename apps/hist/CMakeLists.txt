@@ -39,4 +39,7 @@ target_link_libraries(
 add_custom_target(hist DEPENDS hist_filter)
 
 # Test that the app actually works!
-add_test(NAME hist_filter COMMAND hist_filter images/rgba.png out-hist.png)
+add_test(
+    NAME hist_filter
+    COMMAND hist_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out-hist.png
+)

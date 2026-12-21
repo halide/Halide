@@ -52,7 +52,9 @@ target_link_libraries(
 # Test that the app actually works!
 add_test(
     NAME local_laplacian_process
-    COMMAND local_laplacian_process images/rgb.png 8 1 1 out-local-laplacian.png
+    COMMAND
+        local_laplacian_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" 8 1 1
+        out-local-laplacian.png
 )
 
 # RunGen-based benchmark. Run every app benchmark at once with

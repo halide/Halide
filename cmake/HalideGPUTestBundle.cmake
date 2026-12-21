@@ -81,6 +81,7 @@ function(_Halide_finalize_gpu_test_bundle)
     endforeach ()
 
     _Halide_gpu_bundle_quote(_q_ctest "${CMAKE_CTEST_COMMAND}")
+    _Halide_gpu_bundle_quote(_q_source_dir "${CMAKE_SOURCE_DIR}")
     _Halide_gpu_bundle_quote(_q_binary_dir "${CMAKE_BINARY_DIR}")
     _Halide_gpu_bundle_quote(_q_default_target "${_default_target}")
     _Halide_gpu_bundle_quote(_q_registered_bins "${_registered_bins}")
@@ -88,7 +89,7 @@ function(_Halide_finalize_gpu_test_bundle)
         _q_script "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HalideInstallGPUTestfile.cmake"
     )
     set(_install_code
-        "set(_Halide_gpu_ctest ${_q_ctest})\nset(_Halide_gpu_binary_dir ${_q_binary_dir})\nset(_Halide_gpu_default_target ${_q_default_target})\nset(_Halide_gpu_registered_bins ${_q_registered_bins})\ninclude(${_q_script})\n"
+        "set(_Halide_gpu_ctest ${_q_ctest})\nset(_Halide_gpu_source_dir ${_q_source_dir})\nset(_Halide_gpu_binary_dir ${_q_binary_dir})\nset(_Halide_gpu_default_target ${_q_default_target})\nset(_Halide_gpu_registered_bins ${_q_registered_bins})\ninclude(${_q_script})\n"
     )
     install(CODE "${_install_code}" COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL)
 
