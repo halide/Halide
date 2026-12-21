@@ -537,22 +537,26 @@ Expr lossless_cast(Type t,
         ConstantInterval ci = constant_integer_bounds(e, scope, cache, func_bounds);
 
         if (t.can_represent(ci)) {
+            // For floating-point arithmetic, pushing an integer cast through
+            // an op is only lossless if the float op itself cannot round.
+            const bool exact_float_arith = !e.type().is_float() || e.type().can_represent(ci);
+
             // There are certain IR nodes where if the result is expressible
             // using some type, and the args are expressible using that type,
             // then the operation can just be done in that type.
-            if (const Add *op = e.as<Add>()) {
+            if (const Add *op = e.as<Add>(); op && exact_float_arith) {
                 Expr a = lossless_cast(t, op->a, scope, cache, func_bounds);
                 Expr b = lossless_cast(t, op->b, scope, cache, func_bounds);
                 if (a.defined() && b.defined()) {
                     return Add::make(a, b);
                 }
-            } else if (const Sub *op = e.as<Sub>()) {
+            } else if (const Sub *op = e.as<Sub>(); op && exact_float_arith) {
                 Expr a = lossless_cast(t, op->a, scope, cache, func_bounds);
                 Expr b = lossless_cast(t, op->b, scope, cache, func_bounds);
                 if (a.defined() && b.defined()) {
                     return Sub::make(a, b);
                 }
-            } else if (const Mul *op = e.as<Mul>()) {
+            } else if (const Mul *op = e.as<Mul>(); op && exact_float_arith) {
                 Expr a = lossless_cast(t, op->a, scope, cache, func_bounds);
                 Expr b = lossless_cast(t, op->b, scope, cache, func_bounds);
                 if (a.defined() && b.defined()) {
@@ -570,7 +574,7 @@ Expr lossless_cast(Type t,
                 if (a.defined() && b.defined()) {
                     return Max::make(a, b);
                 }
-            } else if (const Mod *op = e.as<Mod>()) {
+            } else if (const Mod *op = e.as<Mod>(); op && !e.type().is_float()) {
                 Expr a = lossless_cast(t, op->a, scope, cache, func_bounds);
                 Expr b = lossless_cast(t, op->b, scope, cache, func_bounds);
                 if (a.defined() && b.defined()) {
@@ -609,7 +613,7 @@ Expr lossless_cast(Type t,
                     }
                 }
             } else if (const VectorReduce *op = e.as<VectorReduce>()) {
-                if ((t.bits() > 1 && op->op == VectorReduce::Add) ||
+                if ((t.bits() > 1 && op->op == VectorReduce::Add && exact_float_arith) ||
                     op->op == VectorReduce::Min ||
                     op->op == VectorReduce::Max) {
                     Expr v = lossless_cast(t.with_lanes(op->value.type().lanes()), op->value, scope, cache, func_bounds);
@@ -631,8 +635,10 @@ Expr lossless_cast(Type t,
             // what we really want is for the expression to be computed in the
             // target type. So we can add a cast to the target type if we want
             // here, but it only makes sense to do it if the expression type has
-            // the same or fewer bits than the target type.
-            if (e.type().bits() <= t.bits()) {
+            // the same or fewer bits than the target type. Skip float inputs:
+            // constant_integer_bounds() encloses fractional floats, so casting
+            // to an integer type could silently truncate.
+            if (!e.type().is_float() && e.type().bits() <= t.bits()) {
                 return cast(t, e);
             }
         }

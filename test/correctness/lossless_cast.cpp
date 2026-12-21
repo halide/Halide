@@ -103,8 +103,9 @@ int main(int argc, char **argv) {
     e = make_reduce(UInt(8), VectorReduce::Max);
     found_error |= check_lossless_cast(Bool(), e, make_reduce(Bool(), VectorReduce::Or));
 
-    // A float division or fractional float expression is not guaranteed to be
-    // an integer, so lossless_cast to an integer type must reject it.
+    // A float division, fractional float expression, or rounding float op is
+    // not lossless under an integer cast, even when constant_integer_bounds()
+    // returns an enclosing integer interval that fits in the target type.
     e = cast(Float(32), var_u8) / cast(Float(32), 3);
     found_error |= check_lossless_cast(Int(32), e, Expr());
 
@@ -113,6 +114,17 @@ int main(int argc, char **argv) {
 
     e = cast(Float(32), var_u8) + 0.5f;
     found_error |= check_lossless_cast(Int(32), e, Expr());
+
+    e = cast(Float(32), clamp(x, 0, 1 << 24)) + 1.0f;
+    found_error |= check_lossless_cast(Int(32), e, Expr());
+
+    Expr var_i16 = Variable::make(i16, "y");
+    e = cast(Float(32), var_i16) * cast(Float(32), var_i16);
+    found_error |= check_lossless_cast(Int(32), e, Expr());
+
+    // Exact float arithmetic within float_exact_integer_bounds still narrows.
+    e = cast(Float(32), var_u8) + 1.0f;
+    found_error |= check_lossless_cast(Int(32), e, cast(Int(32), var_u8) + 1);
 
     // 2^63 is outside Int(64) even though (double)INT64_MAX rounds to it.
     found_error |= check_lossless_cast(Int(64), Expr(0x1p63), Expr());

@@ -2,6 +2,7 @@
 #include "IR.h"
 #include "IROperator.h"
 #include "IRPrinter.h"
+#include <cmath>
 #include <functional>
 
 namespace Halide {
@@ -21,21 +22,13 @@ ConstantInterval bounds_helper(const Expr &e,
     auto get_infinite_bounds = [&]() {
         // Compute the bounds of each IR node from the bounds of its args. Math
         // on ConstantInterval is in terms of infinite integers. For float
-        // expressions, only return a bounded interval when the expression
-        // provably produces an exact integer (and for float arithmetic ops,
-        // lies within float_exact_integer_bounds so no rounding can occur).
+        // expressions, operands must be bounded (ruling out NaN and +/-inf)
+        // before combining; get_typed_bounds() then rounds the endpoints
+        // outward to representable float integers.
         const bool is_float = e.type().is_float();
-        auto float_op_bounds = [&](const ConstantInterval &a, const ConstantInterval &b,
-                                   auto fn, bool must_be_exact) {
-            if (is_float) {
-                if (!a.is_bounded() || !b.is_bounded()) {
-                    return ConstantInterval::everything();
-                }
-                ConstantInterval res = fn(a, b);
-                if (must_be_exact && !float_exact_integer_bounds(e.type()).contains(res)) {
-                    return ConstantInterval::everything();
-                }
-                return res;
+        auto float_op_bounds = [&](const ConstantInterval &a, const ConstantInterval &b, auto fn) {
+            if (is_float && (!a.is_bounded() || !b.is_bounded())) {
+                return ConstantInterval::everything();
             }
             return fn(a, b);
         };
@@ -47,27 +40,30 @@ ConstantInterval bounds_helper(const Expr &e,
         } else if (const IntImm *op = e.as<IntImm>()) {
             return ConstantInterval::single_point(op->value);
         } else if (const FloatImm *op = e.as<FloatImm>()) {
-            if (Int(64).can_represent(op->value)) {
-                return ConstantInterval::single_point((int64_t)op->value);
+            // (double)INT64_MAX rounds to 2^63, so the upper bound is exclusive.
+            // Every double in [-2^63, 2^63) has floor and ceil in [-2^63, 2^63).
+            if (std::isfinite(op->value) && op->value >= -0x1p63 && op->value < 0x1p63) {
+                return ConstantInterval((int64_t)std::floor(op->value),
+                                        (int64_t)std::ceil(op->value));
             }
         } else if (const Variable *op = e.as<Variable>()) {
             if (const auto *in = scope.find(op->name)) {
                 return *in;
             }
         } else if (const Add *op = e.as<Add>()) {
-            return float_op_bounds(recurse(op->a), recurse(op->b), std::plus<>(), true);
+            return float_op_bounds(recurse(op->a), recurse(op->b), std::plus<>());
         } else if (const Sub *op = e.as<Sub>()) {
-            return float_op_bounds(recurse(op->a), recurse(op->b), std::minus<>(), true);
+            return float_op_bounds(recurse(op->a), recurse(op->b), std::minus<>());
         } else if (const Mul *op = e.as<Mul>()) {
-            return float_op_bounds(recurse(op->a), recurse(op->b), std::multiplies<>(), true);
+            return float_op_bounds(recurse(op->a), recurse(op->b), std::multiplies<>());
         } else if (const Div *op = e.as<Div>(); op && !is_float) {
             return recurse(op->a) / recurse(op->b);
         } else if (const Mod *op = e.as<Mod>(); op && !is_float) {
             return recurse(op->a) % recurse(op->b);
         } else if (const Min *op = e.as<Min>()) {
-            return float_op_bounds(recurse(op->a), recurse(op->b), [](const auto &a, const auto &b) { return min(a, b); }, false);
+            return float_op_bounds(recurse(op->a), recurse(op->b), [](const auto &a, const auto &b) { return min(a, b); });
         } else if (const Max *op = e.as<Max>()) {
-            return float_op_bounds(recurse(op->a), recurse(op->b), [](const auto &a, const auto &b) { return max(a, b); }, false);
+            return float_op_bounds(recurse(op->a), recurse(op->b), [](const auto &a, const auto &b) { return max(a, b); });
         } else if (const Select *op = e.as<Select>()) {
             return ConstantInterval::make_union(recurse(op->true_value),
                                                 recurse(op->false_value));
@@ -85,6 +81,11 @@ ConstantInterval bounds_helper(const Expr &e,
                     if (!arg_bounds.is_bounded()) {
                         return ConstantInterval::everything();
                     }
+                    // Every partial sum of m <= factor lanes stays within
+                    // [m * lo, m * hi] when the full scaled range lies inside
+                    // float_exact_integer_bounds (every endpoint m * lo and
+                    // m * hi is an exact float). Outside that range, repeated
+                    // sequential rounding can exceed cast(t, arg_bounds * factor).
                     ConstantInterval res = arg_bounds * factor;
                     if (!float_exact_integer_bounds(e.type()).contains(res)) {
                         return ConstantInterval::everything();
@@ -128,7 +129,7 @@ ConstantInterval bounds_helper(const Expr &e,
                 }
                 return abs(arg);
             } else if (op->is_intrinsic(Call::absd)) {
-                return float_op_bounds(recurse(op->args[0]), recurse(op->args[1]), [](const auto &a, const auto &b) { return abs(a - b); }, true);
+                return float_op_bounds(recurse(op->args[0]), recurse(op->args[1]), [](const auto &a, const auto &b) { return abs(a - b); });
             } else if (op->is_intrinsic(Call::if_then_else) && op->args.size() == 3) {
                 return ConstantInterval::make_union(recurse(op->args[1]),
                                                     recurse(op->args[2]));

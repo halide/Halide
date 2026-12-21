@@ -139,19 +139,24 @@ void test_constant_integer_bounds_of_floats() {
     Expr i32 = Variable::make(Int(32), "i32");
     Expr f32 = Variable::make(Float(32), "f32");
 
-    // Exact integer float constants are bounded; fractional / infinite / huge are not.
+    // Finite float constants are bracketed to [floor(x), ceil(x)]; out-of-range,
+    // infinite, and NaN constants are unbounded.
     check_constant_integer_bounds(FloatImm::make(Float(32), 42.0), ConstantInterval(42, 42));
-    check_constant_integer_bounds(FloatImm::make(Float(32), 0.5), ConstantInterval::everything());
+    check_constant_integer_bounds(FloatImm::make(Float(32), 0.5), ConstantInterval(0, 1));
+    check_constant_integer_bounds(FloatImm::make(Float(32), -1.5), ConstantInterval(-2, -1));
     check_constant_integer_bounds(FloatImm::make(Float(32), 1e30), ConstantInterval::everything());
     check_constant_integer_bounds(FloatImm::make(Float(64), std::numeric_limits<double>::infinity()),
                                   ConstantInterval::everything());
+    check_constant_integer_bounds(FloatImm::make(Float(64), std::numeric_limits<double>::quiet_NaN()),
+                                  ConstantInterval::everything());
 
-    // Exact float arithmetic within float_exact_integer_bounds stays bounded.
+    // Bounded float arithmetic returns enclosing integer bounds rounded outward
+    // to representable float integers.
     check_constant_integer_bounds(cast<float>(u8) * cast<float>(u8), ConstantInterval(0, 255 * 255));
     check_constant_integer_bounds(cast<float>(u8) + 1.0f, ConstantInterval(1, 256));
-
-    // Float arithmetic that may round (exceeds 2^24 for float32) is unbounded.
-    check_constant_integer_bounds(cast<float>(i16) * cast<float>(i16), ConstantInterval::everything());
+    check_constant_integer_bounds(cast<float>(u8) + 0.5f, ConstantInterval(0, 256));
+    check_constant_integer_bounds(cast<float>(i16) * cast<float>(i16),
+                                  ConstantInterval(-32768LL * 32767LL, 32768LL * 32768LL));
 
     // Float division and mod are not integer division/mod and must be unbounded.
     check_constant_integer_bounds(cast<float>(u8) / 3.0f, ConstantInterval::everything());
@@ -159,9 +164,12 @@ void test_constant_integer_bounds_of_floats() {
                                                cast<float>(min(u8, cast<uint8_t>(1)) + 3)),
                                   ConstantInterval::bounds_of_type(Int(8)));
 
-    // Exact float promotions cast back to int remain tightly bounded.
+    // Bounded float expressions (including fractional ones) cast back to int
+    // remain soundly bounded under truncation toward zero.
     check_constant_integer_bounds(cast<int8_t>(cast<float>(cast<int>(min(u8, cast<uint8_t>(1))) - 2)),
                                   ConstantInterval(-2, -1));
+    check_constant_integer_bounds(cast<int8_t>(cast<float>(min(u8, cast<uint8_t>(1))) - 1.5f),
+                                  ConstantInterval(-2, 0));
 
     // Multiplying an unbounded float (which could be NaN/Inf) by 0.0f must not collapse to [0, 0].
     check_constant_integer_bounds(0.0f * f32, ConstantInterval::everything());
@@ -175,13 +183,24 @@ void test_constant_integer_bounds_of_floats() {
     check_constant_integer_bounds(cast<double>(i64), ConstantInterval::bounded_below(INT64_MIN));
     Expr u64 = Variable::make(UInt(64), "u64");
     check_constant_integer_bounds(cast<float>(u64), ConstantInterval::bounded_below(0));
-    // Non-exact endpoints round outward to the nearest representable float
-    // integers; arithmetic past 2^24 may still round and becomes unbounded.
+    // Non-exact endpoints and arithmetic past 2^24 round outward to the nearest
+    // representable float integers.
     check_constant_integer_bounds(cast<float>(clamp(i32, 0, (1 << 24) + 1)),
                                   ConstantInterval(0, (1 << 24) + 2));
     check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 25)), ConstantInterval(0, 1 << 25));
-    check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 25)) + 1.0f, ConstantInterval::everything());
+    check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 25)) + 1.0f,
+                                  ConstantInterval(1, (1 << 25) + 4));
     check_constant_integer_bounds(cast<float>(clamp(i32, 0, 1 << 24)), ConstantInterval(0, 1 << 24));
+
+    // Float horizontal sums stay bounded within float_exact_integer_bounds,
+    // and return everything outside that range where sequential rounding can
+    // exceed cast(t, arg_bounds * factor) (e.g. 8 lanes of 2^24 + 12 in f32).
+    check_constant_integer_bounds(
+        VectorReduce::make(VectorReduce::Add, Broadcast::make(cast<float>(u8) + 0.5f, 8), 1),
+        ConstantInterval(0, 256 * 8));
+    check_constant_integer_bounds(
+        VectorReduce::make(VectorReduce::Add, Broadcast::make(cast<float>(clamp(i32, 0, (1 << 24) + 12)), 8), 1),
+        ConstantInterval::everything());
 
     // Direct ConstantInterval::cast_to outward-rounding edge cases across float formats.
     auto check_cast = [](const ConstantInterval &in, Type t, const ConstantInterval &expected) {
@@ -197,12 +216,19 @@ void test_constant_integer_bounds_of_floats() {
     check_cast(ConstantInterval::single_point((1 << 25) - 1), Float(32),
                ConstantInterval((1 << 25) - 2, 1 << 25));
     check_cast(ConstantInterval(-257, 257), BFloat(16), ConstantInterval(-258, 258));
+    // Double-rounding midpoint in bfloat16_t(int64_t) still rounds outward accurately.
+    check_cast(ConstantInterval::single_point((int64_t{1} << 55) + (int64_t{1} << 48) + (int64_t{1} << 47) - 1),
+               BFloat(16),
+               ConstantInterval((int64_t{1} << 55) + (int64_t{1} << 48),
+                                (int64_t{1} << 55) + (int64_t{1} << 49)));
     check_cast(ConstantInterval(INT64_MIN, INT64_MAX), BFloat(16),
                ConstantInterval::bounded_below(INT64_MIN));
     check_cast(ConstantInterval::single_point(2049), Float(16), ConstantInterval(2048, 2050));
     check_cast(ConstantInterval(65503, 65504), Float(16), ConstantInterval(65472, 65504));
     check_cast(ConstantInterval(65505, 70000), Float(16), ConstantInterval::bounded_below(65504));
+    check_cast(ConstantInterval(65520, 70000), Float(16), ConstantInterval::bounded_below(65504));
     check_cast(ConstantInterval(-70000, -65505), Float(16), ConstantInterval::bounded_above(-65504));
+    check_cast(ConstantInterval(-70000, -65520), Float(16), ConstantInterval::bounded_above(-65504));
     check_cast(ConstantInterval(INT64_MIN, INT64_MAX), Float(16), ConstantInterval::everything());
     check_cast(ConstantInterval::single_point(INT64_MIN + 1), Float(64),
                ConstantInterval(INT64_MIN, INT64_MIN + 1024));

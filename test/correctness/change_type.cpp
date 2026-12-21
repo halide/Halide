@@ -567,7 +567,8 @@ int change_type_float_division_rejected_test() {
     three(x) = 3;
     RDom r(0, 1, "r");
     const Expr third = cast<float>(one(r)) / cast<float>(three(r));
-    for (const Expr &term : {third, third + cast<float>(A(r)), cast<float>(A(r)) / cast<float>(three(r))}) {
+    for (const Expr &term : {third, third + cast<float>(A(r)), cast<float>(A(r)) / cast<float>(three(r)),
+                             select(A(r) > 0, 1.5f, 2.5f), cast<float>(A(r)) + 0.5f}) {
         Func f{"f_div"};
         f(i) = 0.0f;
         f(i) += term;
@@ -805,7 +806,8 @@ int change_type_truncated_conversion_test() {
         internal_assert(std::string(e.what()).find("may not be representable") != std::string::npos) << e.what();
     }
 
-    // A conversion of a float that provably holds an integer is still bounded.
+    // A conversion of a bounded float expression (integer-valued or fractional)
+    // is soundly bounded under truncation toward zero.
     Func g{"g_trunc"};
     g(i) = 0;
     g(i) += cast<int>(cast<float>(p - 2)) + 1;
@@ -813,6 +815,14 @@ int change_type_truncated_conversion_test() {
     internal_assert(h.types()[0] == Int(8));
     Buffer<int> result = g.realize({1});
     internal_assert(result(0) == -1) << result(0) << "\n";
+
+    Func g_frac{"g_trunc_frac"};
+    g_frac(i) = 0;
+    g_frac(i) += cast<int>(cast<float>(p) + 0.5f);
+    Func h_frac = g_frac.change_type(Int(8));
+    internal_assert(h_frac.types()[0] == Int(8));
+    Buffer<int> frac_result = g_frac.realize({1});
+    internal_assert(frac_result(0) == 0) << frac_result(0) << "\n";
 #endif
     return 0;
 }
