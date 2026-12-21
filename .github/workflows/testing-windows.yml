@@ -15,7 +15,7 @@ on:
       - ".lldbinit"
       - ".github/**"
       - "!.github/workflows/testing-windows.yml"
-      - "!.github/scripts/**"
+      - "!.github/scripts/retry.sh"
       - "packaging/**"
       - "tools/halidoscope/**"
       - "**/Makefile"
@@ -85,7 +85,7 @@ jobs:
       - name: Configure vcpkg binary cache
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
 
       - name: Configure CMake
         run: cmake --preset ci-windows-x86-32
@@ -143,7 +143,7 @@ jobs:
       - name: Configure vcpkg binary cache
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
 
       - name: Configure CMake
         run: >-
@@ -203,7 +203,7 @@ jobs:
       - name: Configure vcpkg binary cache
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
 
       - name: Configure and build tests (host)
         run: |
@@ -282,7 +282,7 @@ jobs:
       - name: Configure vcpkg binary cache
         run: |
           mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
-          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
 
       - name: Build and test Python bindings
         run: |
