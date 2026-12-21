@@ -11,10 +11,6 @@
     }
   ],
   "dependencies": [
-    {
-      "name": "cuda",
-      "platform": "(windows & x64 & !uwp & !xbox) | (linux & x64) | (linux & arm64)"
-    },
     "eigen3",
     "libjpeg-turbo",
     "libpng",
@@ -29,6 +25,20 @@
     },
     "protobuf",
     "nanobind",
-    "tensorflow-lite"
-  ]
+    {
+      "name": "tensorflow-lite",
+      "platform": "!windows"
+    }
+  ],
+  "features": {
+    "cuda": {
+      "description": "CUDA Toolkit for CUDA apps (e.g. cuda_mat_mul)",
+      "dependencies": [
+        {
+          "name": "cuda",
+          "platform": "(windows & x64 & !uwp & !xbox) | (linux & x64) | (linux & arm64)"
+        }
+      ]
+    }
+  }
 }

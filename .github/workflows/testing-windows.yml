@@ -1,6 +1,7 @@
 name: Windows
 
 on:
+  workflow_dispatch:
   pull_request:
     types: [ opened, synchronize, reopened ]
     paths-ignore:
@@ -28,6 +29,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  UV_HTTP_TIMEOUT: 120
+
 defaults:
   run:
     shell: bash
@@ -35,22 +39,12 @@ defaults:
 jobs:
   windows:
     if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: windows-${{ matrix.bits }} / ${{ matrix.uv_group }}
-    runs-on: windows-2022
+    name: windows-32 / ${{ matrix.uv_group }}
+    runs-on: windows-2025
     strategy:
       fail-fast: false
       matrix:
-        bits: [ "32" ]  # Intentionally not 64, as we haven't configured self-hosted runners for it yet.
         uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
-        include:
-          - bits: 32
-            # A 64-bit compiler targeting x86, rather than the 32-bit one, so
-            # that large translation units don't exhaust its address space.
-            arch: amd64_x86
-            python: cpython-3.12-windows-x86_64-none
-          # - bits: 64  # Intentionally not 64, as we haven't configured self-hosted runners for it yet.
-          #   arch: x64
-          #   python: cpython-3.12-windows-x86_64-none
 
     steps:
       - uses: actions/checkout@v7
@@ -59,11 +53,11 @@ jobs:
 
       - uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: ${{ matrix.arch }}
+          # A 64-bit compiler targeting x86, rather than the 32-bit one, so
+          # that large translation units don't exhaust its address space.
+          arch: amd64_x86
 
       - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
         run: |
           retry() {
             local attempt
@@ -80,7 +74,7 @@ jobs:
           LLVM_VER=$(uv export --group '${{ matrix.uv_group }}' --no-emit-project \
             | awk -F'==' '/^halide-llvm==/ { gsub(/ .*/, "", $2); print $2 }')
 
-          retry uv sync --frozen --python '${{ matrix.python }}' --group ci-base --no-install-workspace
+          retry uv sync --frozen --python cpython-3.12-windows-x86_64-none --group ci-base --no-install-workspace
           retry uv pip install --python-platform i686-pc-windows-msvc --only-binary :all: \
             --extra-index-url https://pypi.halide-lang.org/simple/ \
             "halide-llvm==${LLVM_VER}"
@@ -91,8 +85,19 @@ jobs:
       - name: Configure LLVM
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-archives-windows-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Configure vcpkg binary cache
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+
       - name: Configure CMake
-        run: cmake --preset ci-windows-x86-${{ matrix.bits }}
+        run: cmake --preset ci-windows-x86-32
 
       - name: Initial build
         run: cmake --build build
@@ -110,3 +115,247 @@ jobs:
           cmake --build build
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+
+  build-windows-64:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    name: build windows-64 / ${{ matrix.uv_group }}
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Sync CI environment
+        run: |
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+          retry uv sync --frozen --python cpython-3.12-windows-x86_64-none --group '${{ matrix.uv_group }}' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-archives-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Configure vcpkg binary cache
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+
+      - name: Configure CMake
+        run: >-
+          cmake --preset ci-windows-x86-64
+          -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/install"
+          -DWITH_TESTS=OFF
+          -DWITH_TUTORIALS=OFF
+          -DWITH_UTILS=OFF
+
+      - name: Build and install Halide
+        run: cmake --build build --target install
+
+      - name: Upload Halide install
+        uses: actions/upload-artifact@v7
+        with:
+          name: halide-windows-64-${{ matrix.uv_group }}
+          path: install
+          retention-days: 1
+
+  windows-64-tests:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-windows-64
+    name: windows-64 tests / ${{ matrix.uv_group }}
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-windows-64-${{ matrix.uv_group }}
+          path: install
+
+      - name: Sync CI environment
+        run: |
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+          retry uv sync --frozen --python cpython-3.12-windows-x86_64-none --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-archives-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Configure vcpkg binary cache
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+
+      - name: Configure and build tests (host)
+        run: |
+          cmake -G Ninja -S test -B build-test \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DVCPKG_USE_LEGACY_APPLOCAL=ON \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=host
+          cmake --build build-test
+
+      - name: Test (host)
+        run: |
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "performance|autoschedulers_cpu" --repeat until-pass:5
+
+      - name: Test (no SSE4.1)
+        run: |
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-windows
+          cmake --build build-test --target build_correctness
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L correctness -j "$(nproc)"
+
+      - name: Test (SSE4.1)
+        run: |
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-windows-sse41
+          cmake --build build-test --target build_correctness
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L correctness -j "$(nproc)"
+
+  windows-64-apps:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-windows-64
+    name: windows-64 apps & python / ${{ matrix.uv_group }}
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-windows-64-${{ matrix.uv_group }}
+          path: install
+
+      - name: Sync CI environment
+        run: |
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+          retry uv sync --frozen --python cpython-3.12-windows-x86_64-none --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-archives-windows-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-windows-x64-apps-
+            vcpkg-archives-windows-x64-
+
+      - name: Configure vcpkg binary cache
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=${RUNNER_TEMP}\\vcpkg-archives" >> "$GITHUB_ENV"
+
+      - name: Build and test Python bindings
+        run: |
+          cmake -G Ninja -S python_bindings -B build-python \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DWITH_PYTHON_BINDINGS=OFF \
+            -DWITH_TESTS=ON \
+            -DWITH_TUTORIALS=ON
+          cmake --build build-python
+          ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+
+      - name: Build and test tutorials
+        run: |
+          cmake -G Ninja -S tutorial -B build-tutorial \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DVCPKG_USE_LEGACY_APPLOCAL=ON
+          cmake --build build-tutorial
+          ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+
+      - name: Configure and build apps (host)
+        run: |
+          cmake -G Ninja -S apps -B build-apps \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_USE_LEGACY_APPLOCAL=ON \
+            -DHalide_TARGET=host \
+            -DENABLE_APPS_HANNK=OFF \
+            -DENABLE_APPS_C_BACKEND=OFF
+          cmake --build build-apps
+
+      - name: Test apps (host)
+        run: >-
+          ctest --test-dir build-apps --build-config RelWithDebInfo
+          --output-on-failure -E lens_blur_filter -LE slow_tests --timeout 3600

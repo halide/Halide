@@ -46,6 +46,9 @@ ci-base = [
 ci-llvm-main = [{ include-group = "ci-base" }, "halide-llvm>=24.0.0.dev0,<25"]
 ci-llvm-23 = [{ include-group = "ci-base" }, "halide-llvm>=23.0.0.dev0,<24"]
 ci-llvm-22 = [{ include-group = "ci-base" }, "halide-llvm>=22.0.0.dev0,<23"]
+ci-wasm = [
+  "halide-v8>=12.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 [tool.uv.sources]
 halide-bin = { workspace = true }
@@ -53,6 +56,7 @@ halide-flatbuffers = { index = "halide" }
 halide-wabt = { index = "halide" }
 halide-runtime = { workspace = true }
 halide-llvm = { index = "halide" }
+halide-v8 = { index = "halide" }
 imageio = { index = "piwheels", marker = "platform_machine == 'armv8l' or platform_machine == 'armv7l'" }
 numpy = { index = "piwheels", marker = "platform_machine == 'armv8l' or platform_machine == 'armv7l'" }
 pillow = { index = "piwheels", marker = "platform_machine == 'armv8l' or platform_machine == 'armv7l'" }
