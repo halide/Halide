@@ -93,7 +93,7 @@ template<typename FuncOrStage>
 void parallelize_vars_and_rvars_gpu(
     const GradientAutoschedulerParams &params,
     FuncOrStage func_or_stage,
-    bool can_reorder_storage,
+    bool is_pure_def,
     const std::vector<Var> &vars,
     const std::vector<int> &var_bounds,
     const std::vector<RVar> &rvars,
@@ -285,10 +285,12 @@ void parallelize_vars_and_rvars_gpu(
             }
         }
         schedule_source << ")\n";
-        if (can_reorder_storage && gpu_thread_dim > 0) {
-            std::vector<Var> reordered_vars = vars;
-            std::swap(reordered_vars[0], reordered_vars[gpu_thread_dim]);
-            reorder_storage(func_or_stage, reordered_vars, schedule_source);
+        if (is_pure_def) {
+            if (gpu_thread_dim > 0) {
+                std::vector<Var> reordered_vars = vars;
+                std::swap(reordered_vars[0], reordered_vars[gpu_thread_dim]);
+                reorder_storage(func_or_stage, reordered_vars, schedule_source);
+            }
         }
     }
 
@@ -330,7 +332,7 @@ void parallelize_vars_and_rvars_cpu(
     const GradientAutoschedulerParams &params,
     FuncOrStage func_or_stage,
     int natural_vector_size,
-    bool can_reorder_storage,
+    bool is_pure_def,
     const std::vector<Var> &vars,
     const std::vector<int> &var_bounds,
     const std::vector<RVar> &rvars,
@@ -472,10 +474,12 @@ void parallelize_vars_and_rvars_cpu(
             }
         }
         schedule_source << ")\n";
-        if (can_reorder_storage && vectorized_dim > 0) {
-            std::vector<Var> reordered_vars = vars;
-            std::swap(reordered_vars[0], reordered_vars[vectorized_dim]);
-            reorder_storage(func_or_stage, reordered_vars, schedule_source);
+        if (is_pure_def) {
+            if (vectorized_dim > 0) {
+                std::vector<Var> reordered_vars = vars;
+                std::swap(reordered_vars[0], reordered_vars[vectorized_dim]);
+                reorder_storage(func_or_stage, reordered_vars, schedule_source);
+            }
         }
     }
 
@@ -532,7 +536,7 @@ void parallelize_vars_and_rvars(
     const GradientAutoschedulerParams &params,
     const FuncOrStage &func_or_stage,
     int natural_vector_size,
-    bool can_reorder_storage,
+    bool is_pure_def,
     const std::vector<Var> &vars,
     const std::vector<int> &var_bounds,
     const std::vector<RVar> &rvars,
@@ -544,7 +548,7 @@ void parallelize_vars_and_rvars(
         return parallelize_vars_and_rvars_gpu(
             params,
             func_or_stage,
-            can_reorder_storage,
+            is_pure_def,
             vars,
             var_bounds,
             rvars,
@@ -556,7 +560,7 @@ void parallelize_vars_and_rvars(
             params,
             func_or_stage,
             natural_vector_size,
-            can_reorder_storage,
+            is_pure_def,
             vars,
             var_bounds,
             rvars,
@@ -570,7 +574,6 @@ void apply_schedule(const GradientAutoschedulerParams &params,
                     const Target &target,
                     Func func,
                     int update_id,
-                    bool is_output,
                     const std::vector<int> &var_bounds,
                     bool is_gpu,
                     std::ostringstream &schedule_source) {
@@ -582,7 +585,7 @@ void apply_schedule(const GradientAutoschedulerParams &params,
                 params,
                 func,
                 natural_vector_size(target, func.values()[0].type()),
-                !is_output,  // can_reorder_storage
+                true,  // is_pure_def
                 func.args(),
                 var_bounds,
                 {},  // rvars
@@ -759,7 +762,7 @@ void apply_schedule(const GradientAutoschedulerParams &params,
                 params,
                 func.update(update_id),
                 natural_vector_size(target, func.values()[0].type()),
-                false,  // can_reorder_storage
+                false,  // is_pure_def
                 pure_args,
                 pure_arg_bounds,
                 {},  // rvars
@@ -786,7 +789,7 @@ void apply_schedule(const GradientAutoschedulerParams &params,
                     params,
                     func.update(update_id),
                     natural_vector_size(target, func.values()[0].type()),
-                    false,  // can_reorder_storage
+                    false,  // is_pure_def
                     pure_args,
                     pure_arg_bounds,
                     rvars,
@@ -801,7 +804,7 @@ void apply_schedule(const GradientAutoschedulerParams &params,
                     params,
                     func.update(update_id),
                     natural_vector_size(target, func.values()[0].type()),
-                    false,  // can_reorder_storage
+                    false,  // is_pure_def
                     pure_args,
                     pure_arg_bounds,
                     {},  // rvars
@@ -910,13 +913,12 @@ void generate_schedule(const std::vector<Function> &outputs,
         // Get the bounds in integer constant by substitute all the parameters' estimates.
         Box bounds = func_bounds[func_name];
         std::vector<int> int_bounds = get_int_bounds(bounds);
-        const bool is_output = output_set.count(func_name) != 0;
         // Scheduling pure definition
-        apply_schedule(params, target, func, -1, is_output, int_bounds, target.has_gpu_feature(), schedule_source);
+        apply_schedule(params, target, func, -1, int_bounds, target.has_gpu_feature(), schedule_source);
         // Scheduling the updates
         for (int update_id = 0;
              update_id < func.num_update_definitions(); update_id++) {
-            apply_schedule(params, target, func, update_id, is_output, int_bounds, target.has_gpu_feature(), schedule_source);
+            apply_schedule(params, target, func, update_id, int_bounds, target.has_gpu_feature(), schedule_source);
         }
     }
 

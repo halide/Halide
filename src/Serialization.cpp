@@ -1185,8 +1185,7 @@ Offset<Serialize::FuncSchedule> Serializer::serialize_func_schedule(FlatBufferBu
                                          ring_buffer.first, ring_buffer.second,
                                          memoize_eviction_key_serialized.first, memoize_eviction_key_serialized.second,
                                          builder.CreateVector(type_change_checks_serialized),
-                                         builder.CreateVector(storage_splits_serialized),
-                                         func_schedule.storage_order_explicit());
+                                         builder.CreateVector(storage_splits_serialized));
 }
 
 Offset<Serialize::Specialization> Serializer::serialize_specialization(FlatBufferBuilder &builder, const Specialization &specialization) {
@@ -1389,8 +1388,7 @@ Offset<Serialize::BufferConstraint> Serializer::serialize_buffer_constraint(Flat
                                              extent_serialized.first, extent_serialized.second,
                                              stride_serialized.first, stride_serialized.second,
                                              min_estimate_serialized.first, min_estimate_serialized.second,
-                                             extent_estimate_serialized.first, extent_estimate_serialized.second,
-                                             buffer_constraint.stride_is_explicit);
+                                             extent_estimate_serialized.first, extent_estimate_serialized.second);
 }
 
 Offset<Serialize::Parameter> Serializer::serialize_parameter(FlatBufferBuilder &builder, const Parameter &parameter) {

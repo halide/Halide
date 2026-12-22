@@ -307,7 +307,6 @@ tests(
     out_of_memory.cpp
     output_func_input_buffer_name_collision.cpp
     output_larger_than_two_gigs.cpp
-    output_storage_constraints.cpp
     overflow_during_constant_folding.cpp
     parameter_constraints.cpp
     partial_application.cpp
