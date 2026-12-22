@@ -176,12 +176,19 @@ jobs:
       - name: Build and test generator tests and apps (cross, qemu)
         run: |
           read -r -a app_args <<< "$APPS_CMAKE_ARGS"
+          # RISC-V emulation is slow, so only test the apps that run quickly
+          # under qemu-riscv64.
+          riscv_apps=(bilateral_grid blur c_backend camera_pipe depthwise_separable_conv
+                      harris hexagon_benchmarks hist iir_blur interpolate lens_blur
+                      linear_blur resize)
+          riscv_app_args="-DENABLE_APPS_DEFAULT=OFF"
+          for app in "${riscv_apps[@]}"; do
+            riscv_app_args+=" -DENABLE_APPS_${app^^}=ON"
+          done
           # Each entry is: toolchain suffix, Halide target, extra app CMake args.
-          # hexagon_dma builds for the `cmake` meta-target, which lacks the
-          # vector_bits that RISC-V codegen requires.
           cross_targets=(
             "arm-32 arm-32-linux"
-            "riscv-64 riscv-64-linux-rvv-vector_bits_128 -DENABLE_APPS_HEXAGON_DMA=OFF"
+            "riscv-64 riscv-64-linux-rvv-vector_bits_128 ${riscv_app_args}"
           )
           for entry in "${cross_targets[@]}"; do
             read -r arch target extra_app_args <<< "$entry"
