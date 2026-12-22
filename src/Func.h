@@ -2290,9 +2290,7 @@ public:
      *
      * If you leave out some dimensions, those remain in the same
      * positions in the nesting order while the specified variables
-     * are reordered around them. Storage layout directives apply to
-     * intermediate Funcs. To constrain the layout of a pipeline output,
-     * set stride constraints on its \ref Func::output_buffer instead. */
+     * are reordered around them. */
     // @{
     Func &reorder_storage(const std::vector<Var> &dims);
 
@@ -2959,10 +2957,9 @@ public:
      * scheduling it. */
     operator Stage() const;
 
-    /** Get a handle on the output buffer for this Func, e.g. to make
-     * static promises about strides, mins, and extents. Compiling a
-     * pipeline with constraints on this buffer requires the Func to be
-     * an output of that pipeline. */
+    /** Get a handle on the output buffer for this Func. Only relevant
+     * if this is the output Func in a pipeline. Useful for making
+     * static promises about strides, mins, and extents. */
     // @{
     OutputImageParam output_buffer() const;
     std::vector<OutputImageParam> output_buffers() const;

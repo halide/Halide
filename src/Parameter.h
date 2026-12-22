@@ -23,8 +23,6 @@ enum class MemoryType;
 struct BufferConstraint {
     Expr min, extent, stride;
     Expr min_estimate, extent_estimate;
-    // Distinguish a requested unit stride from the default in dimension zero.
-    bool stride_is_explicit = false;
 };
 
 namespace Internal {
