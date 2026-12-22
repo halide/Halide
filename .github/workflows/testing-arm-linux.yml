@@ -57,18 +57,30 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo dpkg --add-architecture armhf
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
 
           apt_update() {
-            for i in 1 2 3; do
+            local attempt
+            for attempt in 1 2 3; do
               if sudo apt-get update; then return 0; fi
-              echo "apt-get update failed (attempt $i/3), retrying in 10s..."
+              if (( attempt == 3 )); then return 1; fi
+              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
               sleep 10
             done
-            return 1
+          }
+          apt_run() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
+              sleep 10
+              apt_update
+            done
           }
           apt_update
 
-          sudo apt-get install -y \
+          apt_run sudo apt-get install -y -o Acquire::Retries=5 \
             g++-arm-linux-gnueabihf \
             qemu-user \
             libpng-dev \
@@ -77,8 +89,19 @@ jobs:
             libjpeg-dev:armhf
 
       - name: Sync CI environment
+        env:
+          UV_HTTP_TIMEOUT: 120
         run: |
-          uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+          retry uv sync --frozen --python linux-aarch64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
@@ -128,10 +151,18 @@ jobs:
       - name: Build generators (host)
         run: |
           read -r -a app_args <<< "$APPS_CMAKE_ARGS"
-          cmake -G Ninja -S test/generator -B build-generator-host \
+          cmake -G Ninja -S test -B build-generator-host \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local"
-          cmake --build build-generator-host --target Halide_generator_tests-halide_generators
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_CORRECTNESS=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_PERFORMANCE=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF \
+            -DWITH_TEST_GENERATOR=ON
+          cmake --build build-generator-host --target Halide_tests-halide_generators
 
           cmake -G Ninja -S apps -B build-apps-host \
             -DCMAKE_BUILD_TYPE=Release \
@@ -147,10 +178,11 @@ jobs:
 
       - name: Build and test generator tests (arm-32, qemu)
         run: |
-          cmake -G Ninja -S test/generator -B build-generator-arm-32 \
+          cmake -G Ninja -S test -B build-generator-arm-32 \
             --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host"
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host" \
+            -DWITH_TEST_GENERATOR=ON
           cmake --build build-generator-arm-32
           ctest --test-dir build-generator-arm-32 --output-on-failure -j "$(nproc)"
 

@@ -1003,7 +1003,9 @@ llvm::Function *CodeGen_ARM::define_intrin_wrapper(const std::string &inner_name
         llvm::Function::Create(wrapper_ty, llvm::GlobalValue::InternalLinkage, wrapper_name, module.get());
     llvm::BasicBlock *block =
         llvm::BasicBlock::Create(module->getContext(), "entry", wrapper);
-    IRBuilderBase::InsertPoint here = builder->saveIP();
+    IRBuilderBase::InsertPointGuard insert_point_guard(*builder);
+    // This code belongs to another function, with no debug info.
+    builder->SetCurrentDebugLocation(DebugLoc());
     builder->SetInsertPoint(block);
 
     if (split_arg0) {
@@ -1030,8 +1032,6 @@ llvm::Function *CodeGen_ARM::define_intrin_wrapper(const std::string &inner_name
 
     // Available regardless of SME streaming mode
     wrapper->addFnAttr("aarch64_pstate_sm_compatible");
-
-    builder->restoreIP(here);
 
     llvm::verifyFunction(*wrapper);
     return wrapper;
@@ -2720,7 +2720,9 @@ void CodeGen_ARM::visit(const Call *op) {
             fn = llvm::Function::Create(func_t, llvm::Function::InternalLinkage, op->name, module.get());
 
             llvm::BasicBlock *block = llvm::BasicBlock::Create(module->getContext(), "entry", fn);
-            IRBuilderBase::InsertPoint here = builder->saveIP();
+            IRBuilderBase::InsertPointGuard insert_point_guard(*builder);
+            // This code belongs to another function, with no debug info.
+            builder->SetCurrentDebugLocation(DebugLoc());
             builder->SetInsertPoint(block);
 
             // Body
@@ -2736,7 +2738,6 @@ void CodeGen_ARM::visit(const Call *op) {
             fn->addFnAttr(llvm::Attribute::getWithVScaleRangeArgs(*context, 1, 16));
             fn->addFnAttr(llvm::Attribute::NoInline);
             internal_assert(!verifyFunction(*fn, &llvm::errs()));
-            builder->restoreIP(here);
         }
         value = builder->CreateCall(fn, {});
         return;
@@ -3063,23 +3064,22 @@ string CodeGen_ARM::mcpu_target() const {
             return "cortex-a9";
         }
     } else {
-        if (target.os == Target::IOS) {
+        if (target.os == Target::IOS || target.os == Target::MacOS) {
             if (target.has_feature(Target::ARM64eX1)) {
+#if LLVM_VERSION >= 240
+                return "apple-m6";
+#else
                 // apple-m6 (the first Apple CPU model in LLVM with native
                 // FEAT_PAuth_LR and FEAT_CPA) requires LLVM 24+, whereas Halide
                 // supports LLVM 22+; use apple-m5 (available in LLVM 22+) and
                 // add +pauth-lr and +cpa explicitly in mattrs().
                 return "apple-m5";
-            } else if (target.has_feature(Target::ARM64e)) {
-                return "apple-a12";
+#endif
+            } else if (target.os == Target::IOS) {
+                return target.has_feature(Target::ARM64e) ? "apple-a12" : "apple-a7";
             } else {
-                return "apple-a7";
+                return "apple-m1";
             }
-        } else if (target.os == Target::MacOS) {
-            if (target.has_feature(Target::ARM64eX1)) {
-                return "apple-m5";
-            }
-            return "apple-m1";
         } else if (target.has_feature(Target::SVE2)) {
             return "cortex-x1";
         } else {
@@ -3159,10 +3159,12 @@ string CodeGen_ARM::mattrs() const {
         }
         if (target.os == Target::IOS || target.os == Target::MacOS) {
             attrs.emplace_back("+reserve-x18");
+#if LLVM_VERSION < 240
             if (target.has_feature(Target::ARM64eX1)) {
                 attrs.emplace_back("+pauth-lr");
                 attrs.emplace_back("+cpa");
             }
+#endif
         }
     }
     return join_strings(attrs, ",");
