@@ -38,20 +38,14 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME nl_means_process COMMAND nl_means_process ${IMAGE} 7 7 0.12 10 out.png)
-    set_tests_properties(
-        nl_means_process
-        PROPERTIES
-        LABELS nl_means
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME nl_means_process
+    COMMAND
+        nl_means_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" 7 7 0.12 out-nl-means.png
+)
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(nl_means_rungen ${nl_means_registration})
 target_link_libraries(nl_means_rungen PRIVATE Halide::RunGenMain nl_means_pipeline)
 add_custom_target(nl_means DEPENDS nl_means_process nl_means_rungen)
@@ -59,4 +53,3 @@ add_test(
     NAME nl_means_benchmark
     COMMAND nl_means_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(nl_means_benchmark PROPERTIES LABELS "nl_means;benchmark_apps")
