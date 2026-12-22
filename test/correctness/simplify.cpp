@@ -2874,6 +2874,19 @@ void check_facts() {
     // y - x * 64 >= 3, but not 4.
     check_with_assumptions(x * 64 + 3 <= y, const_true(), {x * 64 - 60 <= y, y % 64 == 3});
     check_with_assumptions(x * 64 + 4 <= y, x * 64 + 4 <= y, {x * 64 - 60 <= y, y % 64 == 3});
+
+    // Each side of x < y only learns from the bounds of the other side. If
+    // nothing bounds x, x < y must not raise a known lower bound of y, and
+    // likewise for a known upper bound of x.
+    check_with_assumptions(2 <= y, 2 <= y, {1 <= y, x < y});
+    check_with_assumptions(2 <= y, const_true(), {1 <= y, 1 <= x, x < y});
+    {
+        // The else branch learns !(y <= x).
+        auto in_else = [&](const Expr &e) {
+            return IfThenElse::make(x <= 10, IfThenElse::make(y <= x, not_no_op(y), not_no_op(e)));
+        };
+        check(in_else(x <= 9), in_else(x <= 9));
+    }
 }
 
 void check_not_folded(const Expr &e, const Scope<Interval> &bi = Scope<Interval>()) {
