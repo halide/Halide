@@ -169,6 +169,21 @@ public:
         // Visit the children if we haven't been here before.
         IRGraphVisitor::include(e);
     }
+
+    void visit(const Call *op) override {
+        // The value arguments of branch are evaluated lazily: only the taken
+        // side actually runs. Don't count uses inside them, so that a
+        // subexpression occurring only within an arm is never lifted into a
+        // let outside the branch. Doing so would evaluate it unconditionally,
+        // which defeats the point of the branch and could execute an
+        // operation the branch was there to guard against. The condition is
+        // always evaluated, so recurse into it normally.
+        if (op->is_intrinsic(Call::branch) && op->args.size() >= 2) {
+            include(op->args[0]);
+        } else {
+            IRGraphVisitor::visit(op);
+        }
+    }
 };
 
 /** Rebuild an expression using a map of replacements. Works on graphs without exploding. */
@@ -292,6 +307,23 @@ Expr common_subexpression_elimination(const Expr &e_in, bool lift_all) {
     // Early-out for trivial cases.
     if (is_const(e) || e.as<Variable>()) {
         return e;
+    }
+
+    // Only the taken arm of a branch runs, so a subexpression lifted out of an
+    // arm would be evaluated unconditionally. Eliminate within the condition
+    // and each arm separately: every let then stays inside the part it came
+    // from, so sharing within an arm survives without changing what runs.
+    // Without this nothing inside either arm is ever lifted, and because a
+    // branch is the entire right-hand side of a definition, that leaves the
+    // whole definition with no sharing at all.
+    if (const Call *branch_op = e.as<Call>()) {
+        if (branch_op->is_intrinsic(Call::branch) && branch_op->args.size() == 3) {
+            return Call::make(branch_op->type, Call::branch,
+                              {common_subexpression_elimination(branch_op->args[0], lift_all),
+                               common_subexpression_elimination(branch_op->args[1], lift_all),
+                               common_subexpression_elimination(branch_op->args[2], lift_all)},
+                              branch_op->call_type);
+        }
     }
 
     debug(4) << "\n\n\nInput to CSE " << e << "\n";
