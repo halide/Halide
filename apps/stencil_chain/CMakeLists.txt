@@ -41,20 +41,14 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME stencil_chain_process COMMAND stencil_chain_process ${IMAGE} out.png)
-    set_tests_properties(
-        stencil_chain_process
-        PROPERTIES
-        LABELS stencil_chain
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME stencil_chain_process
+    COMMAND
+        stencil_chain_process "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" out-stencil-chain.png
+)
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(stencil_chain_rungen ${stencil_chain_registration})
 target_link_libraries(stencil_chain_rungen PRIVATE Halide::RunGenMain stencil_chain_pipeline)
 add_custom_target(stencil_chain DEPENDS stencil_chain_process stencil_chain_rungen)
@@ -62,4 +56,3 @@ add_test(
     NAME stencil_chain_benchmark
     COMMAND stencil_chain_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(stencil_chain_benchmark PROPERTIES LABELS "stencil_chain;benchmark_apps")

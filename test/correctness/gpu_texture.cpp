@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
             g.gpu_tile(x, xi, 16, TailStrategy::GuardWithIf);
 
             f.compute_root().store_in(memory_type).gpu_blocks(x, y);  // store f as integer
-            g.store_in(memory_type);
+            g.output_buffer().store_in(memory_type);
 
             Buffer<int> out = g.realize({10});
             for (int x = 0; x < 10; x++) {
@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
 
             f.compute_root().store_in(memory_type).gpu_blocks(x, y, z);  // store f as integer
 
-            g.store_in(memory_type);
+            g.output_buffer().store_in(memory_type);
 
             Buffer<int> out = g.realize({10});
             for (int x = 0; x < 10; x++) {
@@ -136,7 +136,7 @@ int main(int argc, char **argv) {
             g.gpu_tile(x, xi, 16, TailStrategy::GuardWithIf);
 
             f.compute_root().store_in(memory_type).gpu_blocks(x);  // store f as integer
-            g.store_in(memory_type);
+            g.output_buffer().store_in(memory_type);
 
             Buffer<int> out(10);
             out.set_min(10);

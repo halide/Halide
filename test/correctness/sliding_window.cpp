@@ -158,7 +158,7 @@ int main(int argc, char **argv) {
 
         g.compute_at(h, x);
 
-        h.reorder(c, x).reorder_storage(c, x).bound(c, 0, 4).vectorize(c);
+        h.reorder(c, x).bound(c, 0, 4).vectorize(c);
 
         Buffer<int> im = h.realize({100, 4});
         if (count != 404) {

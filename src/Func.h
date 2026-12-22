@@ -219,8 +219,15 @@ public:
      *
      * Each inlined Func must be inlinable: a pure Func (no update or extern
      * definition) with no specializations, and with a schedule compatible with
-     * inlining (as for compute_inline()). The inlined Funcs are otherwise
-     * unchanged; only this stage's calls to them are replaced. */
+     * inlining (as for compute_inline()). That is, it must not be scheduled
+     * compute_root(), compute_at(), store_root(), store_at(),
+     * hoist_storage_root(), hoist_storage(), compute_with(), or memoize(), and
+     * none of its loops may be parallel (including GPU blocks or threads),
+     * vectorized, or unrolled. Passing any other Func is an error. The schedule
+     * is checked as it stands when eager_inline() is called. Directives that do
+     * not affect inlined calls (e.g. split() or bound()) produce warnings but
+     * are allowed. The inlined Funcs are otherwise unchanged; only this stage's
+     * calls to them are replaced. */
     // @{
     Stage &eager_inline(const std::vector<Func> &fs);
 
@@ -2283,7 +2290,9 @@ public:
      *
      * If you leave out some dimensions, those remain in the same
      * positions in the nesting order while the specified variables
-     * are reordered around them. */
+     * are reordered around them. Storage layout directives apply to
+     * intermediate Funcs. To constrain the layout of a pipeline output,
+     * set stride constraints on its \ref Func::output_buffer instead. */
     // @{
     Func &reorder_storage(const std::vector<Var> &dims);
 
@@ -2895,10 +2904,9 @@ public:
      * rewriting the definition in place. This is useful to surface structure that
      * other schedule-time directives need to see.
      *
-     * Each inlined Func must be inlinable: a pure Func (no update or extern
-     * definition) with no specializations, and with a schedule compatible with
-     * inlining (as for compute_inline()). The inlined Funcs are otherwise
-     * unchanged; only this definition's calls to them are replaced. */
+     * Each inlined Func must be inlinable; see \ref Stage::eager_inline for
+     * what that requires of its definition and schedule. The inlined Funcs are
+     * otherwise unchanged; only this definition's calls to them are replaced. */
     // @{
     Func &eager_inline(const std::vector<Func> &fs);
 
@@ -3016,9 +3024,10 @@ public:
      * scheduling it. */
     operator Stage() const;
 
-    /** Get a handle on the output buffer for this Func. Only relevant
-     * if this is the output Func in a pipeline. Useful for making
-     * static promises about strides, mins, and extents. */
+    /** Get a handle on the output buffer for this Func, e.g. to make
+     * static promises about strides, mins, and extents. Compiling a
+     * pipeline with constraints on this buffer requires the Func to be
+     * an output of that pipeline. */
     // @{
     OutputImageParam output_buffer() const;
     std::vector<OutputImageParam> output_buffers() const;

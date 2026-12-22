@@ -30,26 +30,29 @@ int simple_rfactor_test() {
     g(x, y) = 40;
     RDom r(10, 20, 30, 40);
     g(r.x, r.y) = max(g(r.x, r.y) + f(r.x, r.y), g(r.x, r.y));
-    g.reorder_storage(y, x);
+    g.compute_root().reorder_storage(y, x);
 
     Var u("u");
     Func intm = g.update(0).rfactor(r.y, u);
     intm.compute_root();
     intm.vectorize(u, 8);
     intm.update(0).vectorize(r.x, 2);
+    Func out;
+    out(x, y) = g(x, y);
 
     if (compile_module) {
         // Check the call graphs.
         CallGraphs expected = {
+            {out.name(), {g.name()}},
             {g.name(), {intm.name(), g.name()}},
             {intm.name(), {f.name(), intm.name()}},
             {f.name(), {}},
         };
-        if (check_call_graphs(g, expected) != 0) {
+        if (check_call_graphs(out, expected) != 0) {
             return 1;
         }
     } else {
-        Buffer<int> im = g.realize({80, 80});
+        Buffer<int> im = out.realize({80, 80});
         auto func = [](int x, int y, int z) {
             return (10 <= x && x <= 29) && (30 <= y && y <= 69) ? std::max(40 + x + y, 40) : 40;
         };
@@ -75,28 +78,31 @@ int rfactor_wrapper_test() {
     g(x, y) = 40;
     RDom r(10, 20, 30, 40);
     g(r.x, r.y) = max(g(r.x, r.y) + f(r.x, r.y), g(r.x, r.y));
-    g.reorder_storage(y, x);
+    g.compute_root().reorder_storage(y, x);
 
     Var u("u");
     Func intm = g.update(0).rfactor(r.y, u);
     Func intm_w = intm.in();
     intm.compute_root();
     intm_w.compute_root();
+    Func out;
+    out(x, y) = g(x, y);
 
     if (compile_module) {
         // g calls the wrapper (not intm directly); the wrapper calls intm; and
         // intm still self-references intm rather than the wrapper.
         CallGraphs expected = {
+            {out.name(), {g.name()}},
             {g.name(), {intm_w.name(), g.name()}},
             {intm_w.name(), {intm.name()}},
             {intm.name(), {f.name(), intm.name()}},
             {f.name(), {}},
         };
-        if (check_call_graphs(g, expected) != 0) {
+        if (check_call_graphs(out, expected) != 0) {
             return 1;
         }
     } else {
-        Buffer<int> im = g.realize({80, 80});
+        Buffer<int> im = out.realize({80, 80});
         auto func = [](int x, int y, int z) {
             return (10 <= x && x <= 29) && (30 <= y && y <= 69) ? std::max(40 + x + y, 40) : 40;
         };

@@ -1170,8 +1170,8 @@ void State::apply_schedule(const FunctionDAG &dag, const Anderson2021Params &par
             schedule->parallel = true;
         }
 
-        // Reorder the vector dimension innermost
-        if (stage_ptr->index == 0 && schedule->vector_dim > 0) {
+        // Reorder the vector dimension innermost for internal allocations.
+        if (stage_ptr->index == 0 && !stage_ptr->node->is_output && schedule->vector_dim > 0) {
             vector<Var> storage_vars = Func(stage_ptr->node->func).args();
             for (int i = schedule->vector_dim; i > 0; i--) {
                 std::swap(storage_vars[i], storage_vars[i - 1]);

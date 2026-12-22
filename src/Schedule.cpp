@@ -237,6 +237,7 @@ struct FuncScheduleContents {
     LoopLevel store_level, compute_level, hoist_storage_level;
     std::vector<LoopLevel> slide_levels;
     std::vector<StorageDim> storage_dims;
+    bool storage_order_explicit = false;
     std::vector<StorageSplit> storage_splits;
     std::map<std::string, Bound> bounds;
     std::vector<Bound> estimates;
@@ -394,6 +395,7 @@ FuncSchedule FuncSchedule::deep_copy(
         copy.contents->slide_levels.back().set(l);
     }
     copy.contents->storage_dims = contents->storage_dims;
+    copy.contents->storage_order_explicit = contents->storage_order_explicit;
     copy.contents->storage_splits = contents->storage_splits;
     copy.contents->bounds = contents->bounds;
     copy.contents->estimates = contents->estimates;
@@ -489,6 +491,14 @@ std::vector<StorageDim> &FuncSchedule::storage_dims() {
 
 const std::vector<StorageDim> &FuncSchedule::storage_dims() const {
     return contents->storage_dims;
+}
+
+bool FuncSchedule::storage_order_explicit() const {
+    return contents->storage_order_explicit;
+}
+
+bool &FuncSchedule::storage_order_explicit() {
+    return contents->storage_order_explicit;
 }
 
 std::vector<StorageSplit> &FuncSchedule::storage_splits() {
