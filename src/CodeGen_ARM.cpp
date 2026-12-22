@@ -44,9 +44,15 @@ Expr fuse_bit_field_shifts(const Call *op) {
     using namespace IRMatcher;
 
     const Type &t = op->type;
-    if (!op->is_intrinsic(Call::shift_left) || !t.is_vector() || t.bits() > 64) {
+    if (!op->is_intrinsic(Call::shift_left) || !t.is_vector() || t.bits() < 8 || t.bits() > 64) {
         return Expr();
     }
+    // Neon's [us]shl table covers 8/16/32/64-bit signed and unsigned vectors.
+    // Assert that this type is covered so the signed shift below cannot fall
+    // back to a generic LLVM shift.
+    internal_assert(t.is_vector() && t.is_int_or_uint() &&
+                    (t.bits() == 8 || t.bits() == 16 || t.bits() == 32 || t.bits() == 64))
+        << "Unexpected type for Neon bit-field shift fusion: " << t << "\n";
 
     Wild<0> x;
     Wild<1> y;
@@ -67,7 +73,7 @@ Expr fuse_bit_field_shifts(const Call *op) {
                 c >= 0 && c < t.bits() && !is_const(y))) {
         ConstantInterval bounds = constant_integer_bounds(y.make(rewrite.state, t));
         if (bounds.is_bounded() && bounds.min >= 0 && bounds.max < t.bits()) {
-            return simplify(rewrite.result);
+            return rewrite.result;
         }
     }
     return Expr();
@@ -2618,6 +2624,8 @@ void CodeGen_ARM::visit(const Call *op) {
         }
     } else if (op->is_intrinsic(Call::shift_left) && target_vscale() == 0 && !simd_intrinsics_disabled()) {
         if (Expr e = fuse_bit_field_shifts(op); e.defined()) {
+            internal_assert(effective_intrinsics == &intrinsics_neon &&
+                            effective_intrinsics->count("shift_left"));
             value = codegen(e);
             return;
         }
