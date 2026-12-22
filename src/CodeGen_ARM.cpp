@@ -6,6 +6,7 @@
 #include "CodeGen_CPU.h"
 #include "CodeGen_Internal.h"
 #include "ConciseCasts.h"
+#include "ConstantBounds.h"
 #include "Debug.h"
 #include "DecomposeVectorShuffle.h"
 #include "DistributeShifts.h"
@@ -16,6 +17,7 @@
 #include "IROperator.h"
 #include "IRPrinter.h"
 #include "LLVM_Headers.h"
+#include "OptimizeShuffles.h"
 #include "Simplify.h"
 #include "Substitute.h"
 #include "Util.h"
@@ -34,6 +36,49 @@ using namespace llvm;
 #if defined(WITH_ARM) || defined(WITH_AARCH64)
 
 namespace {
+
+// Rewrite ((x >> y) & m) << c, with a varying y, as (x << (c - y)) & (m << c),
+// i.e. move the bit field at y straight to c. Neon's [us]shl shifts right for
+// negative amounts, so this saves a shift. The mask may also be written as % 2^w.
+// Returns an undefined Expr if the pattern doesn't apply.
+Expr fuse_bit_field_shifts(const Call *op) {
+    using namespace IRMatcher;
+
+    const Type &t = op->type;
+    if (!op->is_intrinsic(Call::shift_left) || !t.is_vector() || t.bits() < 8 || t.bits() > 64) {
+        return Expr();
+    }
+    // Neon's [us]shl table covers 8/16/32/64-bit signed and unsigned vectors.
+    // Assert that this type is covered so the signed shift below cannot fall
+    // back to a generic LLVM shift.
+    internal_assert(t.is_vector() && t.is_int_or_uint() &&
+                    (t.bits() == 8 || t.bits() == 16 || t.bits() == 32 || t.bits() == 64))
+        << "Unexpected type for Neon bit-field shift fusion: " << t << "\n";
+
+    Wild<0> x;
+    Wild<1> y;
+    WildConst<0> m;
+    WildConst<1> c;
+
+    auto canonicalize = rewriter(op, t);
+    // Halide's mod is Euclidean, so this also holds for signed inputs.
+    Expr e = canonicalize((x % m) << c, (x & fold(m - 1)) << c,
+                          m > 0 && (m & (m - 1)) == 0) ?
+                 canonicalize.result :
+                 Expr(op);
+
+    auto rewrite = rewriter(e, t);
+    auto as_signed = [&](auto &&e) { return cast(t.with_code(halide_type_int), e); };
+    if (rewrite(((x >> y) & m) << c,
+                (x << (as_signed(c) - as_signed(y))) & fold(m << c),
+                c >= 0 && c < t.bits() && !is_const(y))) {
+        ConstantInterval bounds = constant_integer_bounds(y.make(rewrite.state, t));
+        if (bounds.is_bounded() && bounds.min >= 0 && bounds.max < t.bits()) {
+            return rewrite.result;
+        }
+    }
+    return Expr();
+}
 
 // Substitute in loads that feed into slicing shuffles, to help with vld2/3/4
 // emission. These are commonly lifted as lets because they get used by multiple
@@ -965,7 +1010,9 @@ llvm::Function *CodeGen_ARM::define_intrin_wrapper(const std::string &inner_name
         llvm::Function::Create(wrapper_ty, llvm::GlobalValue::InternalLinkage, wrapper_name, module.get());
     llvm::BasicBlock *block =
         llvm::BasicBlock::Create(module->getContext(), "entry", wrapper);
-    IRBuilderBase::InsertPoint here = builder->saveIP();
+    IRBuilderBase::InsertPointGuard insert_point_guard(*builder);
+    // This code belongs to another function, with no debug info.
+    builder->SetCurrentDebugLocation(DebugLoc());
     builder->SetInsertPoint(block);
 
     if (split_arg0) {
@@ -992,8 +1039,6 @@ llvm::Function *CodeGen_ARM::define_intrin_wrapper(const std::string &inner_name
 
     // Available regardless of SME streaming mode
     wrapper->addFnAttr("aarch64_pstate_sm_compatible");
-
-    builder->restoreIP(here);
 
     llvm::verifyFunction(*wrapper);
     return wrapper;
@@ -2533,6 +2578,28 @@ void CodeGen_ARM::visit(const Ramp *op) {
 }
 
 void CodeGen_ARM::visit(const Call *op) {
+    if (op->is_intrinsic(Call::dynamic_shuffle) &&
+        op->type.is_vector() &&
+        op->args[0].type().lanes() <= max_dynamic_shuffle_table_size(op->type.element_of(), target)) {
+        const int table_lanes = op->args[0].type().lanes();
+        // Each table register holds 16 (AArch64) or 8 (ARMv7) bytes.
+        const int reg_lanes = target.bits == 64 ? 16 : 8;
+        const int regs = (table_lanes + reg_lanes - 1) / reg_lanes;
+        // AArch64 tbl can produce 8 or 16 lanes. ARMv7 vtbl produces 8.
+        const int slice_lanes = (target.bits == 64 && op->type.lanes() > 8) ? 16 : 8;
+        const string intrin = target.bits == 64 ?
+                                  "llvm.aarch64.neon.tbl" + std::to_string(regs) + (slice_lanes == 8 ? ".v8i8" : ".v16i8") :
+                                  "llvm.arm.neon.vtbl" + std::to_string(regs);
+        Value *table = codegen(op->args[0]);
+        vector<Value *> tables;
+        tables.reserve(regs);
+        for (int i = 0; i < regs; i++) {
+            tables.push_back(slice_vector(table, i * reg_lanes, reg_lanes));
+        }
+        value = codegen_dynamic_shuffle(op, slice_lanes, intrin, tables);
+        return;
+    }
+
     if (op->is_intrinsic(Call::sorted_avg)) {
         value = codegen(halving_add(op->args[0], op->args[1]));
         return;
@@ -2576,6 +2643,13 @@ void CodeGen_ARM::visit(const Call *op) {
             llvm::Function *fn = llvm::cast<llvm::Function>(module->getOrInsertFunction(name, fn_type).getCallee());
             value = call_intrin(llvm_type_of(op->type), lanes, fn,
                                 {codegen(x), llvm::ConstantInt::get(i32_t, *k)});
+            return;
+        }
+    } else if (op->is_intrinsic(Call::shift_left) && target_vscale() == 0 && !simd_intrinsics_disabled()) {
+        if (Expr e = fuse_bit_field_shifts(op); e.defined()) {
+            internal_assert(effective_intrinsics == &intrinsics_neon &&
+                            effective_intrinsics->count("shift_left"));
+            value = codegen(e);
             return;
         }
     } else if (op->is_intrinsic(Call::round)) {
@@ -2677,7 +2751,9 @@ void CodeGen_ARM::visit(const Call *op) {
             fn = llvm::Function::Create(func_t, llvm::Function::InternalLinkage, op->name, module.get());
 
             llvm::BasicBlock *block = llvm::BasicBlock::Create(module->getContext(), "entry", fn);
-            IRBuilderBase::InsertPoint here = builder->saveIP();
+            IRBuilderBase::InsertPointGuard insert_point_guard(*builder);
+            // This code belongs to another function, with no debug info.
+            builder->SetCurrentDebugLocation(DebugLoc());
             builder->SetInsertPoint(block);
 
             // Body
@@ -2693,7 +2769,6 @@ void CodeGen_ARM::visit(const Call *op) {
             fn->addFnAttr(llvm::Attribute::getWithVScaleRangeArgs(*context, 1, 16));
             fn->addFnAttr(llvm::Attribute::NoInline);
             internal_assert(!verifyFunction(*fn, &llvm::errs()));
-            builder->restoreIP(here);
         }
         value = builder->CreateCall(fn, {});
         return;
@@ -3020,23 +3095,22 @@ string CodeGen_ARM::mcpu_target() const {
             return "cortex-a9";
         }
     } else {
-        if (target.os == Target::IOS) {
+        if (target.os == Target::IOS || target.os == Target::MacOS) {
             if (target.has_feature(Target::ARM64eX1)) {
+#if LLVM_VERSION >= 240
+                return "apple-m6";
+#else
                 // apple-m6 (the first Apple CPU model in LLVM with native
                 // FEAT_PAuth_LR and FEAT_CPA) requires LLVM 24+, whereas Halide
                 // supports LLVM 22+; use apple-m5 (available in LLVM 22+) and
                 // add +pauth-lr and +cpa explicitly in mattrs().
                 return "apple-m5";
-            } else if (target.has_feature(Target::ARM64e)) {
-                return "apple-a12";
+#endif
+            } else if (target.os == Target::IOS) {
+                return target.has_feature(Target::ARM64e) ? "apple-a12" : "apple-a7";
             } else {
-                return "apple-a7";
+                return "apple-m1";
             }
-        } else if (target.os == Target::MacOS) {
-            if (target.has_feature(Target::ARM64eX1)) {
-                return "apple-m5";
-            }
-            return "apple-m1";
         } else if (target.has_feature(Target::SVE2)) {
             return "cortex-x1";
         } else {
@@ -3116,10 +3190,12 @@ string CodeGen_ARM::mattrs() const {
         }
         if (target.os == Target::IOS || target.os == Target::MacOS) {
             attrs.emplace_back("+reserve-x18");
+#if LLVM_VERSION < 240
             if (target.has_feature(Target::ARM64eX1)) {
                 attrs.emplace_back("+pauth-lr");
                 attrs.emplace_back("+cpa");
             }
+#endif
         }
     }
     return join_strings(attrs, ",");

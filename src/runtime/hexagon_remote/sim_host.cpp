@@ -1,6 +1,8 @@
 #include <cassert>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "HexagonWrapper.h"
@@ -24,7 +26,18 @@ int init_sim() {
         return 0;
     }
 
-    sim = std::make_unique<HexagonWrapper>(HEX_CPU_V65);
+    // Allow overriding the simulated Hexagon CPU (e.g. "v68", "v73").
+    const char *sim_cpu = getenv("HL_HEXAGON_SIM_CPU");
+    if (sim_cpu && sim_cpu[0]) {
+        std::string cpu_name(sim_cpu);
+        sim = std::make_unique<HexagonWrapper>(cpu_name.data());
+    } else {
+#ifdef HEX_CPU_ID_V68N_1024
+        sim = std::make_unique<HexagonWrapper>(HEX_CPU_V68);
+#else
+        sim = std::make_unique<HexagonWrapper>(HEX_CPU_V65);
+#endif
+    }
 
     HEXAPI_Status status = HEX_STAT_SUCCESS;
 

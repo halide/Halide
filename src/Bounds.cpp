@@ -1387,10 +1387,34 @@ protected:
                 return;
             }
 
+            // Preserve the value's likely tag on bounds where the promise
+            // introduces a clamp, so loop partitioning can remove the clamp
+            // from the steady state. Only tag a non-trivial bound when the
+            // clamp is not already provably redundant: constants are loop-
+            // invariant, and wrapping a bare variable (such as a
+            // BoundsInference placeholder bound to an already-clamped
+            // expression) in likely() prevents Simplify from collapsing or
+            // canonicalizing the inner clamp for loop partitioning.
+            const bool likely_value =
+                op->is_intrinsic(Call::promise_clamped) &&
+                Call::as_intrinsic(op->args[0], {Call::likely});
+            auto can_tag = [&](const Expr &e) {
+                return likely_value && !is_const(e) && !e.as<Variable>();
+            };
+            Expr min_val = i.min;
+            if (can_tag(i.min) && i.has_lower_bound() && lower.has_lower_bound() &&
+                !can_prove(i.min >= lower.min)) {
+                min_val = likely(i.min);
+            }
+            Expr max_val = i.max;
+            if (can_tag(i.max) && i.has_upper_bound() && upper.has_upper_bound() &&
+                !can_prove(i.max <= upper.max)) {
+                max_val = likely(i.max);
+            }
             // Unlike an explicit clamp, we are also permitted to
             // assume the upper bound is greater than the lower bound.
-            interval.min = Interval::make_max(i.min, lower.min);
-            interval.max = Interval::make_min(i.max, upper.max);
+            interval.min = Interval::make_max(min_val, lower.min);
+            interval.max = Interval::make_min(max_val, upper.max);
         } else if (op->is_intrinsic(Call::shift_left) ||
                    op->is_intrinsic(Call::shift_right) ||
                    op->is_intrinsic(Call::bitwise_xor) ||

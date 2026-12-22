@@ -149,6 +149,7 @@ int main(int argc, char **argv) {
             .set_estimate(x, 0, 4);
 
         AutoSchedulerResults result = Pipeline(f2).apply_autoscheduler(target, params);
+        f2.compile_to_module({});
         // Don't dump to stdout (this is only for debugging)
         // std::cout << "Schedule for 2D pointwise operations with small x dimension:\n"
         //           << result.schedule_source << "\n\n";

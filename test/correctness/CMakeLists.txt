@@ -1,30 +1,19 @@
-tests(GROUPS correctness_multi_gpu SOURCES gpu_multi_device.cpp)
+tests(GROUPS correctness_multi_gpu gpu SOURCES gpu_multi_device.cpp)
 
 tests(
     GROUPS correctness
     SOURCES
     # keep-sorted start case=no
     align_bounds.cpp
-    aligned_split.cpp
-    aligned_split_2d.cpp
-    aligned_split_2d_3x3.cpp
-    aligned_split_blend_small_extent.cpp
-    aligned_split_mux_phase.cpp
-    aligned_split_nested.cpp
-    aligned_split_partition.cpp
-    aligned_split_reduction.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
     apple_deployment_target.cpp
-    argmax.cpp
     arm64e_codegen.cpp
+    arm_bit_field_shift.cpp
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
     associativity.cpp
-    async_device_copy.cpp
     async_require_fail.cpp
-    atomics_gpu_8_bit.cpp
-    atomics_gpu_mutex.cpp
     atomics_self_reference.cpp
     autodiff.cpp
     autodiff_unbounded.cpp
@@ -40,6 +29,7 @@ tests(
     bad_device_api.cpp
     bad_dimensions.cpp
     bad_eager_inline.cpp
+    bad_eager_inline_schedule.cpp
     bad_eager_inline_undefined.cpp
     bad_extern_split.cpp
     bad_fold.cpp
@@ -56,18 +46,14 @@ tests(
     bad_rvar_order.cpp
     bad_schedule.cpp
     bad_store_at.cpp
+    benchmark_environment.cpp
     bit_counting.cpp
     bits_known.cpp
     bitwise_ops.cpp
-    bool_compute_root_vectorize.cpp
-    bool_predicate_cast.cpp
     bound.cpp
     bound_merge_order.cpp
     bound_small_allocations.cpp
     bound_storage.cpp
-    boundary_conditions.cpp
-    bounds.cpp
-    bounds_inference.cpp
     bounds_inference_chunk.cpp
     bounds_inference_complex.cpp
     bounds_inference_outer_split.cpp
@@ -97,11 +83,9 @@ tests(
     callable_typed_bad_arguments.cpp
     callable_typed_bad_arguments_buffer_dims.cpp
     callable_typed_bad_arguments_buffer_type.cpp
-    cascaded_filters.cpp
     cast.cpp
     cast_handle.cpp
     change_type.cpp
-    chunk.cpp
     chunk_sharing.cpp
     circular_reference_leak.cpp
     clamp_out_of_range.cpp
@@ -125,38 +109,27 @@ tests(
     computed_index.cpp
     concat.cpp
     conditional_box_merge.cpp
+    constant_blob_placement.cpp
     constant_expr.cpp
     constant_interval.cpp
     constant_type.cpp
     constrain_wrong_output_buffer.cpp
     constraint_uses_non_param.cpp
     constraints.cpp
-    convolution_multiple_kernels.cpp
     cplusplus_mangle.cpp
     cross_compilation.cpp
     cse.cpp
     cse_name_collision.cpp
     cse_nan.cpp
-    cuda_8_bit_dot_product.cpp
     custom_allocator.cpp
     custom_auto_scheduler.cpp
-    custom_cuda_context.cpp
-    custom_d3d12compute_context.cpp
     custom_error_reporter.cpp
-    custom_jit_context.cpp
     custom_lowering_pass.cpp
-    custom_metal_context.cpp
-    custom_opencl_context.cpp
-    custom_vulkan_context.cpp
-    custom_webgpu_context.cpp
-    d3d12compute_sm6x.cpp
-    d3d12compute_strict_float.cpp
     dead_realization_in_specialization.cpp
     debug_helpers.cpp
     debug_log_file.cpp
-    debug_to_file.cpp
+    debug_symbols.cpp
     debug_to_file_multiple_outputs.cpp
-    debug_to_file_reorder.cpp
     decompose_vector_shuffle.cpp
     deep_inline_chain.cpp
     deferred_loop_level.cpp
@@ -166,21 +139,14 @@ tests(
     deinterleave_lets.cpp
     deinterleave_vector.cpp
     deinterleave_vector_based_ramp.cpp
+    deinterleave_vector_reduce.cpp
     dense_multiramp_index.cpp
-    device_buffer_copies_with_profile.cpp
-    device_buffer_copy.cpp
-    device_buffer_copy_strided.cpp
-    device_copy_at_inner_loop.cpp
-    device_crop.cpp
     device_dirty_with_no_device_support.cpp
-    device_slice.cpp
     device_target_mismatch.cpp
-    dilate3x3.cpp
     div_by_zero.cpp
     div_round_to_zero.cpp
     downsampling_reduce.cpp
     dupe_param_name.cpp
-    dynamic_allocation_in_gpu_kernel.cpp
     dynamic_reduction_bounds.cpp
     eager_inline.cpp
     early_out.cpp
@@ -198,19 +164,14 @@ tests(
     extern_func_self_argument.cpp
     extern_output_expansion.cpp
     extern_partial.cpp
-    extern_producer.cpp
     extern_reorder_storage.cpp
-    extern_sort.cpp
-    extern_stage_on_device.cpp
     extract_concat_bits.cpp
     failed_unroll.cpp
     fallback_vscale_sve.cpp
     fast_trigonometric.cpp
     fibonacci.cpp
     fit_function.cpp
-    five_d_gpu_buffer.cpp
     flipped_vector_load_before_buffer_start.cpp
-    float16_t.cpp
     float16_t_comparison.cpp
     float16_t_constants.cpp
     float16_t_image_type.cpp
@@ -225,14 +186,10 @@ tests(
     func_expr_update_type_mismatch.cpp
     func_extern_dim_mismatch.cpp
     func_extern_type_mismatch.cpp
-    func_lifetime.cpp
-    func_lifetime_2.cpp
     func_tuple_dim_mismatch.cpp
     func_tuple_types_mismatch.cpp
     func_tuple_update_types_mismatch.cpp
     func_vec.cpp
-    fuse.cpp
-    fuse_gpu_threads.cpp
     fuse_same_var.cpp
     fuse_vectorized_var_with_rvar.cpp
     fused_where_inner_extent_is_zero.cpp
@@ -242,69 +199,18 @@ tests(
     gather.cpp
     generator_cache.cpp
     generator_internal.cpp
-    gpu_alloc_group_profiling.cpp
-    gpu_allocation_cache.cpp
-    gpu_arg_types.cpp
-    gpu_assertion_in_kernel.cpp
-    gpu_async_copy.cpp
     gpu_async_copy_errors.cpp
-    gpu_atomics.cpp
-    gpu_bounds_inference_failure.cpp
-    gpu_condition_lifting.cpp
-    gpu_cpu_simultaneous_read.cpp
-    gpu_data_flows.cpp
-    gpu_device_alignment.cpp
-    gpu_different_blocks_threads_dimensions.cpp
-    gpu_dynamic_and_register_realization.cpp
-    gpu_dynamic_shared.cpp
-    gpu_f16_intrinsics.cpp
-    gpu_free_sync.cpp
-    gpu_give_input_buffers_device_allocations.cpp
-    gpu_jit_explicit_copy_to_device.cpp
-    gpu_lanes_reduction.cpp
     gpu_lanes_reduction_codegen.cpp
-    gpu_large_alloc.cpp
-    gpu_many_kernels.cpp
-    gpu_max_registers.cpp
-    gpu_metal_completion_handler_error_check.cpp
-    gpu_metal_large_scalar_args.cpp
-    gpu_min_resident_blocks.cpp
-    gpu_mixed_dimensionality.cpp
-    gpu_mixed_shared_mem_types.cpp
-    gpu_multi_kernel.cpp
-    gpu_non_contiguous_copy.cpp
-    gpu_non_monotonic_shared_mem_size.cpp
-    gpu_object_lifetime_1.cpp
-    gpu_object_lifetime_2.cpp
-    gpu_object_lifetime_3.cpp
-    gpu_param_allocation.cpp
-    gpu_register_at_block_level.cpp
-    gpu_register_crosstalk.cpp
-    gpu_register_dynamic_index.cpp
-    gpu_register_shifted_between_threads.cpp
-    gpu_register_stages_disagree.cpp
-    gpu_register_stored_by_one_thread.cpp
-    gpu_register_stored_by_one_warp.cpp
-    gpu_reuse_shared_memory.cpp
     gpu_shared_vector_codegen.cpp
-    gpu_specialize.cpp
-    gpu_store_in_register_with_no_lanes_loop.cpp
-    gpu_struct_type.cpp
-    gpu_sum_scan.cpp
-    gpu_texture.cpp
-    gpu_thread_barrier.cpp
     gpu_thread_extent_under_outer_split.cpp
-    gpu_transpose.cpp
-    gpu_vectorize.cpp
-    gpu_vectorize_3_lanes.cpp
-    gpu_vectorized_shared_memory.cpp
+    gpu_tile_with_amx_host.cpp
     growing_stack.cpp
+    guarded_rvar_tail_partition.cpp
     half_native_interleave.cpp
     halide_buffer.cpp
     halidoscope.cpp
     handle.cpp
     heap_cleanup.cpp
-    hello_gpu.cpp
     hexagon_scatter.cpp
     histogram.cpp
     histogram_equalize.cpp
@@ -323,7 +229,6 @@ tests(
     implicit_args_tests.cpp
     implicit_pure_def_with_rvar_args.cpp
     impossible_constraints.cpp
-    in_place.cpp
     incomplete_target.cpp
     indexing_access_undef.cpp
     infer_arguments.cpp
@@ -339,26 +244,21 @@ tests(
     inspect_loop_level.cpp
     integer_powers.cpp
     interleave.cpp
-    interleave_rgb.cpp
-    interleave_x.cpp
     internal_linkage.cpp
     interval.cpp
     intrinsics.cpp
-    invalid_gpu_loop_nests.cpp
-    inverse.cpp
+    ios_runtime_symbols.cpp
     ir_equality.cpp
     ir_printer.cpp
     irmatch.cpp
     irprinter.cpp
     is_monotonic.cpp
-    isnan.cpp
     issue_3926.cpp
     iterate_over_circle.cpp
     jit_host_environment.cpp
     jit_set_trace_file.cpp
     lambda.cpp
     lazy_convolution.cpp
-    leak_device_memory.cpp
     left_shift_negative.cpp
     lerp.cpp
     lerp_float_weight_out_of_range.cpp
@@ -366,28 +266,20 @@ tests(
     lerp_signed_weight.cpp
     let_in_rdom_bound.cpp
     likely.cpp
-    load_library.cpp
-    logical.cpp
     loop_carry.cpp
-    loop_invariant_extern_calls.cpp
     loop_level_generator_param.cpp
     lossless_cast.cpp
-    lots_of_loop_invariants.cpp
     low_bit_depth_noise.cpp
     make_struct.cpp
     many_dimensions.cpp
     many_inlined_selects.cpp
     many_small_extern_stages.cpp
     many_updates.cpp
-    math.cpp
-    median3x3.cpp
     memoize_cloned.cpp
     memoize_different_compute_store.cpp
     memoize_output_invalid.cpp
     memoize_prune_in_use.cpp
     memoize_redefine_eviction_key.cpp
-    metal_precompiled_shaders.cpp
-    metal_threads_too_large.cpp
     metal_vector_too_large.cpp
     min_extent.cpp
     mismatch_runtime_streaming_vscale.cpp
@@ -397,16 +289,13 @@ tests(
     modulus_remainder.cpp
     multi_output_pipeline_with_bad_sizes.cpp
     multi_splits_with_diff_tail_strategies.cpp
-    multi_way_select.cpp
     multipass_constraints.cpp
-    multiple_outputs.cpp
     multiramp.cpp
     mux.cpp
     narrow_predicates.cpp
     negative_split_factors.cpp
     nested_tail_strategies.cpp
     nested_vectors_after_flattening.cpp
-    newtons_method.cpp
     no_default_device.cpp
     no_metadata.cpp
     non_nesting_extern_bounds_query.cpp
@@ -418,9 +307,8 @@ tests(
     out_of_memory.cpp
     output_func_input_buffer_name_collision.cpp
     output_larger_than_two_gigs.cpp
+    output_storage_constraints.cpp
     overflow_during_constant_folding.cpp
-    parallel_gpu_nested.cpp
-    param.cpp
     parameter_constraints.cpp
     partial_application.cpp
     partial_realization.cpp
@@ -457,11 +345,9 @@ tests(
     recursive_box_filters.cpp
     reduction_bounds.cpp
     reduction_chain.cpp
-    reduction_non_rectangular.cpp
     reduction_predicate_racing.cpp
     reduction_schedule.cpp
     reduction_type_mismatch.cpp
-    register_shuffle.cpp
     reorder_storage.cpp
     repeat_each_element.cpp
     require.cpp
@@ -477,7 +363,6 @@ tests(
     rfactor_inner_dim_non_commutative.cpp
     rfactor_specialize_rvar_bounds.cpp
     rotate_registers.cpp
-    round.cpp
     round_up_and_blend_race.cpp
     run_process.cpp
     run_with_large_stack_throws.cpp
@@ -501,12 +386,14 @@ tests(
     skip_stages_cse_bug.cpp
     skip_stages_external_array_functions.cpp
     skip_stages_memoize.cpp
+    skip_stages_specialize.cpp
     sliding_backwards.cpp
     sliding_over_guard_with_if.cpp
     sliding_reduction.cpp
     sliding_window.cpp
     sliding_window_cascade.cpp
     sliding_window_in_registers.cpp
+    small_table_lookup.cpp
     sme_streaming.cpp
     sme_streaming_without_target_feature.cpp
     solve.cpp
@@ -515,7 +402,6 @@ tests(
     specialize_fail.cpp
     specialize_split_rvar_guard.cpp
     specialize_stride_lowering.cpp
-    specialize_to_gpu.cpp
     specialize_trim_condition.cpp
     spirv_ir.cpp
     split_by_non_factor.cpp
@@ -533,6 +419,7 @@ tests(
     stable_realization_order.cpp
     stack_allocations.cpp
     stage_strided_loads.cpp
+    stage_value.cpp
     stencil_chain_in_update_definitions.cpp
     stmt_to_html.cpp
     storage_folding.cpp
@@ -546,7 +433,6 @@ tests(
     streaming_specialize.cpp
     strict_float.cpp
     strict_float_bounds.cpp
-    strict_fma.cpp
     strided_load.cpp
     struct_bool_storage.cpp
     struct_mixed_field_stores.cpp
@@ -554,6 +440,7 @@ tests(
     struct_nested_field_store.cpp
     struct_type.cpp
     struct_type_dot_product.cpp
+    struct_type_host_alignment.cpp
     struct_type_record_field_reads.cpp
     sve_codegen_predicated.cpp
     sve_codegen_reinterpret.cpp
@@ -573,13 +460,11 @@ tests(
     transpose_idioms.cpp
     transposed_vector_reduce.cpp
     treat_rvar_as_var.cpp
-    trim_no_ops.cpp
     tuple_arg_select_undef.cpp
     tuple_helpers.cpp
     tuple_output_bounds_check.cpp
     tuple_partial_update.cpp
     tuple_realization_to_buffer.cpp
-    tuple_reduction.cpp
     tuple_select.cpp
     tuple_to_expr.cpp
     tuple_undef.cpp
@@ -589,7 +474,6 @@ tests(
     typed_func.cpp
     unbounded_input.cpp
     unbounded_output.cpp
-    undef.cpp
     undefined_func_compile.cpp
     undefined_func_realize.cpp
     undefined_loop_level.cpp
@@ -615,7 +499,6 @@ tests(
     vector_bounds_inference.cpp
     vector_extern.cpp
     vector_print_bug.cpp
-    vector_shuffle.cpp
     vector_store_alignment.cpp
     vector_tile.cpp
     vectorize_dynamic.cpp
@@ -627,23 +510,164 @@ tests(
     vectorize_varying_allocation_size.cpp
     vectorized_assert.cpp
     vectorized_extern.cpp
-    vectorized_gpu_allocation.cpp
     vectorized_guard_with_if_tail.cpp
     vectorized_initialization.cpp
     vectorized_load_from_vectorized_allocation.cpp
     vectorized_reduction_bug.cpp
     vulkan_bool_scalar_abi.cpp
-    vulkan_div_mod_no_int64.cpp
-    warp_shuffle_hoisting.cpp
-    widening_reduction.cpp
-    wmma_matmul.cpp
-    wmma_row_max.cpp
     wrap_custom_after_shared.cpp
     wrap_frozen.cpp
     wrapper_never_used.cpp
     wrong_dimensionality_extern_stage.cpp
     wrong_type.cpp
     x86_cpu_detect.cpp
+    # keep-sorted end
+)
+
+tests(
+    GROUPS correctness gpu
+    SOURCES
+    # keep-sorted start case=no
+    aligned_split.cpp
+    aligned_split_2d.cpp
+    aligned_split_2d_3x3.cpp
+    aligned_split_blend_small_extent.cpp
+    aligned_split_mux_phase.cpp
+    aligned_split_nested.cpp
+    aligned_split_partition.cpp
+    aligned_split_reduction.cpp
+    argmax.cpp
+    async_device_copy.cpp
+    atomics_cas_loop.cpp
+    atomics_gpu_8_bit.cpp
+    atomics_gpu_mutex.cpp
+    bool_compute_root_vectorize.cpp
+    bool_predicate_cast.cpp
+    boundary_conditions.cpp
+    bounds.cpp
+    bounds_inference.cpp
+    cascaded_filters.cpp
+    chunk.cpp
+    convolution_multiple_kernels.cpp
+    cuda_8_bit_dot_product.cpp
+    custom_cuda_context.cpp
+    custom_d3d12compute_context.cpp
+    custom_jit_context.cpp
+    custom_metal_context.cpp
+    custom_opencl_context.cpp
+    custom_vulkan_context.cpp
+    custom_webgpu_context.cpp
+    d3d12compute_sm6x.cpp
+    d3d12compute_strict_float.cpp
+    debug_to_file.cpp
+    debug_to_file_reorder.cpp
+    device_buffer_copies_with_profile.cpp
+    device_buffer_copy.cpp
+    device_buffer_copy_strided.cpp
+    device_copy_at_inner_loop.cpp
+    device_crop.cpp
+    device_slice.cpp
+    dilate3x3.cpp
+    dynamic_allocation_in_gpu_kernel.cpp
+    extern_producer.cpp
+    extern_sort.cpp
+    extern_stage_on_device.cpp
+    five_d_gpu_buffer.cpp
+    float16_t.cpp
+    func_lifetime.cpp
+    func_lifetime_2.cpp
+    fuse.cpp
+    fuse_gpu_threads.cpp
+    gpu_alloc_group_profiling.cpp
+    gpu_allocation_cache.cpp
+    gpu_arg_types.cpp
+    gpu_assertion_in_kernel.cpp
+    gpu_async_copy.cpp
+    gpu_atomics.cpp
+    gpu_bounds_inference_failure.cpp
+    gpu_condition_lifting.cpp
+    gpu_cpu_simultaneous_read.cpp
+    gpu_data_flows.cpp
+    gpu_device_alignment.cpp
+    gpu_different_blocks_threads_dimensions.cpp
+    gpu_dynamic_and_register_realization.cpp
+    gpu_dynamic_shared.cpp
+    gpu_f16_intrinsics.cpp
+    gpu_free_sync.cpp
+    gpu_give_input_buffers_device_allocations.cpp
+    gpu_jit_explicit_copy_to_device.cpp
+    gpu_lanes_conditional_allocation.cpp
+    gpu_lanes_reduction.cpp
+    gpu_large_alloc.cpp
+    gpu_many_kernels.cpp
+    gpu_max_registers.cpp
+    gpu_metal_completion_handler_error_check.cpp
+    gpu_metal_large_scalar_args.cpp
+    gpu_min_resident_blocks.cpp
+    gpu_mixed_dimensionality.cpp
+    gpu_mixed_shared_mem_types.cpp
+    gpu_multi_kernel.cpp
+    gpu_non_contiguous_copy.cpp
+    gpu_non_monotonic_shared_mem_size.cpp
+    gpu_object_lifetime_1.cpp
+    gpu_object_lifetime_2.cpp
+    gpu_object_lifetime_3.cpp
+    gpu_param_allocation.cpp
+    gpu_register_at_block_level.cpp
+    gpu_register_crosstalk.cpp
+    gpu_register_dynamic_index.cpp
+    gpu_register_shifted_between_threads.cpp
+    gpu_register_stages_disagree.cpp
+    gpu_register_stored_by_one_thread.cpp
+    gpu_register_stored_by_one_warp.cpp
+    gpu_reuse_shared_memory.cpp
+    gpu_shared_alloc_loop_liveness.cpp
+    gpu_specialize.cpp
+    gpu_store_in_register_with_no_lanes_loop.cpp
+    gpu_struct_type.cpp
+    gpu_sum_scan.cpp
+    gpu_texture.cpp
+    gpu_thread_barrier.cpp
+    gpu_transpose.cpp
+    gpu_vectorize.cpp
+    gpu_vectorize_3_lanes.cpp
+    gpu_vectorized_shared_memory.cpp
+    hello_gpu.cpp
+    in_place.cpp
+    interleave_rgb.cpp
+    interleave_x.cpp
+    invalid_gpu_loop_nests.cpp
+    inverse.cpp
+    isnan.cpp
+    leak_device_memory.cpp
+    load_library.cpp
+    logical.cpp
+    loop_invariant_extern_calls.cpp
+    lots_of_loop_invariants.cpp
+    math.cpp
+    median3x3.cpp
+    metal_precompiled_shaders.cpp
+    metal_threads_too_large.cpp
+    multi_way_select.cpp
+    multiple_outputs.cpp
+    newtons_method.cpp
+    parallel_gpu_nested.cpp
+    param.cpp
+    reduction_non_rectangular.cpp
+    register_shuffle.cpp
+    round.cpp
+    specialize_to_gpu.cpp
+    strict_fma.cpp
+    trim_no_ops.cpp
+    tuple_reduction.cpp
+    undef.cpp
+    vector_shuffle.cpp
+    vectorized_gpu_allocation.cpp
+    vulkan_div_mod_no_int64.cpp
+    warp_shuffle_hoisting.cpp
+    widening_reduction.cpp
+    wmma_matmul.cpp
+    wmma_row_max.cpp
     # keep-sorted end
 )
 
@@ -684,25 +708,19 @@ tests(
     # keep-sorted start
     assertion_failure_in_parallel_for.cpp
     async.cpp
-    async_copy_chain.cpp
     async_cpu_runtime.cpp
     async_deadlock.cpp
     async_order.cpp
     atomic_tuples.cpp
-    atomics.cpp
     compute_outermost.cpp
-    compute_with.cpp
-    convolution.cpp
     extern_consumer_tiled.cpp
     extern_stage.cpp
     func_clone.cpp
     func_wrapper.cpp
     image_wrapper.cpp
-    interpreter.cpp
     legal_race_condition.cpp
     lots_of_dimensions.cpp
     memoize.cpp
-    mul_div_mod.cpp
     multi_pass_reduction.cpp
     multiple_outputs_extern.cpp
     multiple_scatter.cpp
@@ -720,7 +738,6 @@ tests(
     parallel_scatter.cpp
     parallel_size_one.cpp
     random.cpp
-    reorder_rvars.cpp
     rfactor.cpp
     rfactor_aligned_split.cpp
     rfactor_aligned_split_2d.cpp
@@ -734,10 +751,26 @@ tests(
     transitive_in.cpp
     truncated_pyramid.cpp
     tuple_vector_reduce.cpp
-    vector_cast.cpp
     vector_math.cpp
     vector_reductions.cpp
     vulkan_bool_minmax.cpp
+    # keep-sorted end
+)
+
+target_include_directories(correctness_async_cpu_runtime PRIVATE ${Halide_SOURCE_DIR}/src/runtime)
+
+tests(
+    GROUPS correctness multithreaded gpu
+    SOURCES
+    # keep-sorted start
+    async_copy_chain.cpp
+    atomics.cpp
+    compute_with.cpp
+    convolution.cpp
+    interpreter.cpp
+    mul_div_mod.cpp
+    reorder_rvars.cpp
+    vector_cast.cpp
     vulkan_if_then_else.cpp
     # keep-sorted end
 )

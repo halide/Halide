@@ -76,4 +76,5 @@ foreach (fuzzer IN LISTS TEST_NAMES)
     target_link_libraries("${fuzzer}" PRIVATE Halide::fuzz)
 endforeach ()
 
+target_include_directories(fuzz_async_runtime PRIVATE "${Halide_SOURCE_DIR}/src/runtime")
 set_tests_properties(fuzz_async_runtime PROPERTIES RUN_SERIAL TRUE)

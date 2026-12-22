@@ -24,11 +24,23 @@ struct work {
     int threads_reserved;
 
     void *user_context;
+
+    // The tasks not yet claimed, as offsets from task.min. Non-serial jobs with
+    // at most max_bitmask_tasks tasks use a bitmask, and claimed starts at
+    // task.extent. Other jobs claim tasks in order by incrementing claimed.
+    // Both are updated atomically, so that tasks of simple jobs can be claimed
+    // without the lock.
+    uintptr_t unclaimed_tasks;
+    int claimed;
+
+    // The number of threads holding a reference to this job. They may be
+    // running one of its tasks, or about to look for one. Changed atomically.
+    // Threads only take a reference with the lock held, after checking that
+    // the job has unclaimed tasks.
     int active_workers;
+
     int exit_status;
     int next_semaphore;
-    // Whether the owner thread is sleeping on wake_owners.
-    bool owner_is_sleeping;
 
     // Optional completion hook for non-blocking jobs submitted via
     // halide_enqueue_cpu_work_async. Null for synchronous stack-owned jobs.
@@ -36,25 +48,17 @@ struct work {
     void *complete_async_ctx;
     int promised_threads;
 
-    ALWAYS_INLINE bool make_runnable() {
-        for (; next_semaphore < task.num_semaphores; next_semaphore++) {
-            if (!halide_default_semaphore_try_acquire(task.semaphores[next_semaphore].semaphore,
-                                                      task.semaphores[next_semaphore].count)) {
-                // Note that we don't release the semaphores already
-                // acquired. We never have two consumers contending
-                // over the same semaphore, so it's not helpful to do
-                // so.
-                return false;
-            }
-        }
-        // Future iterations of this task need to acquire the semaphores from scratch.
-        next_semaphore = 0;
-        return true;
-    }
-
-    ALWAYS_INLINE bool running() const {
-        return task.extent || active_workers;
-    }
+    ALWAYS_INLINE void init(void *uc, work *parent,
+                            halide_complete_cpu_work_async_t async_fn = nullptr,
+                            void *async_ctx = nullptr);
+    ALWAYS_INLINE bool simple() const;
+    ALWAYS_INLINE bool make_runnable();
+    ALWAYS_INLINE bool has_unclaimed_tasks();
+    ALWAYS_INLINE bool running();
+    ALWAYS_INLINE int claim_task(int preferred);
+    ALWAYS_INLINE void claim_serial_tasks(int end);
+    ALWAYS_INLINE void claimed_last_task();
+    ALWAYS_INLINE void fail(int result);
 };
 
 }  // namespace Internal

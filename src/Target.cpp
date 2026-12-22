@@ -257,7 +257,7 @@ Target calculate_host_target() {
     // recording what we're told. Which question to ask depends on the OS, not
     // the CPU, so there is one call per platform.
     ArmHostOps ops;
-    CpuDetect::ArmDetection detection{false, false};
+    CpuDetect::ArmDetection detection{false, false, 0};
 
 #ifdef __APPLE__
     detection = CpuDetect::detect_arm_features(ops, host_arm_arch);
@@ -280,21 +280,20 @@ Target calculate_host_target() {
     detection = CpuDetect::detect_arm_features(ops, host_arm_arch);
 #endif
 
-#if defined(__aarch64__)
-    // SME2 is a hardware capability, but without HAS_ATTR_TARGET_SME the local
-    // compiler can't emit the streaming-mode probe needed to determine the SME
-    // streaming vector length, so don't advertise SME2 support in that case.
-    if (!HAS_ATTR_TARGET_SME) {
+    constexpr bool can_probe_sme_svl = (HAS_ATTR_TARGET_SME != 0);
+
+    // SME2 requires a known streaming vector length. When the OS did not
+    // report it directly (e.g., via Apple sysctl), libHalide must probe it
+    // with rdsvl, which requires an aarch64 compiler with HAS_ATTR_TARGET_SME.
+    // Don't advertise SME2 if we cannot determine the streaming vector length.
+    if (detection.have_sme2 && detection.sme_streaming_vector_bits == 0 && !can_probe_sme_svl) {
         detection.have_sme2 = false;
     }
-#endif
 
     for (Target::Feature f : ops.features) {
-#if defined(__aarch64__)
         if (f == Target::SME2 && !detection.have_sme2) {
             continue;
         }
-#endif
         initial_features.push_back(f);
     }
 
@@ -303,15 +302,13 @@ Target calculate_host_target() {
         vector_bits = ops.get_sve_vector_length();
     }
 
-    if (detection.have_sme2) {
+    if (detection.have_sme2 && detection.sme_streaming_vector_bits == 0) {
         const int streaming_vector_bits = ops.get_sme_streaming_vector_length();
         Target::Feature sme_svl = Target::sme_svl_feature_from_bits(streaming_vector_bits);
         user_assert(sme_svl != Target::FeatureEnd)
             << "Detected unsupported SME streaming vector length " << streaming_vector_bits << " bits.\n";
         initial_features.push_back(sme_svl);
     }
-#else
-    (void)detection;
 #endif
 
 #else
@@ -347,9 +344,26 @@ Target calculate_host_target() {
         << ", " << detection.leaf1.edx
         << std::dec << "\n";
 
-    initial_features.insert(initial_features.end(), ops.features.begin(), ops.features.end());
     processor = static_cast<Target::Processor>(detection.processor);
     vector_bits = detection.vector_bits;
+
+    for (Target::Feature f : ops.features) {
+        // LLVM handles AVX-512 / AVX10 (EVEX and opmask registers) poorly in
+        // 32-bit mode, so don't use them for a 32-bit host.
+        const bool is_evex = (f == Target::AVX512 ||
+                              f == Target::AVX512_KNL ||
+                              f == Target::AVX512_Skylake ||
+                              f == Target::AVX512_Cannonlake ||
+                              f == Target::AVX512_Zen4 ||
+                              f == Target::AVX512_Zen5 ||
+                              f == Target::AVX512_SapphireRapids ||
+                              f == Target::AVX10_1);
+        if (is_evex && !use_64_bits) {
+            vector_bits = 0;
+            continue;
+        }
+        initial_features.push_back(f);
+    }
 
 #endif
 #endif
@@ -688,6 +702,8 @@ const std::map<std::string, Target::Feature> feature_name_map = {
     {"no_metadata", Target::NoMetadata},
     {"arm64e", Target::ARM64e},
     {"arm64e_x1", Target::ARM64eX1},
+    {"debug_symbols", Target::DebugSymbols},
+    {"debug_symbols_conceptual", Target::DebugSymbolsConceptual},
     {"async", Target::Async},
     // NOTE: When adding features to this map, be sure to update PyEnums.cpp as well.
 };
@@ -1237,20 +1253,7 @@ Target::Feature Target::feature_from_name(const std::string &name) {
 }
 
 Target::Feature Target::sme_svl_feature_from_bits(int bits) {
-    switch (bits) {
-    case 128:
-        return Target::SME_SVL128;
-    case 256:
-        return Target::SME_SVL256;
-    case 512:
-        return Target::SME_SVL512;
-    case 1024:
-        return Target::SME_SVL1024;
-    case 2048:
-        return Target::SME_SVL2048;
-    default:
-        return Target::FeatureEnd;
-    }
+    return static_cast<Target::Feature>(CpuDetect::sme_svl_feature_from_bits(bits));
 }
 
 std::string Target::to_string() const {
@@ -1392,7 +1395,7 @@ const std::vector<std::pair<Target::Feature, Target::Feature>> &implied_feature_
         {Target::AVX, Target::SSE41},
 
         // ARM
-        // Note: LLVM's Apple CPU models (e.g. apple-m5) use HasV8_7aOps rather than
+        // Note: LLVM's Apple CPU models (e.g. apple-m5, apple-m6) use HasV8_7aOps rather than
         // HasV8_8aOps/HasV8_9aOps because Apple cores do not implement FEAT_MOPS.
         {Target::ARM64eX1, Target::ARM64e},
         {Target::ARM64eX1, Target::ARMDotProd},

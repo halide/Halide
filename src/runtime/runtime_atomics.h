@@ -124,6 +124,12 @@ ALWAYS_INLINE T atomic_exchange_acquire(T *addr, T val) {
     return __sync_lock_test_and_set(addr, val);
 }
 
+template<typename T>
+ALWAYS_INLINE T atomic_exchange_acq_rel(T *addr, T val) {
+    __sync_synchronize();
+    return __sync_lock_test_and_set(addr, val);
+}
+
 ALWAYS_INLINE uintptr_t atomic_or_fetch_relaxed(uintptr_t *addr, uintptr_t val) {
     return __sync_or_and_fetch(addr, val);
 }
@@ -239,6 +245,13 @@ template<typename T>
 ALWAYS_INLINE T atomic_exchange_acquire(T *addr, T val) {
     T result;
     __atomic_exchange(addr, &val, &result, __ATOMIC_ACQUIRE);
+    return result;
+}
+
+template<typename T>
+ALWAYS_INLINE T atomic_exchange_acq_rel(T *addr, T val) {
+    T result;
+    __atomic_exchange(addr, &val, &result, __ATOMIC_ACQ_REL);
     return result;
 }
 

@@ -19,68 +19,32 @@ namespace Halide {
 namespace Runtime {
 namespace Internal {
 
-// The process-wide keep-awake reference count; see
-// halide_thread_pool_keep_awake. It lives outside work_queue so that
-// halide_shutdown_thread_pool, which resets work_queue, doesn't drop
-// references that are still held.
-WEAK int keep_awake_count = 0;
-
-// While the keep-awake count is held, how many times an idle thread polls for
-// work (each poll calls halide_thread_yield) before going to sleep anyway. This
-// is a backstop against leaked references and against taking cores from other
-// thread pools for long periods. Waking a thread costs tens of microseconds, so
-// once a thread has been idle for a few milliseconds, spinning any longer saves
-// at most about 1% of the idle time. With a halide_thread_yield that costs
-// about a microsecond (a sched_yield-style syscall), this is a few
-// milliseconds.
-constexpr int keep_awake_max_spins = 1 << 12;
-
-ALWAYS_INLINE bool keep_awake_held() {
-    int count;
-    Synchronization::atomic_load_relaxed(&keep_awake_count, &count);
-    return count > 0;
-}
-
 // A condition variable, augmented with a bit of spinning on an atomic counter
-// before going to sleep for real. This helps reduce overhead at the end of a
-// parallel for loop when idle worker threads are waiting for other threads to
-// finish so that the next parallel for loop can begin.
+// before going to sleep for real.
 struct halide_cond_with_spinning {
     halide_cond cond;
     uintptr_t counter;
 
-    void wait(halide_mutex *mutex) {
-        // First spin for a bit, checking the counter for another thread to bump
-        // it. While the keep-awake count is held, keep spinning (up to
-        // keep_awake_max_spins) instead of going to sleep.
-        uintptr_t initial;
-        Synchronization::atomic_load_relaxed(&counter, &initial);
-        halide_mutex_unlock(mutex);
-        for (int spin = 0;
-             spin < 40 || (spin < keep_awake_max_spins && keep_awake_held());
-             spin++) {
-            halide_thread_yield();
-            uintptr_t current;
-            Synchronization::atomic_load_relaxed(&counter, &current);
-            if (current != initial) {
-                halide_mutex_lock(mutex);
-                return;
-            }
-        }
-
-        // Give up on spinning and relock the mutex preparing to sleep for real.
-        halide_mutex_lock(mutex);
-
-        // Check one final time with the lock held. This guarantees we won't
-        // miss an increment of the counter because it is only ever incremented
-        // with the lock held.
-        uintptr_t current;
-        Synchronization::atomic_load_relaxed(&counter, &current);
-        if (current != initial) {
+    void wait(halide_mutex *mutex, bool spin = true, bool keep_awake = true) {
+        if (!spin) {
+            halide_cond_wait(&cond, mutex);
             return;
         }
-
-        halide_cond_wait(&cond, mutex);
+        uintptr_t initial;
+        Synchronization::atomic_load_relaxed(&counter, &initial);
+        auto bumped = [&]() {
+            uintptr_t current;
+            Synchronization::atomic_load_relaxed(&counter, &current);
+            return current != initial;
+        };
+        halide_mutex_unlock(mutex);
+        bool woken = Synchronization::spin_until(bumped, keep_awake);
+        halide_mutex_lock(mutex);
+        // The counter is only ever incremented with the lock held, so checking
+        // it again here means we can't miss a broadcast.
+        if (!woken && !bumped()) {
+            halide_cond_wait(&cond, mutex);
+        }
     }
 
     void broadcast() {
@@ -90,10 +54,136 @@ struct halide_cond_with_spinning {
         // Release any sleeping waiters
         halide_cond_broadcast(&cond);
     }
-
-    // Note that this cond var variant doesn't have signal(), because it always
-    // wakes all spinning waiters.
 };
+
+// The number of enqueued jobs with unclaimed tasks. Changed atomically, by
+// whichever thread claims or abandons a job's last task, so that a worker that
+// finishes a job can check for more work without the lock.
+WEAK int jobs_with_unclaimed_tasks = 0;
+
+// Jobs with at most this many tasks track which ones are unclaimed, so that
+// threads can claim particular ones.
+constexpr int max_bitmask_tasks = sizeof(uintptr_t) * 8;
+
+ALWAYS_INLINE void work::init(void *uc, work *parent,
+                              halide_complete_cpu_work_async_t async_fn,
+                              void *async_ctx) {
+    user_context = uc;
+    parent_job = parent;
+    exit_status = halide_error_code_success;
+    active_workers = 0;
+    next_semaphore = 0;
+    complete_async_fn = async_fn;
+    complete_async_ctx = async_ctx;
+    promised_threads = 0;
+    if (task.extent <= max_bitmask_tasks && !task.serial) {
+        unclaimed_tasks = ~(uintptr_t)0 >> (max_bitmask_tasks - task.extent);
+        claimed = task.extent;
+    } else {
+        unclaimed_tasks = 0;
+        claimed = 0;
+    }
+}
+
+// Simple jobs can be worked on without the lock.
+ALWAYS_INLINE bool work::simple() const {
+    return task.min_threads == 0 && task.num_semaphores == 0 && !task.serial;
+}
+
+ALWAYS_INLINE bool work::make_runnable() {
+    for (; next_semaphore < task.num_semaphores; next_semaphore++) {
+        if (!halide_default_semaphore_try_acquire(task.semaphores[next_semaphore].semaphore,
+                                                  task.semaphores[next_semaphore].count)) {
+            // Note that we don't release the semaphores already
+            // acquired. We never have two consumers contending
+            // over the same semaphore, so it's not helpful to do
+            // so.
+            return false;
+        }
+    }
+    // Future iterations of this task need to acquire the semaphores from scratch.
+    next_semaphore = 0;
+    return true;
+}
+
+ALWAYS_INLINE bool work::has_unclaimed_tasks() {
+    uintptr_t mask;
+    int c;
+    Synchronization::atomic_load_acquire(&unclaimed_tasks, &mask);
+    Synchronization::atomic_load_acquire(&claimed, &c);
+    return mask || c < task.extent;
+}
+
+// A thread claims a task only while holding a reference, so checking for
+// unclaimed tasks first means we can't miss a thread that is running one.
+ALWAYS_INLINE bool work::running() {
+    if (has_unclaimed_tasks()) {
+        return true;
+    }
+    int active;
+    Synchronization::atomic_load_acquire(&active_workers, &active);
+    return active != 0;
+}
+
+// Claim one of the tasks, returning its offset from task.min, or -1 if
+// there are none left. Prefers the task at offset preferred, then the ones
+// sharing the most leading bits with it, as those tend to be computed by
+// threads that share a cache with this one.
+ALWAYS_INLINE int work::claim_task(int preferred) {
+    uintptr_t mask;
+    Synchronization::atomic_load_relaxed(&unclaimed_tasks, &mask);
+    while (mask) {
+        uintptr_t nearby = (uintptr_t)1 << preferred;
+        for (int t = 1; !(mask & nearby); t *= 2) {
+            nearby |= (preferred & t) ? (nearby >> t) : (nearby << t);
+        }
+        uintptr_t candidates = mask & nearby;
+        uintptr_t bit = candidates & -candidates;
+        mask = Synchronization::atomic_fetch_and_sequentially_consistent(&unclaimed_tasks, ~bit);
+        if (mask & bit) {
+            if (mask == bit) {
+                claimed_last_task();
+            }
+            return __builtin_ctzll((uint64_t)bit);
+        }
+    }
+    int c;
+    Synchronization::atomic_load_relaxed(&claimed, &c);
+    if (c >= task.extent) {
+        return -1;
+    }
+    c = Synchronization::atomic_fetch_add_sequentially_consistent(&claimed, 1);
+    if (c == task.extent - 1) {
+        claimed_last_task();
+    }
+    return c < task.extent ? c : -1;
+}
+
+// Claim the tasks before offset end. Must be called with the lock held.
+ALWAYS_INLINE void work::claim_serial_tasks(int end) {
+    if (claimed < task.extent) {
+        Synchronization::atomic_store_release(&claimed, &end);
+        if (end == task.extent) {
+            claimed_last_task();
+        }
+    }
+}
+
+ALWAYS_INLINE void work::claimed_last_task() {
+    Synchronization::atomic_fetch_sub_sequentially_consistent(&jobs_with_unclaimed_tasks, 1);
+}
+
+// Mark the job as failed and abandon its unclaimed tasks. Must be called
+// with the lock held.
+ALWAYS_INLINE void work::fail(int result) {
+    if (exit_status == halide_error_code_success) {
+        exit_status = result;
+    }
+    if (Synchronization::atomic_fetch_and_sequentially_consistent(&unclaimed_tasks, (uintptr_t)0) ||
+        Synchronization::atomic_exchange_acquire(&claimed, task.extent) < task.extent) {
+        claimed_last_task();
+    }
+}
 
 // A thread that stalls on a job it owns may start tasks belonging to other
 // parallel regions rather than idle, but doing so nests a new owned job inside
@@ -116,29 +206,40 @@ ALWAYS_INLINE int stalled_jobs_slot() {
 }
 
 ALWAYS_INLINE int clamp_num_threads(int threads) {
-    if (threads > MAX_THREADS) {
-        return MAX_THREADS;
-    } else if (threads < 1) {
-        return 1;
-    } else {
-        return threads;
-    }
+    return max(1, min(threads, MAX_THREADS));
 }
 
-WEAK int default_desired_num_threads() {
-    char *threads_str = getenv("HL_NUM_THREADS");
-    if (!threads_str) {
-        // Legacy name for HL_NUM_THREADS
-        threads_str = getenv("HL_NUMTHREADS");
-    }
-    return threads_str ?
-               atoi(threads_str) :
-               halide_host_cpu_count();
+// A worker thread. Worker i is thread number i + 1, after the thread that owns
+// the job. Aligned so that handing work to one worker doesn't disturb another.
+struct alignas(128) worker_t {
+    halide_thread *thread;
+
+    // Set by whoever wakes an idle worker: a simple job the waker took a
+    // reference to and claimed a task of on the worker's behalf, or
+    // look_for_work. An idle worker that stops spinning sets it to asleep()
+    // and sleeps on its address.
+    work *handoff;
+    int handoff_task;
+
+    // Whether the worker is waiting for a handoff. The worker sets it, and
+    // whoever wakes it clears it with a compare-and-swap, both sometimes
+    // without the lock.
+    bool idle;
+};
+
+// A handoff telling a worker to look for work in the job stack.
+ALWAYS_INLINE work *look_for_work() {
+    return (work *)(uintptr_t)1;
+}
+
+// The handoff of a worker sleeping until it gets a real one.
+ALWAYS_INLINE work *asleep() {
+    return (work *)(uintptr_t)2;
 }
 
 // The work queue and thread pool is weak, so one big work queue is shared by all halide functions
 struct work_queue_t {
-    // all fields are protected by this mutex.
+    // Fields are protected by this mutex, except where noted.
     halide_mutex mutex;
 
     // The desired number threads doing work (HL_NUM_THREADS).
@@ -151,45 +252,46 @@ struct work_queue_t {
     // Singly linked list for job stack
     work *jobs;
 
-    // The number threads created
+    // The number threads created. Read atomically without the lock.
     int threads_created;
 
-    // Workers sleep on one of two condition variables, to make it
-    // easier to wake up the right number if a small number of tasks
-    // are enqueued. There are A-team workers and B-team workers. The
-    // following variables track the current size and the desired size
-    // of the A team.
-    int a_team_size, target_a_team_size;
+    // The number of workers allowed to take work (workers 1 .. workers_active).
+    // Bounded by desired_threads_working - 1 unless more are needed for
+    // threads_promised or min_threads, and raised to threads_created on
+    // shutdown. The rest park on wake_excess the next time they take the lock.
+    // Read atomically without the lock.
+    int workers_active;
 
-    // The condition variables that workers and owners sleep on. We
-    // may want to wake them up independently. Any code that may
-    // invalidate any of the reasons a worker or owner may have slept
-    // must signal or broadcast the appropriate condition variable.
-    halide_cond_with_spinning wake_a_team, wake_b_team, wake_owners;
+    // How many more idle workers should be woken while there are unclaimed
+    // tasks. Changed atomically without the lock.
+    int wakes_owed;
 
-    // A separate channel for workers that found a job they could run but
-    // for an unavailable semaphore. This is distinct from the A/B teams,
-    // which model idle capacity (no runnable work): a worker here is
-    // blocked on an external event, not idle. Keeping it separate lets a
-    // semaphore release wake exactly the workers waiting on a semaphore,
-    // without a thundering herd of genuinely-idle workers waking only to
-    // rescan and go back to sleep.
-    halide_cond_with_spinning wake_from_semaphore;
+    // Owners waiting for their job to finish sleep on this. Any code that
+    // may invalidate any of the reasons an owner may have slept must
+    // broadcast it.
+    halide_cond_with_spinning wake_owners;
 
-    // The number of sleeping workers and owners. An over-estimate - a
-    // waking-up thread may not have decremented this yet.
-    int workers_sleeping, owners_sleeping;
+    // Workers that found a job they could run but for an unavailable
+    // semaphore or too few unreserved threads sleep on this instead, so that
+    // semaphore releases and returned reservations wake only the threads that
+    // care.
+    halide_cond_with_spinning wake_blocked;
 
-    // The number of workers parked on wake_from_semaphore. A subset of
-    // workers_sleeping (those threads are also counted there, so the A/B
-    // team bookkeeping is undisturbed).
-    int workers_parked_on_semaphore;
+    // Workers numbered above workers_active sleep on this.
+    halide_cond_with_spinning wake_excess;
 
-    // Keep track of threads so they can be joined at shutdown
-    halide_thread *threads[MAX_THREADS];
+    // The number of sleeping owners. An over-estimate - a waking-up thread may
+    // not have decremented this yet. Changed atomically, so that a thread
+    // dropping the last reference to a simple job can check it without the
+    // lock.
+    int owners_sleeping;
+
+    // The number of workers sleeping on wake_blocked.
+    int workers_blocked;
 
     // Global flags indicating the threadpool should shut down, and
-    // whether the thread pool has been initialized.
+    // whether the thread pool has been initialized. shutdown is read
+    // atomically without the lock.
     bool shutdown, initialized;
 
     // The number of threads that are currently committed to possibly block
@@ -214,9 +316,7 @@ struct work_queue_t {
     // better to do.
     uint8_t stalled_jobs[MAX_THREADS];
 
-    ALWAYS_INLINE bool running() const {
-        return !shutdown;
-    }
+    worker_t workers[MAX_THREADS];
 
     // Used to check initial state is correct.
     ALWAYS_INLINE void assert_zeroed() const {
@@ -241,6 +341,108 @@ struct work_queue_t {
 
 WEAK work_queue_t work_queue = {};
 
+WEAK void wake_worker(int i) {
+    Synchronization::wake_address((uintptr_t *)&work_queue.workers[i].handoff);
+}
+
+// Claim an idle worker, so that we can give it a handoff.
+ALWAYS_INLINE bool claim_worker(worker_t *w) {
+    bool idle = true, busy = false;
+    return Synchronization::atomic_cas_strong_sequentially_consistent(&w->idle, &idle, &busy);
+}
+
+// Give a claimed worker its handoff, waking it if it's asleep.
+ALWAYS_INLINE void hand_off(int i, work *job, int task) {
+    worker_t *w = &work_queue.workers[i];
+    w->handoff_task = task;
+    if (Synchronization::atomic_exchange_acq_rel(&w->handoff, job) == asleep()) {
+        wake_worker(i);
+    }
+}
+
+// While there are unclaimed tasks and wakes owed, wake up to two idle workers
+// to look for work, starting the search for each at the given worker. Each
+// worker woken this way does the same before looking for work, starting at
+// 2i + 2 for worker i, so that waking many doesn't serialize on one thread,
+// and workers woken after the work is all claimed wake no more. oneTBB and
+// LLVM's OpenMP runtime also wake their workers in a tree.
+WEAK void wake_owed_workers(int start) {
+    for (int c = 0; c < 2; c++) {
+        int pending;
+        bool shutdown;
+        Synchronization::atomic_load_relaxed(&jobs_with_unclaimed_tasks, &pending);
+        Synchronization::atomic_load_relaxed(&work_queue.shutdown, &shutdown);
+        if (!pending && !shutdown) {
+            return;
+        }
+        int owed;
+        Synchronization::atomic_load_relaxed(&work_queue.wakes_owed, &owed);
+        do {
+            if (owed <= 0) {
+                return;
+            }
+            int fewer = owed - 1;
+            if (Synchronization::atomic_cas_weak_relacq_relaxed(&work_queue.wakes_owed, &owed, &fewer)) {
+                break;
+            }
+        } while (true);
+        // Load after taking the token so we see every worker that existed
+        // when the wake was owed (including on shutdown).
+        int n;
+        Synchronization::atomic_load_acquire(&work_queue.threads_created, &n);
+        int t = 0;
+        for (; t < n; t++) {
+            int i = (start + c + t) % n;
+            worker_t *w = &work_queue.workers[i];
+            bool idle;
+            Synchronization::atomic_load_relaxed(&w->idle, &idle);
+            if (idle && claim_worker(w)) {
+                hand_off(i, look_for_work(), -1);
+                break;
+            }
+        }
+        if (t == n) {
+            // No one is idle.
+            return;
+        }
+    }
+}
+
+// The count that the min_threads of a job with the given parent are reserved
+// from.
+ALWAYS_INLINE int &threads_reserved_in(work *parent) {
+    return parent ? parent->threads_reserved : work_queue.threads_reserved;
+}
+
+// Recompute work_queue.workers_active. Must be called with work_queue.mutex held.
+ALWAYS_INLINE void update_workers_active_already_locked(int extra_min_threads = 0) {
+    const int caller_threads = work_queue.async_jobs_in_flight > 0 ? 0 : 1;
+    int needed = work_queue.desired_threads_working - caller_threads;
+    if (work_queue.threads_promised - caller_threads > needed) {
+        needed = work_queue.threads_promised - caller_threads;
+    }
+    if (work_queue.threads_reserved + extra_min_threads - caller_threads > needed) {
+        needed = work_queue.threads_reserved + extra_min_threads - caller_threads;
+    }
+    int active = max(0, min(needed, work_queue.threads_created));
+    bool grew = active > work_queue.workers_active;
+    Synchronization::atomic_store_release(&work_queue.workers_active, &active);
+    if (grew) {
+        work_queue.wake_excess.broadcast();
+    }
+}
+
+WEAK int default_desired_num_threads() {
+    char *threads_str = getenv("HL_NUM_THREADS");
+    if (!threads_str) {
+        // Legacy name for HL_NUM_THREADS
+        threads_str = getenv("HL_NUMTHREADS");
+    }
+    return threads_str ?
+               atoi(threads_str) :
+               halide_host_cpu_count();
+}
+
 #if EXTENDED_DEBUG
 
 WEAK void print_job(work *job, const char *indent, const char *prefix = nullptr) {
@@ -249,7 +451,7 @@ WEAK void print_job(work *job, const char *indent, const char *prefix = nullptr)
     }
     const char *name = job->task.name ? job->task.name : "<no name>";
     const char *parent_name = job->parent_job ? (job->parent_job->task.name ? job->parent_job->task.name : "<no name>") : "<no parent job>";
-    log_message(prefix << name << "[" << job << "] serial: " << job->task.serial << " active_workers: " << job->active_workers << " min: " << job->task.min << " extent: " << job->task.extent << " siblings: " << job->siblings << " sibling count: " << job->sibling_count << " min_threads " << job->task.min_threads << " next_sempaphore: " << job->next_semaphore << " threads_reserved: " << job->threads_reserved << " parent_job: " << parent_name << "[" << job->parent_job << "]");
+    log_message(prefix << name << "[" << job << "] serial: " << job->task.serial << " active_workers: " << job->active_workers << " min: " << job->task.min << " extent: " << job->task.extent << " claimed: " << job->claimed << " unclaimed: " << (uint64_t)job->unclaimed_tasks << " siblings: " << job->siblings << " sibling count: " << job->sibling_count << " min_threads " << job->task.min_threads << " next_sempaphore: " << job->next_semaphore << " threads_reserved: " << job->threads_reserved << " parent_job: " << parent_name << "[" << job->parent_job << "]");
     for (int i = 0; i < job->task.num_semaphores; i++) {
         log_message(indent << "    semaphore " << (void *)job->task.semaphores[i].semaphore << " count " << job->task.semaphores[i].count << " val " << *(int *)job->task.semaphores[i].semaphore);
     }
@@ -274,78 +476,320 @@ WEAK void dump_job_state() {
 
 #endif
 
+// The task a thread should claim first. Thread 0 is whichever thread owns the
+// job, and thread i > 0 is worker i - 1. If there are at least as many threads
+// as tasks, thread i prefers task i. Otherwise each thread prefers the start
+// of its own contiguous block of tasks.
+ALWAYS_INLINE int preferred_task(const work *job, int me) {
+    int tasks = job->task.extent;
+    if (tasks > max_bitmask_tasks) {
+        return 0;
+    }
+    int threads;
+    Synchronization::atomic_load_acquire(&work_queue.workers_active, &threads);
+    threads++;
+    int m = me % threads;
+    return tasks <= threads ? m % tasks : (m * tasks) / threads;
+}
+
+// Must be called with the lock held.
+WEAK void record_failure(work *job, int result) {
+    log_message("Saw thread pool saw error from task: " << (int)result);
+    job->fail(result);
+    for (int i = 0; i < job->sibling_count; i++) {
+        job->siblings[i].fail(result);
+    }
+    work_queue.wake_owners.broadcast();
+}
+
+// Run the given claimed task of a simple job, if any, and then others until
+// there are none left to claim. Called without the lock held.
+WEAK void run_simple_tasks(work *job, int i) {
+    for (; i >= 0; i = job->claim_task(i + 1 < job->task.extent ? i + 1 : i)) {
+        int result;
+        if (job->task_fn) {
+            result = halide_do_task(job->user_context, job->task_fn,
+                                    job->task.min + i, job->task.closure);
+        } else {
+            result = halide_do_loop_task(job->user_context, job->task.fn,
+                                         job->task.min + i, 1,
+                                         job->task.closure, job);
+        }
+        if (result != halide_error_code_success) {
+            halide_mutex_lock(&work_queue.mutex);
+            record_failure(job, result);
+            halide_mutex_unlock(&work_queue.mutex);
+        }
+    }
+}
+
+// Unlink and complete any finished non-blocking async jobs. Must be called
+// with work_queue.mutex held; temporarily releases the lock while invoking
+// completion hooks (which may free the job and enqueue dependent jobs).
+WEAK void reap_completed_async_jobs_already_locked() {
+    while (true) {
+        work *completed_head = nullptr;
+        work **completed_tail = &completed_head;
+        int completed_count = 0;
+        int promised_released = 0;
+
+        work **prev_ptr = &work_queue.jobs;
+        while (*prev_ptr != nullptr) {
+            work *j = *prev_ptr;
+            if (j->complete_async_fn != nullptr && !j->running()) {
+                *prev_ptr = j->next_job;
+                j->next_job = nullptr;
+                promised_released += j->promised_threads;
+                j->promised_threads = 0;
+                *completed_tail = j;
+                completed_tail = &j->next_job;
+                completed_count++;
+            } else {
+                prev_ptr = &j->next_job;
+            }
+        }
+
+        if (completed_count == 0) {
+            return;
+        }
+
+        work_queue.threads_promised -= promised_released;
+        halide_mutex_unlock(&work_queue.mutex);
+
+        while (completed_head != nullptr) {
+            work *next = completed_head->next_job;
+            halide_complete_cpu_work_async_t fn = completed_head->complete_async_fn;
+            void *ctx = completed_head->complete_async_ctx;
+            int status = completed_head->exit_status;
+            completed_head->complete_async_fn = nullptr;
+            completed_head->complete_async_ctx = nullptr;
+            fn(ctx, status);
+            completed_head = next;
+        }
+
+        halide_mutex_lock(&work_queue.mutex);
+        work_queue.async_jobs_in_flight -= completed_count;
+        update_workers_active_already_locked();
+        if (work_queue.async_jobs_in_flight == 0 && work_queue.owners_sleeping) {
+            work_queue.wake_owners.broadcast();
+        }
+    }
+}
+
+// Drop this thread's reference to a simple job. The job may be destroyed as
+// soon as the count reaches zero. Called without the lock held.
+WEAK void release_simple_job(work *job) {
+    const bool is_async = (job->complete_async_fn != nullptr);
+    if (Synchronization::atomic_sub_fetch_sequentially_consistent(&job->active_workers, 1) == 0) {
+        if (is_async) {
+            halide_mutex_lock(&work_queue.mutex);
+            reap_completed_async_jobs_already_locked();
+            halide_mutex_unlock(&work_queue.mutex);
+            return;
+        }
+        Synchronization::atomic_thread_fence_sequentially_consistent();
+        int sleeping;
+        Synchronization::atomic_load_relaxed(&work_queue.owners_sleeping, &sleeping);
+        if (sleeping) {
+            halide_mutex_lock(&work_queue.mutex);
+            work_queue.wake_owners.broadcast();
+            halide_mutex_unlock(&work_queue.mutex);
+        }
+    }
+}
+
 WEAK void worker_thread(void *);
 
-WEAK void worker_thread_stall(work *owned_job) {
-    work_queue.owners_sleeping++;
-    owned_job->owner_is_sleeping = true;
-    work_queue.wake_owners.wait(&work_queue.mutex);
-    owned_job->owner_is_sleeping = false;
-    work_queue.owners_sleeping--;
-}
-
-WEAK void worker_thread_idle() {
-    work_queue.workers_sleeping++;
-    if (work_queue.a_team_size > work_queue.target_a_team_size) {
-        // Transition to B team
-        work_queue.a_team_size--;
-        work_queue.wake_b_team.wait(&work_queue.mutex);
-        work_queue.a_team_size++;
-    } else {
-        work_queue.wake_a_team.wait(&work_queue.mutex);
+WEAK void worker_thread_stall(work *owned_job, bool spin) {
+    Synchronization::atomic_fetch_add_sequentially_consistent(&work_queue.owners_sleeping, 1);
+    // Pairs with the fence in release_simple_job, which drops references
+    // without the lock.
+    Synchronization::atomic_thread_fence_sequentially_consistent();
+    if (owned_job->running()) {
+        work_queue.wake_owners.wait(&work_queue.mutex, spin, false);
     }
-    work_queue.workers_sleeping--;
+    Synchronization::atomic_fetch_sub_sequentially_consistent(&work_queue.owners_sleeping, 1);
 }
 
-// A worker that found runnable work blocked only on an unavailable
-// semaphore. Unlike an idle worker, it must be woken by a semaphore
-// release, so it waits on its own channel rather than the A/B teams.
-WEAK void worker_thread_blocked_on_semaphore() {
-    work_queue.workers_sleeping++;
-    work_queue.workers_parked_on_semaphore++;
-    work_queue.wake_from_semaphore.wait(&work_queue.mutex);
-    work_queue.workers_parked_on_semaphore--;
-    work_queue.workers_sleeping--;
+// A worker that found work blocked only on an unavailable semaphore or too few
+// unreserved threads.
+WEAK void worker_thread_blocked() {
+    work_queue.workers_blocked++;
+    work_queue.wake_blocked.wait(&work_queue.mutex);
+    work_queue.workers_blocked--;
 }
 
-WEAK void worker_thread_already_locked(work *owned_job) {
+// Wait to be handed something to do, and do it. Spin for a while first, so that
+// the thread handing us work doesn't need to wake us. Simple jobs come with a
+// reference already taken, so we can work on them, and then go idle again if
+// there's nothing else to do, all without the lock. Called and returns with
+// the lock held.
+WEAK void worker_thread_idle(int me) {
+    worker_t *w = &work_queue.workers[me - 1];
+    bool idle = true;
+    Synchronization::atomic_store_release(&w->idle, &idle);
+    halide_mutex_unlock(&work_queue.mutex);
+
+    while (true) {
+        auto woken = [&]() {
+            work *handoff;
+            bool shutdown;
+            Synchronization::atomic_load_relaxed(&w->handoff, &handoff);
+            Synchronization::atomic_load_relaxed(&work_queue.shutdown, &shutdown);
+            return handoff || shutdown;
+        };
+        int active;
+        Synchronization::atomic_load_acquire(&work_queue.workers_active, &active);
+        work *job = nullptr, *sleeping = asleep();
+        if (!woken() && (me > active || !Synchronization::spin_until(woken)) &&
+            Synchronization::atomic_cas_strong_sequentially_consistent(&w->handoff, &job, &sleeping)) {
+            do {
+                Synchronization::wait_on_address((uintptr_t *)&w->handoff, (uintptr_t)asleep());
+                Synchronization::atomic_load_relaxed(&w->handoff, &job);
+            } while (job == asleep());
+        }
+
+        // No one else touches the handoff until we're idle again.
+        Synchronization::atomic_load_acquire(&w->handoff, &job);
+        work *none = nullptr;
+        Synchronization::atomic_store_relaxed(&w->handoff, &none);
+        wake_owed_workers(2 * me);
+        if (!job || job == look_for_work()) {
+            break;
+        }
+        run_simple_tasks(job, w->handoff_task);
+
+        Synchronization::atomic_load_relaxed(&work_queue.workers_active, &active);
+        if (me > active) {
+            release_simple_job(job);
+            break;
+        }
+
+        // Go idle again, before releasing a synchronous job, so that its owner
+        // can hand us more work as soon as it's done. Non-blocking async jobs
+        // run completion continuations on release, so stay busy until they finish.
+        if (job->complete_async_fn != nullptr) {
+            release_simple_job(job);
+            Synchronization::atomic_store_sequentially_consistent(&w->idle, &idle);
+        } else {
+            Synchronization::atomic_store_sequentially_consistent(&w->idle, &idle);
+            release_simple_job(job);
+        }
+        Synchronization::atomic_thread_fence_sequentially_consistent();
+        int pending;
+        Synchronization::atomic_load_relaxed(&jobs_with_unclaimed_tasks, &pending);
+        if (pending && !woken()) {
+            halide_mutex_lock(&work_queue.mutex);
+            if (claim_worker(w)) {
+                return;
+            }
+            // We were handed something in the meantime.
+            halide_mutex_unlock(&work_queue.mutex);
+        }
+    }
+    halide_mutex_lock(&work_queue.mutex);
+}
+
+// Wake up to workers_to_wake idle workers. Hand the spinning ones, lowest
+// numbered first so that the same workers tend to get the same tasks, a
+// reference to a simple job among the given ones and a task to start on, so
+// that they can work without the lock or contending with each other. The first
+// job wants helpers_wanted helpers. Nothing else can reach the jobs until we
+// publish the handoffs or release the lock. The handoffs are all decided before
+// any are published, so that the stores to the workers can overlap. Sleeping
+// ones are owed wakes instead. Returns how many workers it couldn't wake.
+WEAK int wake_idle_workers_already_locked(work *jobs, int num_jobs, int workers_to_wake, int helpers_wanted) {
+    work *handoffs[MAX_THREADS];
+    int handoff_tasks[MAX_THREADS];
+    int sleepers = 0;
+    int j = 0;
+    int i = 0;
+    for (; i < work_queue.threads_created && workers_to_wake > 0; i++) {
+        worker_t *w = &work_queue.workers[i];
+        handoffs[i] = nullptr;
+        bool idle;
+        Synchronization::atomic_load_relaxed(&w->idle, &idle);
+        if (!idle) {
+            continue;
+        }
+        work *cur;
+        Synchronization::atomic_load_relaxed(&w->handoff, &cur);
+        if (cur == asleep()) {
+            sleepers++;
+            workers_to_wake--;
+            continue;
+        }
+        if (!claim_worker(w)) {
+            continue;
+        }
+        workers_to_wake--;
+        handoffs[i] = look_for_work();
+        handoff_tasks[i] = -1;
+        while (j < num_jobs && !(jobs[j].simple() && helpers_wanted > 0)) {
+            j++;
+            helpers_wanted = j < num_jobs ? jobs[j].task.extent : 0;
+        }
+        if (j < num_jobs) {
+            handoffs[i] = jobs + j;
+            handoff_tasks[i] = jobs[j].claim_task(preferred_task(jobs + j, i + 1));
+            jobs[j].active_workers++;
+            helpers_wanted--;
+        }
+    }
+    for (int k = 0; k < i; k++) {
+        if (handoffs[k]) {
+            hand_off(k, handoffs[k], handoff_tasks[k]);
+        }
+    }
+    if (sleepers) {
+        int owed, more;
+        Synchronization::atomic_load_relaxed(&work_queue.wakes_owed, &owed);
+        do {
+            more = min(owed + sleepers, work_queue.threads_created);
+        } while (!Synchronization::atomic_cas_weak_relacq_relaxed(&work_queue.wakes_owed, &owed, &more));
+        wake_owed_workers(0);
+    }
+    return workers_to_wake;
+}
+
+// Called with the lock held. Owners pass the job they own and me = 0. Workers
+// pass a null job and their thread number.
+WEAK void worker_thread_already_locked(work *owned_job, int me) {
+
     // Set the first time this job stalls. Threads that don't own a job are
     // free to work on anything, so they never need it.
     int slot = -1;
+    bool spun = false;
 
     while (owned_job ? owned_job->running() : !work_queue.shutdown) {
+        if (!owned_job && me > work_queue.workers_active) {
+            // Pass on any wake meant for a worker that could take the work.
+            if (work_queue.jobs != nullptr) {
+                wake_idle_workers_already_locked(nullptr, 0, 1, 0);
+            }
+            work_queue.wake_excess.wait(&work_queue.mutex, false);
+            continue;
+        }
         work *job = work_queue.jobs;
         work **prev_ptr = &work_queue.jobs;
 
         // Did we pass over a job that we could otherwise run, but for an
-        // unavailable semaphore? If so, a future semaphore release (not
-        // just newly-enqueued work) can make us runnable.
-        bool blocked_on_semaphore = false;
+        // unavailable semaphore or too few unreserved threads? If so, a
+        // future semaphore release or returned reservation (not just
+        // newly-enqueued work) can make it runnable.
+        bool blocked = false;
 
-        if (owned_job) {
-            if (owned_job->exit_status != halide_error_code_success) {
-                if (owned_job->active_workers == 0) {
-                    while (job != owned_job) {
-                        prev_ptr = &job->next_job;
-                        job = job->next_job;
-                    }
-                    *prev_ptr = job->next_job;
-                    job->task.extent = 0;
-                    continue;  // So loop exit is always in the same place.
-                }
-            } else {
-                work *failed = owned_job->parent_job;
-                while (failed && failed->exit_status == halide_error_code_success) {
-                    failed = failed->parent_job;
-                }
-                if (failed) {
-                    owned_job->exit_status = failed->exit_status;
-                    // The wakeup can likely be only done under certain conditions, but it is only happening
-                    // in when an error has already occurred and it seems more important to ensure reliable
-                    // termination than to optimize this path.
-                    work_queue.wake_owners.broadcast();
-                    continue;
-                }
+        if (owned_job && owned_job->exit_status == halide_error_code_success) {
+            // If any enclosing job failed, fail this one and its siblings too,
+            // as they may be waiting on semaphores that the failed job's
+            // abandoned tasks would have released.
+            work *failed = owned_job->parent_job;
+            while (failed && failed->exit_status == halide_error_code_success) {
+                failed = failed->parent_job;
+            }
+            if (failed) {
+                record_failure(owned_job, failed->exit_status);
+                continue;
             }
         }
 
@@ -354,32 +798,37 @@ WEAK void worker_thread_already_locked(work *owned_job) {
         // Find a job to run, preferring things near the top of the stack.
         while (job) {
             print_job(job, "", "Considering job ");
+
+            if (!job->has_unclaimed_tasks()) {
+                if (job->complete_async_fn == nullptr) {
+                    // Its tasks were all claimed without the lock.
+                    *prev_ptr = job->next_job;
+                    job = job->next_job;
+                } else {
+                    // Keep async jobs linked until reap_completed_async_jobs_already_locked
+                    // observes active_workers == 0 under the lock.
+                    prev_ptr = &job->next_job;
+                    job = job->next_job;
+                }
+                continue;
+            }
+
             // Only schedule tasks with enough free worker threads
             // around to complete. They may get stolen later, but only
             // by tasks which can themselves use them to complete
             // work, so forward progress is made.
-            bool enough_threads;
-
-            work *parent_job = job->parent_job;
-
-            int threads_available;
-            if (parent_job == nullptr) {
-                // The + 1 is because work_queue.threads_created does not include the main thread.
-                threads_available = (work_queue.threads_created + 1) - work_queue.threads_reserved;
-            } else {
-                if (parent_job->active_workers == 0) {
-                    threads_available = parent_job->task.min_threads - parent_job->threads_reserved;
-                } else {
-                    threads_available = parent_job->active_workers * parent_job->task.min_threads - parent_job->threads_reserved;
-                }
+            work *parent = job->parent_job;
+            int parent_workers = 0;
+            if (parent) {
+                Synchronization::atomic_load_relaxed(&parent->active_workers, &parent_workers);
             }
-            enough_threads = threads_available >= job->task.min_threads;
+            int threads_available =
+                (parent ?
+                     max(parent_workers, 1) * parent->task.min_threads :
+                     work_queue.workers_active + 1) -
+                threads_reserved_in(parent);
+            bool enough_threads = threads_available >= job->task.min_threads;
 
-            if (!enough_threads) {
-                log_message("Not enough threads for job " << job->task.name << " available: " << threads_available << " min_threads: " << job->task.min_threads);
-                // Returning a reservation wakes workers parked on a semaphore.
-                blocked_on_semaphore = true;
-            }
             // Starting a job from another parallel region leaves the job we
             // own waiting on our stack, so only do it for jobs that can't
             // block, and only if we aren't already holding one that way.
@@ -393,55 +842,67 @@ WEAK void worker_thread_already_locked(work *owned_job) {
                 can_use_this_thread_stack =
                     work_queue.stalled_jobs[slot] < max_stalled_jobs;
             }
-            if (!can_use_this_thread_stack) {
-                log_message("Cannot run job " << job->task.name << " on this thread.");
-            }
-            bool can_add_worker = (!job->task.serial || (job->active_workers == 0));
-            if (!can_add_worker) {
-                log_message("Cannot add worker to job " << job->task.name);
-            }
 
-            if (enough_threads && can_use_this_thread_stack && can_add_worker) {
-                if (job->make_runnable()) {
-                    break;
-                } else {
-                    log_message("Cannot acquire semaphores for " << job->task.name);
-                    blocked_on_semaphore = true;
-                }
+            if (!(enough_threads && can_use_this_thread_stack)) {
+                log_message("Cannot start job " << job->task.name
+                                                << " threads available: " << threads_available
+                                                << " can use this thread's stack: " << can_use_this_thread_stack);
+                blocked |= !enough_threads;
+            } else if (job->make_runnable()) {
+                break;
+            } else {
+                log_message("Cannot acquire semaphores for " << job->task.name);
+                blocked = true;
             }
             prev_ptr = &(job->next_job);
             job = job->next_job;
         }
 
         if (!job) {
-            // There is no runnable job. Go to sleep.
-            // The "stall" and "idle" function calls are not strictly necessary
-            // and could be inlined here, but having symbols for these situations
-            // is very informative when profiling.
+            // There is no runnable job. These are separate functions so that
+            // they show up in profiles.
             if (owned_job) {
-                worker_thread_stall(owned_job);
-            } else if (blocked_on_semaphore) {
-                worker_thread_blocked_on_semaphore();
+                worker_thread_stall(owned_job, !spun);
+                spun = false;
+            } else if (blocked) {
+                worker_thread_blocked();
             } else {
-                worker_thread_idle();
+                worker_thread_idle(me);
             }
             continue;
         }
 
         log_message("Working on job " << job->task.name);
+        spun = false;
 
         // Increment the active_worker count so that other threads
         // are aware that this job is still in progress even
         // though there are no outstanding tasks for it.
-        job->active_workers++;
+        Synchronization::atomic_fetch_add_sequentially_consistent(&job->active_workers, 1);
 
-        if (job->parent_job == nullptr) {
-            work_queue.threads_reserved += job->task.min_threads;
-            log_message("Reserved " << job->task.min_threads << " on work queue for " << job->task.name << " giving " << work_queue.threads_reserved << " of " << work_queue.threads_created + 1);
-        } else {
-            job->parent_job->threads_reserved += job->task.min_threads;
-            log_message("Reserved " << job->task.min_threads << " on " << job->parent_job->task.name << " for " << job->task.name << " giving " << job->parent_job->threads_reserved << " of " << job->parent_job->task.min_threads);
+        if (job->simple()) {
+            halide_mutex_unlock(&work_queue.mutex);
+            run_simple_tasks(job, job->claim_task(preferred_task(job, me)));
+            release_simple_job(job);
+            if (owned_job && !owned_job->has_unclaimed_tasks()) {
+                // The threads that helped with our job will be taking the
+                // lock to look for more work as they finish, so wait for
+                // them without it.
+                Synchronization::spin_until([&]() { return !owned_job->running(); }, false);
+                spun = true;
+            }
+            halide_mutex_lock(&work_queue.mutex);
+            continue;
         }
+
+        // This job may nest arbitrarily deep before we look at the stack
+        // again. If no blocked worker will be woken to look at the jobs we
+        // passed over or left behind, wake an idle one.
+        if (!owned_job && !work_queue.workers_blocked && (blocked || job->next_job)) {
+            wake_idle_workers_already_locked(nullptr, 0, 1, 0);
+        }
+
+        threads_reserved_in(job->parent_job) += job->task.min_threads;
 
         int result = halide_error_code_success;
 
@@ -449,164 +910,94 @@ WEAK void worker_thread_already_locked(work *owned_job) {
             // Remove it from the stack while we work on it
             *prev_ptr = job->next_job;
 
-            // Release the lock and do the task.
+            // Release the lock and do the task, and any following ones whose
+            // semaphores we can acquire. The scan above acquired the
+            // semaphores for the first one.
+            int start = job->claimed, end = start + 1;
             halide_mutex_unlock(&work_queue.mutex);
-            int total_iters = 0;
-            int iters = 1;
-            while (result == halide_error_code_success) {
-                // Claim as many iterations as possible
-                while ((job->task.extent - total_iters) > iters &&
-                       job->make_runnable()) {
-                    iters++;
+            while (true) {
+                while (end < job->task.extent && job->make_runnable()) {
+                    end++;
                 }
-                if (iters == 0) {
+                result = halide_do_loop_task(job->user_context, job->task.fn,
+                                             job->task.min + start, end - start,
+                                             job->task.closure, job);
+                if (result != halide_error_code_success ||
+                    end == job->task.extent ||
+                    !job->make_runnable()) {
                     break;
                 }
-
-                // Do them
-                result = halide_do_loop_task(job->user_context, job->task.fn,
-                                             job->task.min + total_iters, iters,
-                                             job->task.closure, job);
-                total_iters += iters;
-                iters = 0;
+                start = end++;
             }
             halide_mutex_lock(&work_queue.mutex);
 
-            job->task.min += total_iters;
-            job->task.extent -= total_iters;
+            job->claim_serial_tasks(end);
 
-            // Put it back on the job stack, if it hasn't failed.
-            if (result != halide_error_code_success) {
-                job->task.extent = 0;  // Force job to be finished.
-            } else if (job->task.extent > 0) {
+            // Put it back on the job stack, if it hasn't failed or finished.
+            // No other thread has seen it since we took it, and its
+            // semaphores may have been released in the meantime, so wake
+            // someone to look at it.
+            if (result == halide_error_code_success && job->has_unclaimed_tasks()) {
+                job->next_job = work_queue.jobs;
+                work_queue.jobs = job;
+                if (work_queue.workers_blocked) {
+                    work_queue.wake_blocked.broadcast();
+                } else {
+                    wake_idle_workers_already_locked(nullptr, 0, 1, 0);
+                }
+            } else if (job->complete_async_fn != nullptr) {
                 job->next_job = work_queue.jobs;
                 work_queue.jobs = job;
             }
         } else {
-            // Claim a task from it.
-            work myjob = *job;
-            job->task.min++;
-            job->task.extent--;
-
-            // If there were no more tasks pending for this job, remove it
-            // from the stack.
-            if (job->task.extent == 0) {
-                *prev_ptr = job->next_job;
-            }
+            // Claim a task. This job's tasks are only claimed with the lock
+            // held, so there must be one.
+            int claimed_task = job->task.min + job->claim_task(preferred_task(job, me));
 
             // Release the lock and do the task.
             halide_mutex_unlock(&work_queue.mutex);
-            if (myjob.task_fn) {
-                result = halide_do_task(myjob.user_context, myjob.task_fn,
-                                        myjob.task.min, myjob.task.closure);
-            } else {
-                result = halide_do_loop_task(myjob.user_context, myjob.task.fn,
-                                             myjob.task.min, 1,
-                                             myjob.task.closure, job);
-            }
+            result = halide_do_loop_task(job->user_context, job->task.fn,
+                                         claimed_task, 1,
+                                         job->task.closure, job);
             halide_mutex_lock(&work_queue.mutex);
         }
 
         if (result != halide_error_code_success) {
-            log_message("Saw thread pool saw error from task: " << (int)result);
+            record_failure(job, result);
         }
 
-        bool wake_owners = false;
-
-        // If this task failed, set the exit status on the job, and wake the
-        // owners, as jobs nested arbitrarily deep within it must now fail too.
-        if (result != halide_error_code_success) {
-            if (job->exit_status == halide_error_code_success) {
-                job->exit_status = result;
-            }
-            wake_owners = true;
-            // Mark all siblings as also failed.
-            for (int i = 0; i < job->sibling_count; i++) {
-                log_message("Marking " << job->sibling_count << " siblings ");
-                if (job->siblings[i].exit_status == halide_error_code_success) {
-                    job->siblings[i].exit_status = result;
-                }
-                log_message("Done marking siblings.");
-            }
-            // Non-blocking async jobs have no sleeping owner thread to unlink
-            // them on failure, so remove any remaining iterations from the
-            // queue immediately.
-            if (job->complete_async_fn != nullptr && job->task.extent > 0) {
-                work **unlink_ptr = &work_queue.jobs;
-                while (*unlink_ptr != nullptr && *unlink_ptr != job) {
-                    unlink_ptr = &((*unlink_ptr)->next_job);
-                }
-                if (*unlink_ptr == job) {
-                    *unlink_ptr = job->next_job;
-                }
-                job->task.extent = 0;
-            }
-        }
-
-        if (job->parent_job == nullptr) {
-            work_queue.threads_reserved -= job->task.min_threads;
-            log_message("Returned " << job->task.min_threads << " to work queue for " << job->task.name << " giving " << work_queue.threads_reserved << " of " << work_queue.threads_created + 1);
-        } else {
-            job->parent_job->threads_reserved -= job->task.min_threads;
-            log_message("Returned " << job->task.min_threads << " to " << job->parent_job->task.name << " for " << job->task.name << " giving " << job->parent_job->threads_reserved << " of " << job->parent_job->task.min_threads);
-        }
-
-        // Threads that couldn't start a job for lack of reserved threads
-        // may be able to now.
-        if (job->task.min_threads) {
-            if (work_queue.workers_parked_on_semaphore) {
-                work_queue.wake_from_semaphore.broadcast();
-            }
-            wake_owners = wake_owners || work_queue.owners_sleeping;
+        threads_reserved_in(job->parent_job) -= job->task.min_threads;
+        if (job->task.min_threads && work_queue.workers_blocked) {
+            work_queue.wake_blocked.broadcast();
         }
 
         // We are no longer active on this job
-        job->active_workers--;
+        const bool is_async = (job->complete_async_fn != nullptr);
+        Synchronization::atomic_fetch_sub_sequentially_consistent(&job->active_workers, 1);
 
         log_message("Done working on job " << job->task.name);
 
-        const bool async_job_finished =
-            (job->complete_async_fn != nullptr) &&
-            (job->active_workers == 0) &&
-            (job->task.extent == 0 || job->exit_status != halide_error_code_success);
-
-        halide_complete_cpu_work_async_t async_fn = nullptr;
-        void *async_ctx = nullptr;
-        int async_status = halide_error_code_success;
-        if (async_job_finished) {
-            async_fn = job->complete_async_fn;
-            async_ctx = job->complete_async_ctx;
-            async_status = job->exit_status;
-            job->complete_async_fn = nullptr;
-            job->complete_async_ctx = nullptr;
-            work_queue.threads_promised -= job->promised_threads;
-            job->promised_threads = 0;
-        }
-
-        // A serial job is put back unfinished when its semaphores run dry.
-        // A release that lands while we still hold it wakes the owners, but
-        // they can't add themselves to the job then, so they go back to
-        // sleep. (The job's owner may be sleeping on a sibling job, so
-        // job->owner_is_sleeping isn't enough to tell.) If our own job is
-        // done, we won't look at this one again, so wake the owners now.
-        if (wake_owners ||
-            (!async_job_finished && job->active_workers == 0 && (job->task.extent == 0 || job->exit_status != halide_error_code_success) && job->owner_is_sleeping) ||
-            (!async_job_finished && job->task.serial && job->task.extent > 0 && work_queue.owners_sleeping)) {
-            // The job is done, was put back, or some owned job failed via sibling linkage. Wake up the owner.
+        if (is_async) {
+            if (!job->running()) {
+                reap_completed_async_jobs_already_locked();
+            }
+        } else if (work_queue.owners_sleeping &&
+                   (!job->running() || (job->task.serial && job->has_unclaimed_tasks()))) {
+            // Wake owners if the job finished, or if it's a serial job put back
+            // unfinished: a semaphore release that landed while we held it
+            // couldn't hand it to anyone.
             work_queue.wake_owners.broadcast();
         }
+    }
 
-        if (async_job_finished) {
-            // Run the completion hook outside work_queue.mutex: it may free
-            // `job` and enqueue dependent async jobs (which increment
-            // async_jobs_in_flight before we decrement ours below).
-            halide_mutex_unlock(&work_queue.mutex);
-            async_fn(async_ctx, async_status);
-            halide_mutex_lock(&work_queue.mutex);
-            work_queue.async_jobs_in_flight--;
-            if (work_queue.async_jobs_in_flight == 0 && work_queue.owners_sleeping) {
-                work_queue.wake_owners.broadcast();
-            }
+    if (owned_job) {
+        // Remove the job from the stack, if it's still there.
+        work **prev_ptr = &work_queue.jobs;
+        while (*prev_ptr && *prev_ptr != owned_job) {
+            prev_ptr = &(*prev_ptr)->next_job;
+        }
+        if (*prev_ptr) {
+            *prev_ptr = owned_job->next_job;
         }
     }
 
@@ -617,7 +1008,7 @@ WEAK void worker_thread_already_locked(work *owned_job) {
 
 WEAK void worker_thread(void *arg) {
     halide_mutex_lock(&work_queue.mutex);
-    worker_thread_already_locked((work *)arg);
+    worker_thread_already_locked(nullptr, (int)(uintptr_t)arg);
     halide_mutex_unlock(&work_queue.mutex);
 }
 
@@ -637,90 +1028,49 @@ WEAK int enqueue_work_already_locked(int num_jobs, work *jobs, work *task_parent
         work_queue.initialized = true;
     }
 
-    // Gather some information about the work.
-
     // Some tasks require a minimum number of threads to make forward
     // progress. Also assume the blocking tasks need to run concurrently.
     int min_threads = 0;
 
     // Count how many workers to wake. Start at -1 when the calling thread
-    // will immediately enter worker_thread_already_locked, or 0 for
-    // non-blocking async submissions where the caller returns immediately.
+    // will contribute, or 0 for non-blocking async submissions.
     int workers_to_wake = caller_assists ? -1 : 0;
 
-    // Could stalled owners of other tasks conceivably help with one
-    // of these jobs.
-    bool stealable_jobs = false;
-
-    bool job_has_acquires = false;
-    bool job_may_block = false;
+    // Whether stalled owners of other jobs could help with any of these.
+    bool stealable = false;
+    bool may_block = false;
     for (int i = 0; i < num_jobs; i++) {
-        if (jobs[i].task.min_threads == 0) {
-            stealable_jobs = true;
-        } else {
-            job_may_block = true;
-            min_threads += jobs[i].task.min_threads;
-        }
-        if (jobs[i].task.num_semaphores != 0) {
-            job_has_acquires = true;
-        }
-
-        if (jobs[i].task.serial) {
-            workers_to_wake++;
-        } else {
-            workers_to_wake += jobs[i].task.extent;
-        }
+        min_threads += jobs[i].task.min_threads;
+        stealable |= jobs[i].task.min_threads == 0;
+        may_block |= jobs[i].task.min_threads != 0 || jobs[i].task.num_semaphores != 0;
+        workers_to_wake += jobs[i].task.serial ? 1 : jobs[i].task.extent;
     }
 
     if (task_parent == nullptr) {
-        // This is here because some top-level jobs may block, but are not accounted for
-        // in any enclosing min_threads count. In order to handle extern stages and such
-        // correctly, we likely need to make the total min_threads for an invocation of
-        // a pipeline a property of the entire thing. This approach works because we use
-        // the increased min_threads count to increase the size of the thread pool. It should
-        // even be safe against reservation races because this is happening under the work
-        // queue lock and that lock will be held into running the job. However that's many
-        // lines of code from here to there and it is not guaranteed this will be the first
-        // job run.
-        if (job_has_acquires || job_may_block) {
-            log_message("enqueue_work_already_locked adding one to min_threads.");
+        // Top-level jobs that may block aren't counted in any enclosing
+        // min_threads, so make sure there's a thread for them too.
+        if (may_block) {
             min_threads += 1;
         }
         work_queue.threads_promised += min_threads;
+        if (!caller_assists) {
+            work_queue.async_jobs_in_flight += num_jobs;
+        }
 
-        // Spawn more threads if necessary. When !caller_assists, the calling
-        // thread returns immediately rather than joining as a worker, so we
-        // need up to desired_threads_working background threads (including at
-        // least 1 thread when HL_NUM_THREADS=1).
-        const int target_pool_threads = caller_assists ?
-                                            (work_queue.desired_threads_working - 1) :
-                                            work_queue.desired_threads_working;
         const int extra_caller_thread = caller_assists ? 1 : 0;
+        const int target_pool_threads = work_queue.desired_threads_working - extra_caller_thread;
         while (work_queue.threads_created < MAX_THREADS &&
                ((work_queue.threads_created < target_pool_threads) ||
                 (work_queue.threads_created + extra_caller_thread) - work_queue.threads_reserved < min_threads ||
                 work_queue.threads_created + extra_caller_thread < work_queue.threads_promised)) {
-            // We might need to make some new threads, if work_queue.desired_threads_working has
-            // increased, or if there aren't enough threads to complete this new task.
-            work_queue.a_team_size++;
-            work_queue.threads[work_queue.threads_created++] =
-                halide_spawn_thread(worker_thread, nullptr);
+            int n = work_queue.threads_created + 1;
+            work_queue.workers[n - 1].thread = halide_spawn_thread(worker_thread, (void *)(uintptr_t)n);
+            Synchronization::atomic_store_release(&work_queue.threads_created, &n);
         }
-        log_message("enqueue_work_already_locked top level job " << jobs[0].task.name << " with min_threads " << min_threads << " work_queue.threads_created " << work_queue.threads_created << " work_queue.threads_reserved " << work_queue.threads_reserved);
-        if (job_has_acquires || job_may_block) {
-            work_queue.threads_reserved++;
-        }
-    } else {
-        log_message("enqueue_work_already_locked job " << jobs[0].task.name << " with min_threads " << min_threads << " task_parent " << task_parent->task.name << " task_parent->task.min_threads " << task_parent->task.min_threads << " task_parent->threads_reserved " << task_parent->threads_reserved);
-        if (job_has_acquires || job_may_block) {
-            task_parent->threads_reserved++;
-        }
+        update_workers_active_already_locked(min_threads);
     }
-
     // Push the jobs onto the stack.
     for (int i = num_jobs - 1; i >= 0; i--) {
-        // We could bubble it downwards based on some heuristics, but
-        // it's not strictly necessary to do so.
         jobs[i].next_job = work_queue.jobs;
         jobs[i].siblings = &jobs[0];
         jobs[i].sibling_count = num_jobs;
@@ -728,43 +1078,25 @@ WEAK int enqueue_work_already_locked(int num_jobs, work *jobs, work *task_parent
         work_queue.jobs = jobs + i;
     }
 
-    bool nested_parallelism =
-        work_queue.owners_sleeping ||
-        (work_queue.workers_sleeping < work_queue.threads_created);
+    // Workers that go idle without the lock check this after marking
+    // themselves idle, and we check whether they're idle after updating it,
+    // so one of us will see the other.
+    Synchronization::atomic_fetch_add_sequentially_consistent(&jobs_with_unclaimed_tasks, num_jobs);
+    Synchronization::atomic_thread_fence_sequentially_consistent();
 
-    // Wake up an appropriate number of threads
-    if (nested_parallelism || workers_to_wake > work_queue.workers_sleeping) {
-        // If there's nested parallelism going on, we just wake up
-        // everyone. TODO: make this more precise.
-        work_queue.target_a_team_size = work_queue.threads_created;
-    } else {
-        work_queue.target_a_team_size = workers_to_wake;
+    const int helpers_wanted = jobs[0].task.extent - (caller_assists ? 1 : 0);
+    workers_to_wake = wake_idle_workers_already_locked(jobs, num_jobs, workers_to_wake, helpers_wanted);
+
+    // If there weren't enough idle workers, stalled owners may be able to
+    // help. Blocked workers may be able to as well.
+    if (workers_to_wake > 0 && stealable) {
+        work_queue.wake_owners.broadcast();
+    }
+    if (work_queue.workers_blocked) {
+        work_queue.wake_blocked.broadcast();
     }
 
-    work_queue.wake_a_team.broadcast();
-    if (work_queue.target_a_team_size > work_queue.a_team_size) {
-        work_queue.wake_b_team.broadcast();
-        if (stealable_jobs) {
-            work_queue.wake_owners.broadcast();
-        }
-    }
-
-    // Workers blocked on a semaphore wait on their own channel, so the
-    // broadcasts above don't reach them. Wake them too: they may be able
-    // to steal this newly-enqueued work.
-    if (work_queue.workers_parked_on_semaphore) {
-        work_queue.wake_from_semaphore.broadcast();
-    }
-
-    if (job_has_acquires || job_may_block) {
-        if (task_parent != nullptr) {
-            task_parent->threads_reserved--;
-        } else {
-            work_queue.threads_reserved--;
-        }
-    }
-
-    return task_parent == nullptr ? min_threads : 0;
+    return task_parent ? 0 : min_threads;
 }
 
 WEAK halide_do_task_t custom_do_task = halide_default_do_task;
@@ -805,41 +1137,29 @@ WEAK int halide_default_do_par_for(void *user_context, halide_task_t f,
     if (size <= 0) {
         return halide_error_code_success;
     }
+    if (size == 1) {
+        return halide_do_task(user_context, f, min, closure);
+    }
 
     work job;
-    job.task.fn = nullptr;
+    job.task = {};
     job.task.min = min;
     job.task.extent = size;
-    job.task.serial = false;
-    job.task.semaphores = nullptr;
-    job.task.num_semaphores = 0;
     job.task.closure = closure;
-    job.task.min_threads = 0;
-    job.task.name = nullptr;
     job.task_fn = f;
-    job.user_context = user_context;
-    job.exit_status = halide_error_code_success;
-    job.active_workers = 0;
-    job.next_semaphore = 0;
-    job.owner_is_sleeping = false;
-    job.complete_async_fn = nullptr;
-    job.complete_async_ctx = nullptr;
-    job.promised_threads = 0;
-    job.siblings = &job;  // guarantees no other job points to the same siblings.
-    job.sibling_count = 0;
-    job.parent_job = nullptr;
+    job.init(user_context, nullptr);
     halide_mutex_lock(&work_queue.mutex);
     int promised = enqueue_work_already_locked(1, &job, nullptr);
-    worker_thread_already_locked(&job);
+    worker_thread_already_locked(&job, 0);
     work_queue.threads_promised -= promised;
     halide_mutex_unlock(&work_queue.mutex);
     return job.exit_status;
 }
 
 WEAK int halide_enqueue_cpu_work_async(void *user_context, work *job) {
+    halide_complete_cpu_work_async_t fn = job->complete_async_fn;
+    void *ctx = job->complete_async_ctx;
     if (job->task.extent <= 0) {
-        halide_complete_cpu_work_async_t fn = job->complete_async_fn;
-        void *ctx = job->complete_async_ctx;
         job->complete_async_fn = nullptr;
         job->complete_async_ctx = nullptr;
         if (fn != nullptr) {
@@ -848,19 +1168,10 @@ WEAK int halide_enqueue_cpu_work_async(void *user_context, work *job) {
         return halide_error_code_success;
     }
 
-    job->user_context = user_context;
-    job->exit_status = halide_error_code_success;
-    job->active_workers = 0;
-    job->next_semaphore = 0;
-    job->owner_is_sleeping = false;
-    job->siblings = job;
-    job->sibling_count = 0;
-    job->parent_job = nullptr;
-    job->promised_threads = 0;
+    job->init(user_context, nullptr, fn, ctx);
 
     halide_mutex_lock(&work_queue.mutex);
     job->promised_threads = enqueue_work_already_locked(1, job, nullptr, /*caller_assists=*/false);
-    work_queue.async_jobs_in_flight++;
     halide_mutex_unlock(&work_queue.mutex);
     return halide_error_code_success;
 }
@@ -875,37 +1186,38 @@ WEAK int halide_default_do_parallel_tasks(void *user_context, int num_tasks,
         if (tasks[i].extent <= 0) {
             continue;
         }
-        work &job = jobs[num_jobs++];
-        job.task = tasks[i];
-        job.task_fn = nullptr;
-        job.user_context = user_context;
-        job.exit_status = halide_error_code_success;
-        job.active_workers = 0;
-        job.next_semaphore = 0;
-        job.owner_is_sleeping = false;
-        job.complete_async_fn = nullptr;
-        job.complete_async_ctx = nullptr;
-        job.promised_threads = 0;
-        job.parent_job = (work *)task_parent;
+        work *job = jobs + num_jobs++;
+        job->task = tasks[i];
+        job->task_fn = nullptr;
+        job->init(user_context, (work *)task_parent);
     }
-    num_tasks = num_jobs;
 
-    if (num_tasks == 0) {
+    if (num_jobs == 0) {
         return halide_error_code_success;
+    }
+    if (num_jobs == 1 && task_parent == nullptr &&
+        jobs[0].task.num_semaphores == 0 && jobs[0].task.min_threads == 0 &&
+        (jobs[0].task.serial || jobs[0].task.extent == 1)) {
+        return halide_do_loop_task(user_context, jobs[0].task.fn,
+                                   jobs[0].task.min, jobs[0].task.extent,
+                                   jobs[0].task.closure, nullptr);
     }
 
     halide_mutex_lock(&work_queue.mutex);
-    int promised = enqueue_work_already_locked(num_tasks, jobs, (work *)task_parent);
+    int promised = enqueue_work_already_locked(num_jobs, jobs, (work *)task_parent);
     int exit_status = halide_error_code_success;
-    for (int i = 0; i < num_tasks; i++) {
+    for (int i = 0; i < num_jobs; i++) {
         // It doesn't matter what order we join the tasks in, because
         // we'll happily assist with siblings too.
-        worker_thread_already_locked(jobs + i);
+        worker_thread_already_locked(jobs + i, 0);
         if (jobs[i].exit_status != halide_error_code_success) {
             exit_status = jobs[i].exit_status;
         }
     }
     work_queue.threads_promised -= promised;
+    if (promised != 0) {
+        update_workers_active_already_locked();
+    }
     halide_mutex_unlock(&work_queue.mutex);
     return exit_status;
 }
@@ -923,6 +1235,9 @@ WEAK int halide_set_num_threads(int n) {
     }
     int old = work_queue.desired_threads_working;
     work_queue.desired_threads_working = clamp_num_threads(n);
+    if (work_queue.initialized) {
+        update_workers_active_already_locked();
+    }
     halide_mutex_unlock(&work_queue.mutex);
     return old;
 }
@@ -931,20 +1246,20 @@ WEAK int halide_get_num_threads() {
     halide_mutex_lock(&work_queue.mutex);
     int n = work_queue.desired_threads_working;
     halide_mutex_unlock(&work_queue.mutex);
-    return n;
+    return n ? n : clamp_num_threads(default_desired_num_threads());
 }
 
 WEAK int halide_thread_pool_keep_awake(bool keep_awake) {
     if (keep_awake) {
         // Idle threads that are already asleep start spinning once the next
         // parallel loop wakes them.
-        return Synchronization::atomic_add_fetch_sequentially_consistent(&keep_awake_count, 1);
+        return Synchronization::atomic_add_fetch_sequentially_consistent(&Synchronization::keep_awake_count, 1);
     }
 
     // Threads spinning because of the count notice it dropping to zero on
     // their next poll and go to sleep, so there's nothing to wake here.
     int count;
-    Synchronization::atomic_load_relaxed(&keep_awake_count, &count);
+    Synchronization::atomic_load_relaxed(&Synchronization::keep_awake_count, &count);
     int desired;
     do {
         if (count <= 0) {
@@ -952,7 +1267,7 @@ WEAK int halide_thread_pool_keep_awake(bool keep_awake) {
             return halide_error_code_generic_error;
         }
         desired = count - 1;
-    } while (!Synchronization::atomic_cas_weak_relacq_relaxed(&keep_awake_count, &count, &desired));
+    } while (!Synchronization::atomic_cas_weak_relacq_relaxed(&Synchronization::keep_awake_count, &count, &desired));
     return desired;
 }
 
@@ -966,21 +1281,27 @@ WEAK void halide_shutdown_thread_pool() {
         // worker threads so all timelines complete and heap nodes are freed.
         halide_mutex_lock(&work_queue.mutex);
         while (work_queue.async_jobs_in_flight > 0) {
-            work_queue.owners_sleeping++;
-            work_queue.wake_owners.wait(&work_queue.mutex);
-            work_queue.owners_sleeping--;
+            Synchronization::atomic_fetch_add_sequentially_consistent(&work_queue.owners_sleeping, 1);
+            work_queue.wake_owners.wait(&work_queue.mutex, false, false);
+            Synchronization::atomic_fetch_sub_sequentially_consistent(&work_queue.owners_sleeping, 1);
         }
 
-        work_queue.shutdown = true;
+        bool shutdown = true;
+        Synchronization::atomic_store_release(&work_queue.shutdown, &shutdown);
+        Synchronization::atomic_store_release(&work_queue.workers_active, &work_queue.threads_created);
+        work_queue.wake_excess.broadcast();
         work_queue.wake_owners.broadcast();
-        work_queue.wake_a_team.broadcast();
-        work_queue.wake_b_team.broadcast();
-        work_queue.wake_from_semaphore.broadcast();
+        work_queue.wake_blocked.broadcast();
+        // Workers that go idle without the lock check for shutdown after
+        // marking themselves idle, so either they see it or we see that
+        // they're idle.
+        Synchronization::atomic_thread_fence_sequentially_consistent();
+        wake_idle_workers_already_locked(nullptr, 0, work_queue.threads_created, 0);
         halide_mutex_unlock(&work_queue.mutex);
 
         // Wait until they leave
         for (int i = 0; i < work_queue.threads_created; i++) {
-            halide_join_thread(work_queue.threads[i]);
+            halide_join_thread(work_queue.workers[i].thread);
         }
 
         // Tidy up
@@ -1003,8 +1324,8 @@ WEAK int halide_default_semaphore_release(halide_semaphore_t *s, int n) {
     int old_val = Halide::Runtime::Internal::Synchronization::atomic_fetch_add_acquire_release(&sem->value, n);
     if (n != 0) {
         halide_mutex_lock(&work_queue.mutex);
-        if (work_queue.workers_parked_on_semaphore) {
-            work_queue.wake_from_semaphore.broadcast();
+        if (work_queue.workers_blocked) {
+            work_queue.wake_blocked.broadcast();
         }
         if (work_queue.owners_sleeping) {
             work_queue.wake_owners.broadcast();

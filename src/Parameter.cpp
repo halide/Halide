@@ -27,7 +27,9 @@ struct ParameterContents {
 
     ParameterContents(Type t, bool b, int d, const std::string &n)
         : type(t), dimensions(d), name(n), buffer(Buffer<>()),
-          host_alignment(t.bytes()), device_alignment(t.bytes()), buffer_constraints(std::max(0, dimensions)), is_buffer(b) {
+          host_alignment(t.alignment()),
+          device_alignment(t.alignment()),
+          buffer_constraints(std::max(0, dimensions)), is_buffer(b) {
         // stride_constraint[0] defaults to 1. This is important for
         // dense vectorization. You can unset it by setting it to a
         // null expression. (param.set_stride(0, Expr());)
@@ -324,7 +326,9 @@ void Parameter::set_extent_constraint(int dim, const Expr &e) {
 void Parameter::set_stride_constraint(int dim, const Expr &e) {
     check_is_buffer();
     check_dim_ok(dim);
-    contents->buffer_constraints[dim].stride = remove_self_references(*this, e);
+    auto &constraint = contents->buffer_constraints[dim];
+    constraint.stride = remove_self_references(*this, e);
+    constraint.stride_is_explicit = e.defined();
 }
 
 void Parameter::set_min_constraint_estimate(int dim, const Expr &min) {

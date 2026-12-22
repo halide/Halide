@@ -47,12 +47,14 @@ jobs:
             --argjson number "$PR_NUMBER" \
             --arg head_repo "$PR_HEAD_REPO" \
             --arg head_ref "$PR_HEAD_REF" \
+            --arg head_sha "$PR_HEAD_SHA" \
             --argjson maintainer_can_modify "$PR_MAINTAINER_CAN_MODIFY" \
             '$ARGS.named' | tee /tmp/pr-metadata.json
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_MAINTAINER_CAN_MODIFY: ${{ github.event.pull_request.maintainer_can_modify }}
 
       - name: Upload auto-fix artifacts
