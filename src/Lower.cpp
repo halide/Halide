@@ -576,10 +576,6 @@ void lower_impl(const vector<Function> &output_funcs,
 
     debug(1) << "Optimizing small table lookups...\n";
     s = optimize_small_table_lookups(s, t);
-    for (size_t i = initial_lowered_function_count; i < result_module.functions().size(); i++) {
-        auto &func = result_module.functions()[i];
-        func.body = optimize_small_table_lookups(func.body, t);
-    }
     log("Lowering after optimizing small table lookups:", s);
 
     // TODO: This needs to happen before lowering parallel tasks, because global

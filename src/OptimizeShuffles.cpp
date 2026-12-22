@@ -182,7 +182,7 @@ class OptimizeSmallTableLookups : public IRMutator {
             return false;
         }
         if (op->image.defined()) {
-            // Embedded buffer shapes are asserted on entry to the pipeline.
+            // An embedded Buffer's shape is fixed and known at compile time.
             const halide_buffer_t *buf = op->image.raw_buffer();
             const int64_t elem_bytes = buf->type.bytes();
             const int64_t base = (int64_t)(buf->begin() - buf->host);
