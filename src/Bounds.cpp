@@ -1283,19 +1283,13 @@ protected:
             return;
         }
 
-        // If it's pure and all the args are unvarying, just return the call.
-        // Rewriting a vector call (or a call with vector args) into a scalar
-        // call of scalarized args is only valid for lanewise calls.
-        auto is_scalar_call = [&]() {
-            return op->type.is_scalar() &&
-                   std::all_of(op->args.begin(), op->args.end(),
-                               [](const Expr &a) { return a.type().is_scalar(); });
-        };
+        // If it's pure, lanewise, and all the args are unvarying, just return
+        // the call.
         if (!const_bound &&
             (op->call_type == Call::PureExtern ||
              op->call_type == Call::PureIntrinsic ||
              op->call_type == Call::Image) &&
-            (op->is_lanewise() || is_scalar_call())) {
+            op->is_lanewise()) {
             std::vector<Expr> new_args(op->args.size());
             bool const_args = true;
             for (size_t i = 0; i < op->args.size() && const_args; i++) {

@@ -42,8 +42,8 @@ class Function;
  * On vectors, all operations operate lane-wise, except for those that
  * explicitly state otherwise (Ramp, Broadcast, Reinterpret, Shuffle,
  * and VectorReduce). Most Call nodes operate lane-wise, with the
- * exception of whole-vector/cross-lane and scalar-only intrinsics;
- * see Call::is_lanewise().
+ * exception of whole-vector and cross-lane intrinsics; see
+ * Call::is_lanewise().
  *
  * Most IR nodes with child Exprs may evaluate those children in any
  * order, re-evaluate them, or eliminate them entirely. The Expr a - a
@@ -1082,6 +1082,12 @@ struct Call : public ExprNode<Call> {
      * of the result depends only on lane k of each vector argument (with
      * scalar arguments broadcast across lanes), and extracting or slicing
      * lanes produces an equivalent Call of the sliced arguments.
+     *
+     * Inherently-scalar calls with scalar arguments satisfy this vacuously and
+     * return true (unless cross-lane across threads, such as gpu_shuffle_*).
+     * Scalar calls that consume vector arguments (such as make_struct packing
+     * vectors or dp4a) and whole-vector/cross-lane intrinsics (such as
+     * dynamic_shuffle, bundle, and wmma_*) return false.
      *
      * This is orthogonal to is_pure(): some impure calls (such as Extern,
      * if_then_else, and require) are lanewise and can be scalarized per lane,

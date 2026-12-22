@@ -100,7 +100,9 @@ int main(int argc, char **argv) {
         check_lanewise(e, false, "dynamic_shuffle");
         check_lanewise(Call::make(Int(32, 4), Call::bundle, {v4}, Call::PureIntrinsic), false, "bundle");
         check_lanewise(Call::make(Int(32), Call::gpu_shuffle_down, {x, 1, 32}, Call::Intrinsic), false, "gpu_shuffle_down");
-        check_lanewise(Call::make(Float(32), Call::random, {x}, Call::PureIntrinsic), false, "random");
+        check_lanewise(Call::make(Int(32), Call::get_runtime_vscale, {}, Call::PureIntrinsic), true, "get_runtime_vscale");
+        check_lanewise(Call::make(Int(32), Call::declare_box_touched, {StringImm::make("f"), x, x}, Call::Intrinsic), true, "declare_box_touched");
+        check_lanewise(Call::make(Float(32), Call::random, {x}, Call::PureIntrinsic), true, "random");
     }
 
     // Simplify's broadcast lifting must not lift broadcasts out of non-lanewise
