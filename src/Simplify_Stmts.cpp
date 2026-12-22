@@ -266,15 +266,9 @@ Stmt Simplify::visit(const For *op) {
         return Evaluate::make(0);
     }
 
-    if (const Acquire *acquire = new_body.as<Acquire>()) {
-        if (is_no_op(acquire->body)) {
-            // Rewrite iterated no-op acquires as a single acquire.
-            return Acquire::make(acquire->semaphore, mutate(acquire->count * ((new_max - new_min) + 1), nullptr), acquire->body);
-        }
-    }
-
     if (is_no_op(new_body)) {
-        return new_body;
+        const Evaluate *eval = new_body.as<Evaluate>();
+        return (eval && is_const_zero(eval->value)) ? new_body : Evaluate::make(0);
     } else if (max_info.bounds < min_info.bounds) {
         return Evaluate::make(0);
     } else if (equal(new_min, new_max) &&
@@ -289,6 +283,25 @@ Stmt Simplify::visit(const For *op) {
         Stmt s = LetStmt::make(op->name, new_min, new_body);
         if (!(max_info.bounds >= min_info.bounds)) {
             // Loop body might not run at all
+            s = IfThenElse::make(new_min <= new_max, s);
+        }
+        return mutate(s);
+    } else if (const Acquire *acquire = new_body.as<Acquire>();
+               acquire &&
+               is_no_op(acquire->body) &&
+               op->device_api == DeviceAPI::None &&
+               !is_gpu(op->for_type) &&
+               op->for_type != ForType::Extern &&
+               is_pure(acquire->semaphore) &&
+               is_pure(acquire->count) &&
+               !expr_uses_var(acquire->semaphore, op->name) &&
+               !expr_uses_var(acquire->count, op->name)) {
+        // Rewrite iterated no-op acquires as a single acquire.
+        Stmt s = Acquire::make(acquire->semaphore,
+                               acquire->count * ((new_max - new_min) + 1),
+                               Evaluate::make(0));
+        if (!is_const_one(extent_positive) &&
+            !(max_info.bounds >= min_info.bounds)) {
             s = IfThenElse::make(new_min <= new_max, s);
         }
         return mutate(s);
