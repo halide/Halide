@@ -664,6 +664,11 @@ Expr extract_lanes(const Expr &vec, const std::vector<int> &lanes) {
         return lanes.size() == 1 ? vec : Broadcast::make(vec, (int)lanes.size());
     }
     Expr e = substitute_in_all_lets(vec);
+    // Intentionally omit common_subexpression_elimination here (unlike
+    // deinterleave() above): CSE introduces fresh unique let names, which
+    // prevents comparing slices of the same expression with graph_equal().
+    // Deinterleaver is an IRGraphMutator, so DAG sharing is preserved; callers
+    // that retain the returned Expr are responsible for running CSE.
     return Deinterleaver(lanes, Scope<>())(e);
 }
 
