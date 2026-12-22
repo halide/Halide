@@ -277,6 +277,7 @@ tests(
     many_inlined_selects.cpp
     many_small_extern_stages.cpp
     many_updates.cpp
+    match_matmul.cpp
     memoize_cloned.cpp
     memoize_different_compute_store.cpp
     memoize_output_invalid.cpp

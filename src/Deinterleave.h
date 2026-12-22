@@ -8,6 +8,8 @@
  * 2, f(x/2), g(x/2))
  */
 
+#include <vector>
+
 #include "Expr.h"
 
 namespace Halide {
@@ -21,6 +23,12 @@ Expr extract_even_lanes(const Expr &a);
 
 /** Extract the nth lane of a vector */
 Expr extract_lane(const Expr &vec, int lane);
+
+/** Extract an arbitrary list of lanes from a vector (or scalar), pushing the
+ * lane selection down through lane-wise operations and composing it with
+ * shuffles and broadcasts. Each index in `lanes` must be in
+ * `[0, vec.type().lanes())`. */
+Expr extract_lanes(const Expr &vec, const std::vector<int> &lanes);
 
 /** Look through a statement for expressions of the form select(ramp %
  * 2 == 0, a, b) and replace them with calls to an interleave
