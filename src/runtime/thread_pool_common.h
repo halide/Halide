@@ -883,12 +883,15 @@ WEAK void worker_thread_already_locked(work *owned_job, int me) {
             job->claim_serial_tasks(end);
 
             // Put it back on the job stack, if it hasn't failed or finished.
-            // Idle workers haven't seen it, so if no blocked worker will be
-            // woken when its semaphores are released, wake one to see it.
+            // No other thread has seen it since we took it, and its
+            // semaphores may have been released in the meantime, so wake
+            // someone to look at it.
             if (result == halide_error_code_success && job->has_unclaimed_tasks()) {
                 job->next_job = work_queue.jobs;
                 work_queue.jobs = job;
-                if (!work_queue.workers_blocked) {
+                if (work_queue.workers_blocked) {
+                    work_queue.wake_blocked.broadcast();
+                } else {
                     wake_idle_workers_already_locked(nullptr, 0, 1, 0);
                 }
             }
