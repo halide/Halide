@@ -16,6 +16,8 @@ on:
       - ".github/**"
       - "!.github/workflows/testing-windows.yml"
       - "!.github/scripts/retry.sh"
+      - "!.github/scripts/install-cuda-sdk.sh"
+      - "!.github/scripts/build-gpu-aot-bundle.sh"
       - "packaging/**"
       - "tools/halidoscope/**"
       - "**/Makefile"
@@ -32,6 +34,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  CUDA_SDK_VERSION: "12.9.1"
 
 defaults:
   run:
@@ -224,6 +227,8 @@ jobs:
             -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
           ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
             -L "performance|autoschedulers_cpu" --repeat until-pass:5
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
 
       - name: Test (no SSE4.1)
         run: |
@@ -323,3 +328,251 @@ jobs:
         run: >-
           ctest --test-dir build-apps --build-config RelWithDebInfo
           --output-on-failure -E lens_blur_filter -LE slow_tests --timeout 3600
+
+  build-windows-64-gpu-bundles:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-windows-64
+    name: build windows-64 gpu bundles / ci-llvm-main
+    runs-on: windows-2025
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-windows-64-ci-llvm-main
+          path: install
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-windows-x86_64-none --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache minimal CUDA SDK
+        id: cache-cuda-sdk
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/cuda-sdk
+          key: cuda-sdk-windows-x64-${{ env.CUDA_SDK_VERSION }}-${{ hashFiles('.github/scripts/install-cuda-sdk.sh') }}
+
+      - name: Install minimal CUDA SDK
+        if: steps.cache-cuda-sdk.outputs.cache-hit != 'true'
+        run: .github/scripts/install-cuda-sdk.sh windows "${RUNNER_TEMP}/cuda-sdk"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/vcpkg-archives
+          key: vcpkg-archives-windows-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-windows-x64-apps-
+            vcpkg-archives-windows-x64-
+
+      - name: Configure vcpkg binary cache
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Build GPU JIT bundle
+        run: |
+          cmake -G Ninja -S test -B build-gpu-jit \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DVCPKG_USE_LEGACY_APPLOCAL=ON \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=host \
+            -DHalide_BUNDLE_DXCOMPILER=ON \
+            -DWITH_TEST_CORRECTNESS=ON \
+            -DWITH_TEST_PERFORMANCE=ON \
+            -DWITH_TEST_GENERATOR=OFF \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build-gpu-jit --target build_gpu
+          cmake --install build-gpu-jit --component Halide_GPUTests --prefix "${GITHUB_WORKSPACE}/bundle-jit"
+          driver_libs="$(find bundle-jit \( -iname 'nvcuda.dll' -o -iname 'opencl.dll' -o -iname 'vulkan-1.dll' -o -iname 'd3d12.dll' -o -iname 'dxgi.dll' \) -print)"
+          if [[ -n "${driver_libs}" ]]; then
+            echo "ERROR: GPU driver libraries must not be bundled in Halide_GPUTests:" >&2
+            echo "${driver_libs}" >&2
+            exit 1
+          fi
+          for dll in dxcompiler.dll dxil.dll; do
+            if [[ ! -e "bundle-jit/bin/${dll}" ]]; then
+              echo "ERROR: expected 'bin/${dll}' in Windows GPU JIT bundle" >&2
+              exit 1
+            fi
+          done
+          du -sh bundle-jit
+          rm -rf build-gpu-jit
+
+      - name: Upload GPU JIT bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-jit-windows-64-ci-llvm-main
+          path: bundle-jit
+          retention-days: 1
+
+      - name: Build GPU AOT bundle (cuda)
+        run: |
+          rm -rf bundle-jit
+          CUDA_SDK_DIR="${RUNNER_TEMP}/cuda-sdk" \
+            .github/scripts/build-gpu-aot-bundle.sh windows cuda host-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
+
+      - name: Upload GPU AOT bundle (cuda)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-windows-64-ci-llvm-main-cuda
+          path: bundle-aot-cuda
+          retention-days: 1
+
+      - name: Build GPU AOT bundle (opencl)
+        run: |
+          rm -rf bundle-aot-cuda
+          .github/scripts/build-gpu-aot-bundle.sh windows opencl host-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
+
+      - name: Upload GPU AOT bundle (opencl)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-windows-64-ci-llvm-main-opencl
+          path: bundle-aot-opencl
+          retention-days: 1
+
+      - name: Build GPU AOT bundle (d3d12)
+        run: |
+          rm -rf bundle-aot-opencl
+          .github/scripts/build-gpu-aot-bundle.sh windows d3d12 host-d3d12compute "${GITHUB_WORKSPACE}/bundle-aot-d3d12"
+
+      - name: Upload GPU AOT bundle (d3d12)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-windows-64-ci-llvm-main-d3d12
+          path: bundle-aot-d3d12
+          retention-days: 1
+
+      - name: Build GPU AOT bundle (d3d12-sm65)
+        run: |
+          rm -rf bundle-aot-d3d12
+          .github/scripts/build-gpu-aot-bundle.sh windows d3d12-sm65 host-d3d12compute-hlsl_sm65 "${GITHUB_WORKSPACE}/bundle-aot-d3d12-sm65"
+
+      - name: Upload GPU AOT bundle (d3d12-sm65)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-windows-64-ci-llvm-main-d3d12-sm65
+          path: bundle-aot-d3d12-sm65
+          retention-days: 1
+
+      - name: Build GPU AOT bundle (vulkan)
+        run: |
+          rm -rf bundle-aot-d3d12-sm65
+          .github/scripts/build-gpu-aot-bundle.sh windows vulkan host-vulkan-vk_int8-vk_int16-vk_int64-vk_float16-vk_float64-vk_v13 "${GITHUB_WORKSPACE}/bundle-aot-vulkan"
+
+      - name: Upload GPU AOT bundle (vulkan)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-windows-64-ci-llvm-main-vulkan
+          path: bundle-aot-vulkan
+          retention-days: 1
+
+  windows-64-gpu:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-windows-64-gpu-bundles
+    name: windows-64 gpu / ${{ matrix.backend }} (ci-llvm-main)
+    runs-on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: powershell
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: true
+          - backend: opencl
+            gpu_target: host-opencl
+            run_multi_gpu: false
+          - backend: d3d12
+            gpu_target: host-d3d12compute
+            run_multi_gpu: false
+          - backend: d3d12-sm65
+            gpu_target: host-d3d12compute-hlsl_sm65
+            run_multi_gpu: false
+          - backend: vulkan
+            gpu_target: host-vulkan-vk_int8-vk_int16-vk_int64-vk_float16-vk_float64-vk_v13
+            run_multi_gpu: false
+
+    steps:
+      - name: Download GPU JIT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-jit-windows-64-ci-llvm-main
+          path: gpu-jit
+
+      - name: Download GPU AOT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-aot-windows-64-ci-llvm-main-${{ matrix.backend }}
+          path: gpu-aot
+
+      - name: Log GPU info
+        run: nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+
+      - name: Run GPU JIT correctness tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure
+          -LE "performance|correctness_multi_gpu"
+          -E "interpolate|lens_blur|unsharp"
+          -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Run multi-GPU test
+        if: matrix.run_multi_gpu
+        env:
+          HL_JIT_TARGET: host-cuda-opencl
+        run: ctest --test-dir gpu-jit --output-on-failure -L "correctness_multi_gpu"
+
+      - name: Run GPU JIT performance tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure
+          -L "performance" --repeat until-pass:5
+
+      - name: Run GPU AOT generator tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure
+          -LE "autoschedulers_cuda"
+          -E "interpolate|lens_blur|unsharp"
+          -j $env:NUMBER_OF_PROCESSORS
+
+      - name: Run GPU AOT CUDA autoscheduler demos
+        if: matrix.backend == 'cuda'
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure
+          -L "autoschedulers_cuda" --repeat until-pass:5
+
+      - name: Run GPU AOT apps
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/apps --output-on-failure
+          -E "lens_blur_filter" -LE "slow_tests" --timeout 3600
