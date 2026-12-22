@@ -673,6 +673,8 @@ public:
             check("vpminuq", 8, min(u64_1, u64_2));
             check("vpmaxsq", 8, max(i64_1, i64_2));
             check("vpminsq", 8, min(i64_1, i64_2));
+            check("vrcp14ps*zmm", 16, fast_inverse(f32_1));
+            check("vrsqrt14ps*zmm", 16, fast_inverse_sqrt(f32_1));
         }
         if (use_avx_vnni) {
             // avx_vnni is not part of the AVX-512 suite, it does not require
