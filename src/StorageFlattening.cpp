@@ -141,7 +141,12 @@ public:
 
         if (!internal) {
             // External buffer (input or output): the mins and strides come
-            // from the buffer/param, one per pure arg.
+            // from the buffer/param, one per pure arg. Storage splits are
+            // internal-only, so this path is unchanged.
+            auto it = env.find(name);
+            user_assert(it == env.end() || !func_has_storage_splits(it->second.first))
+                << "split_storage is only supported for internal allocations, but "
+                << name << " is a pipeline output.\n";
             vector<Expr> mins(args.size()), strides(args.size());
             for (size_t i = 0; i < args.size(); i++) {
                 strides[i] = make_shape_var(name, "stride", i, buf, param);
@@ -451,8 +456,11 @@ public:
             const Function &f = it->second.first;
             int idx = it->second.second;
 
-            // Every Function has output buffer Parameters, but only pipeline
-            // outputs are backed by those buffers.
+            // We only want to do this for actual pipeline outputs,
+            // even though every Function has an output buffer. Any
+            // constraints you set on the output buffer of a Func that
+            // isn't actually an output is ignored. This is a language
+            // wart.
             if (outputs.count(f.name())) {
                 output_buf = f.output_buffers()[idx];
             }
@@ -565,7 +573,9 @@ public:
         auto iter = env.find(op->name);
         const Function *f = iter != env.end() ? &iter->second.first : nullptr;
         const bool splits = f && func_has_storage_splits(*f);
-        internal_assert(!splits || realizations.contains(op->name));
+        user_assert(!splits || realizations.contains(op->name))
+            << "split_storage is only supported for internal allocations, but "
+            << op->name << " is a pipeline output.\n";
 
         // The range [lo, hi] of each arg, relative to its min.
         const int num_args = (int)op->bounds.size();
