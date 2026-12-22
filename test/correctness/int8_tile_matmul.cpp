@@ -77,6 +77,9 @@ enum class Operand {
     // (B & 15) - 8. The instruction can be used with the unpacking computed
     // lane-wise on its operand.
     Nibbles,
+    // Same as Nibbles, wrapped in unsafe_promise_clamped to verify lane-wise
+    // intrinsics from Call::is_lanewise() are seen through.
+    ClampedNibbles,
     // Looked up in a table indexed by the low bits of a uint8 B. The lookup
     // is a gather, so the instruction may not be used.
     Lookup,
@@ -113,6 +116,9 @@ int test(const std::string &name, Schedule schedule, int M, int N, int K, const 
         case Operand::Nibbles:
             b = cast<int8_t>(b & 15) - 8;
             break;
+        case Operand::ClampedNibbles:
+            b = unsafe_promise_clamped(cast<int8_t>(b & 15) - 8, cast<int8_t>(-8), cast<int8_t>(7));
+            break;
         case Operand::Lookup:
             b = lut(cast<int>(b & 15));
             break;
@@ -130,6 +136,7 @@ int test(const std::string &name, Schedule schedule, int M, int N, int K, const 
         case Operand::Plain:
             break;
         case Operand::Nibbles:
+        case Operand::ClampedNibbles:
             b_value = (int8_t)(b & 15) - 8;
             break;
         case Operand::Lookup:
@@ -267,6 +274,7 @@ int main(int argc, char **argv) {
     // A B operand computed lane-wise from the input.
     failures += test_all_schedules<int8_t, uint8_t, int32_t>("s8_nibbles", "smmla", Operand::Nibbles);
     failures += test_all_schedules<uint8_t, uint8_t, int32_t>("u8_nibbles", "usmmla", Operand::Nibbles);
+    failures += test_all_schedules<int8_t, uint8_t, int32_t>("s8_clamped_nibbles", "smmla", Operand::ClampedNibbles);
     // B operands that can't (or may not) use the instruction must still be
     // computed correctly.
     failures += test<int8_t, uint8_t, int32_t>("s8_lookup_tile", Schedule::Tile, 8, 6, 32, "smmla", Operand::Lookup);

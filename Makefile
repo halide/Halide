@@ -551,6 +551,7 @@ SOURCE_FILES = \
   LowerSMEStreamingTasks.cpp \
   LowerStructTypes.cpp \
   LowerWarpShuffles.cpp \
+  MatchMatmul.cpp \
   Memoization.cpp \
   Module.cpp \
   ModulusRemainder.cpp \
@@ -763,6 +764,7 @@ HEADER_FILES = \
   LowerSMEStreamingTasks.h \
   LowerStructTypes.h \
   LowerWarpShuffles.h \
+  MatchMatmul.h \
   Memoization.h \
   Module.h \
   ModulusRemainder.h \
