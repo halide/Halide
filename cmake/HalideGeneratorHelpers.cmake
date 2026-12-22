@@ -349,7 +349,7 @@ function(_Halide_library_from_generator TARGET)
     # add_halide_library(... AUTOSCHEDULER ...) convenience keyword).
     foreach (plugin IN LISTS ARG_PLUGINS)
         if (NOT TARGET "${plugin}" AND "${plugin}" MATCHES "::")
-            find_package(HalideAutoschedulers QUIET)
+            find_package(HalideAutoschedulers QUIET HINTS "${_Halide_AUTOSCHEDULERS_DIR}")
         endif ()
         if (NOT TARGET "${plugin}")
             message(FATAL_ERROR "Plugin `${plugin}` is not a target.")
@@ -897,7 +897,7 @@ function(add_halide_library TARGET)
             # HalideAutoschedulers package; lazily load it if it hasn't already
             # been (e.g. while cross-compiling).
             if (NOT TARGET "${ARG_AUTOSCHEDULER}")
-                find_package(HalideAutoschedulers REQUIRED)
+                find_package(HalideAutoschedulers REQUIRED HINTS "${_Halide_AUTOSCHEDULERS_DIR}")
             endif ()
             if (NOT TARGET "${ARG_AUTOSCHEDULER}")
                 message(FATAL_ERROR "Autoscheduler ${ARG_AUTOSCHEDULER} does not exist.")

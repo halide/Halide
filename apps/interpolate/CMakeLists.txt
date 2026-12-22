@@ -41,14 +41,7 @@ target_link_libraries(
 add_custom_target(interpolate DEPENDS interpolate_filter)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgba.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME interpolate_filter COMMAND interpolate_filter ${IMAGE} out.png)
-    set_tests_properties(
-        interpolate_filter
-        PROPERTIES
-        LABELS interpolate
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME interpolate_filter
+    COMMAND interpolate_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out-interpolate.png
+)
