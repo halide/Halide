@@ -590,6 +590,11 @@ void Function::deep_copy(const FunctionPtr &copy, DeepCopyMap &copied_map) const
 void Function::deep_copy(string name, const FunctionPtr &copy, DeepCopyMap &copied_map) const {
     deep_copy(copy, copied_map);
     copy->name = std::move(name);
+    // A named clone can be used as a separate pipeline output.
+    copy->output_buffers.clear();
+    if (!copy->output_types.empty()) {
+        Function(copy).create_output_buffers(copy->output_types, (int)copy->args.size());
+    }
 }
 
 void Function::define(const vector<string> &args, vector<Expr> values) {
@@ -990,28 +995,27 @@ void Function::define_extern(const std::string &function_name,
     contents->extern_mangling = mangling;
     contents->extern_function_device_api = device_api;
 
+    if (contents->output_buffers.empty() && !types.empty()) {
+        create_output_buffers(types, (int)args.size());
+    }
     std::vector<Expr> values;
-    contents->output_buffers.clear();
-    for (size_t i = 0; i < types.size(); i++) {
-        string buffer_name = name();
-        if (types.size() > 1) {
-            buffer_name += '.' + std::to_string((int)i);
-        }
-        Parameter output(types[i], true, (int)args.size(), buffer_name);
-        contents->output_buffers.push_back(output);
-
-        values.push_back(undef(types[i]));
+    values.reserve(types.size());
+    for (const Type &t : types) {
+        values.push_back(undef(t));
     }
 
     contents->init_def = Definition(arg_exprs, values, ReductionDomain(), true);
 
-    // Reset the storage dims to match the pure args
-    contents->func_schedule.storage_dims().clear();
-    contents->init_def.schedule().dims().clear();
-    for (size_t i = 0; i < args.size(); i++) {
-        StorageDim sd = {arg_names[i]};
-        contents->func_schedule.storage_dims().push_back(sd);
-        Dim d = {arg_names[i], ForType::Extern, DeviceAPI::None, DimType::PureVar};
+    // A wrapper converted by copy_to_device() already has a storage schedule
+    // over these arguments.
+    auto &storage_dims = contents->func_schedule.storage_dims();
+    if (storage_dims.empty()) {
+        for (const string &arg : arg_names) {
+            storage_dims.push_back({arg});
+        }
+    }
+    for (const string &arg : arg_names) {
+        Dim d = {arg, ForType::Extern, DeviceAPI::None, DimType::PureVar};
         contents->init_def.schedule().dims().push_back(d);
     }
     // Add the dummy outermost dim
