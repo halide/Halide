@@ -28,6 +28,7 @@ tests(
     bad_device_api.cpp
     bad_dimensions.cpp
     bad_eager_inline.cpp
+    bad_eager_inline_schedule.cpp
     bad_eager_inline_undefined.cpp
     bad_extern_split.cpp
     bad_fold.cpp
@@ -203,6 +204,7 @@ tests(
     gpu_thread_extent_under_outer_split.cpp
     gpu_tile_with_amx_host.cpp
     growing_stack.cpp
+    guarded_rvar_tail_partition.cpp
     half_native_interleave.cpp
     halide_buffer.cpp
     halidoscope.cpp
