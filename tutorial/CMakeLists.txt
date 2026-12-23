@@ -1,3 +1,14 @@
+cmake_minimum_required(VERSION 3.28)
+project(Halide_tutorials)
+
+if (PROJECT_IS_TOP_LEVEL)
+    cmake_path(SET Halide_SOURCE_DIR NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    list(PREPEND CMAKE_MODULE_PATH "${Halide_SOURCE_DIR}/cmake")
+    include(HalideFeatures)
+    include(HalideProjectSetup)
+    find_package(Halide REQUIRED)
+endif ()
+
 function(add_tutorial source_file)
     set(options WITH_IMAGE_IO)
     set(oneValueArgs)
@@ -24,6 +35,14 @@ function(add_tutorial source_file)
     )
     if ("multithreaded" IN_LIST args_GROUPS)
         set_tests_properties(tutorial_${name} PROPERTIES RUN_SERIAL TRUE)
+    endif ()
+
+    if (WIN32)
+        set_property(TEST tutorial_${name}
+            APPEND
+            PROPERTY
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide::Halide>"
+        )
     endif ()
 
     if (args_WITH_IMAGE_IO)
@@ -78,6 +97,7 @@ if ("NVPTX" IN_LIST Halide_LLVM_COMPONENTS)
         # Tutorial 10 requires that we build generation code, then run it,
         # so we can build the final executable.
         add_tutorial(lesson_10_aot_compilation_generate.cpp)
+        _Halide_place_dll(lesson_10_aot_compilation_generate)
 
         set(FILTER_LIB "lesson_10_halide${CMAKE_STATIC_LIBRARY_SUFFIX}")
         add_custom_command(
@@ -139,6 +159,7 @@ add_tutorial(lesson_14_types.cpp)
 # Lesson 15
 add_executable(lesson_15_generate lesson_15_generators.cpp)
 target_link_libraries(lesson_15_generate PRIVATE Halide::Generator)
+_Halide_place_dll(lesson_15_generate)
 _Halide_register_tutorial_website_target(lesson_15_generators.cpp lesson_15_generate)
 
 ## Hack to build the libraries
@@ -232,6 +253,7 @@ if (Halide_TARGET MATCHES "wasm")
 else ()
     add_executable(lesson_16_rgb_generate lesson_16_rgb_generate.cpp)
     target_link_libraries(lesson_16_rgb_generate PRIVATE Halide::Generator)
+    _Halide_place_dll(lesson_16_rgb_generate)
     _Halide_register_tutorial_website_target(lesson_16_rgb_generate.cpp lesson_16_rgb_generate)
 
     add_halide_library(
@@ -299,6 +321,13 @@ if (Python_Interpreter_FOUND)
                 lesson_17_predicated_rdom
         )
         set_tests_properties(tutorial_lesson_17_figures PROPERTIES LABELS tutorial)
+        if (WIN32)
+            set_property(TEST tutorial_lesson_17_figures
+                APPEND
+                PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide::Halide>"
+            )
+        endif ()
     endif ()
 endif ()
 
@@ -310,6 +339,7 @@ add_tutorial(lesson_20_cloning_funcs.cpp)
 if (TARGET Halide::Mullapudi2016)
     add_executable(lesson_21_auto_scheduler_generate lesson_21_auto_scheduler_generate.cpp)
     target_link_libraries(lesson_21_auto_scheduler_generate PRIVATE Halide::Generator)
+    _Halide_place_dll(lesson_21_auto_scheduler_generate)
     _Halide_register_tutorial_website_target(
         lesson_21_auto_scheduler_generate.cpp lesson_21_auto_scheduler_generate
     )
