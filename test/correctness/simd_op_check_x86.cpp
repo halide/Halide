@@ -673,8 +673,13 @@ public:
             check("vpminuq", 8, min(u64_1, u64_2));
             check("vpmaxsq", 8, max(i64_1, i64_2));
             check("vpminsq", 8, min(i64_1, i64_2));
-            check("vrcp14ps*zmm", 16, fast_inverse(f32_1));
-            check("vrsqrt14ps*zmm", 16, fast_inverse_sqrt(f32_1));
+            // Clamp away from zero so |1/x| <= 1 and |1/sqrt(x)| <= 1: the 14-bit
+            // AVX-512 ops are more accurate than 12-bit scalar vrcpss/vrsqrtss,
+            // and small inputs would magnify that accuracy gap past simd_op_check's
+            // 1e-3 absolute tolerance.
+            Expr f32_ge1 = max(abs(f32_1), 1.0f);
+            check("vrcp14ps*zmm", 16, fast_inverse(f32_ge1));
+            check("vrsqrt14ps*zmm", 16, fast_inverse_sqrt(f32_ge1));
         }
         if (use_avx_vnni) {
             // avx_vnni is not part of the AVX-512 suite, it does not require
