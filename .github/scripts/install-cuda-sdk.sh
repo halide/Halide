@@ -24,6 +24,8 @@ case "${platform}" in
         cudart_sha256="1f6ad42d4f530b24bfa35894ccf6b7209d2354f59101fd62ec4a6192a184ce99"
         nvcc_path="cuda_nvcc/linux-x86_64/cuda_nvcc-linux-x86_64-12.9.86-archive.tar.xz"
         nvcc_sha256="7a1a5b652e5ef85c82b721d10672fc9a2dbaab44e9bd3c65a69517bf53998c35"
+        cccl_path="cuda_cccl/linux-x86_64/cuda_cccl-linux-x86_64-12.9.27-archive.tar.xz"
+        cccl_sha256="8b1a5095669e94f2f9afd7715533314d418179e9452be61e2fde4c82a3e542aa"
         cublas_path="libcublas/linux-x86_64/libcublas-linux-x86_64-12.9.1.4-archive.tar.xz"
         cublas_sha256="546addc4a9d82b8f23aa9ba9274b6bc0429a63008a31c759884ac24880796057"
         ;;
@@ -32,6 +34,8 @@ case "${platform}" in
         cudart_sha256="179e9c43b0735ffe67207b3da556eb5a0c50f3047961882b7657d3b822d34ef8"
         nvcc_path="cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-12.9.86-archive.zip"
         nvcc_sha256="227b109663b5e57d2718bcabb24a4ba0d9d4e52d958e327dc476f7c28691be85"
+        cccl_path="cuda_cccl/windows-x86_64/cuda_cccl-windows-x86_64-12.9.27-archive.zip"
+        cccl_sha256="17aaa7c6b8f94a417d8f3261780b7e34b9cbdfab7513bce86768623b06aa28b5"
         cublas_path="libcublas/windows-x86_64/libcublas-windows-x86_64-12.9.1.4-archive.zip"
         cublas_sha256="d534d98b0b453a98914dbf3adf47d7e84b55037abf02f87466439e1dcef581ed"
         ;;
@@ -81,7 +85,13 @@ nvcc_dirs=("${tmp_root}"/nvcc/*)
 cp -a "${nvcc_dirs[0]}/include/." "${dest}/include/"
 rm -rf "${tmp_root}/nvcc"
 
-# 3. libcublas: cublas_v2.h + shared/import libraries (drop bulky static archives)
+# 3. cuda_cccl: nv/target header (needed by cuda_fp16.h)
+download_and_extract "${cccl_path}" "${cccl_sha256}" "${tmp_root}/cccl"
+cccl_dirs=("${tmp_root}"/cccl/*)
+cp -a "${cccl_dirs[0]}/include/." "${dest}/include/"
+rm -rf "${tmp_root}/cccl"
+
+# 4. libcublas: cublas_v2.h + shared/import libraries (drop bulky static archives)
 download_and_extract "${cublas_path}" "${cublas_sha256}" "${tmp_root}/cublas"
 cublas_dirs=("${tmp_root}"/cublas/*)
 cp -a "${cublas_dirs[0]}/include/." "${dest}/include/"
@@ -99,7 +109,7 @@ printf '{"cuda":{"version":"%s"}}\n' "${CUDA_VERSION}" >"${dest}/version.json"
 
 if [[ ${platform} == "linux" ]]; then
     ln -sfn lib "${dest}/lib64"
-    for req in include/cuda.h include/cuda_runtime.h include/crt/host_defines.h include/cublas_v2.h \
+    for req in include/cuda.h include/cuda_runtime.h include/crt/host_defines.h include/nv/target include/cublas_v2.h \
         lib64/libcudart.so lib64/stubs/libcuda.so lib64/libcublas.so; do
         if [[ ! -e "${dest}/${req}" ]]; then
             echo "ERROR: expected '${req}' in minimal CUDA SDK at ${dest}" >&2
@@ -111,7 +121,7 @@ else
     if [[ -d "${dest}/bin/x64" ]]; then
         cp -a "${dest}/bin/x64/." "${dest}/bin/"
     fi
-    for req in include/cuda.h include/cuda_runtime.h include/crt/host_defines.h include/cublas_v2.h \
+    for req in include/cuda.h include/cuda_runtime.h include/crt/host_defines.h include/nv/target include/cublas_v2.h \
         lib/x64/cudart.lib lib/x64/cublas.lib bin/cudart64_12.dll bin/cublas64_12.dll bin/cublasLt64_12.dll; do
         if [[ ! -e "${dest}/${req}" ]]; then
             echo "ERROR: expected '${req}' in minimal CUDA SDK at ${dest}" >&2
