@@ -391,7 +391,7 @@ jobs:
             -DVCPKG_MANIFEST_FEATURES=developer \
             -DVCPKG_USE_LEGACY_APPLOCAL=ON \
             -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=host \
+            -DHalide_TARGET=cmake \
             -DHalide_BUNDLE_DXCOMPILER=ON \
             -DWITH_TEST_CORRECTNESS=ON \
             -DWITH_TEST_PERFORMANCE=ON \
@@ -429,7 +429,7 @@ jobs:
         run: |
           rm -rf bundle-jit
           CUDA_SDK_DIR="${RUNNER_TEMP}/cuda-sdk" \
-            .github/scripts/build-gpu-aot-bundle.sh windows cuda host-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
+            .github/scripts/build-gpu-aot-bundle.sh windows cuda cmake-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
 
       - name: Upload GPU AOT bundle (cuda)
         uses: actions/upload-artifact@v7
@@ -441,7 +441,7 @@ jobs:
       - name: Build GPU AOT bundle (opencl)
         run: |
           rm -rf bundle-aot-cuda
-          .github/scripts/build-gpu-aot-bundle.sh windows opencl host-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
+          .github/scripts/build-gpu-aot-bundle.sh windows opencl cmake-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
 
       - name: Upload GPU AOT bundle (opencl)
         uses: actions/upload-artifact@v7
@@ -453,7 +453,7 @@ jobs:
       - name: Build GPU AOT bundle (d3d12)
         run: |
           rm -rf bundle-aot-opencl
-          .github/scripts/build-gpu-aot-bundle.sh windows d3d12 host-d3d12compute "${GITHUB_WORKSPACE}/bundle-aot-d3d12"
+          .github/scripts/build-gpu-aot-bundle.sh windows d3d12 cmake-d3d12compute "${GITHUB_WORKSPACE}/bundle-aot-d3d12"
 
       - name: Upload GPU AOT bundle (d3d12)
         uses: actions/upload-artifact@v7
@@ -465,7 +465,7 @@ jobs:
       - name: Build GPU AOT bundle (d3d12-sm65)
         run: |
           rm -rf bundle-aot-d3d12
-          .github/scripts/build-gpu-aot-bundle.sh windows d3d12-sm65 host-d3d12compute-hlsl_sm65 "${GITHUB_WORKSPACE}/bundle-aot-d3d12-sm65"
+          .github/scripts/build-gpu-aot-bundle.sh windows d3d12-sm65 cmake-d3d12compute-hlsl_sm65 "${GITHUB_WORKSPACE}/bundle-aot-d3d12-sm65"
 
       - name: Upload GPU AOT bundle (d3d12-sm65)
         uses: actions/upload-artifact@v7
@@ -477,7 +477,7 @@ jobs:
       - name: Build GPU AOT bundle (vulkan)
         run: |
           rm -rf bundle-aot-d3d12-sm65
-          .github/scripts/build-gpu-aot-bundle.sh windows vulkan host-vulkan-vk_int8-vk_int16-vk_int64-vk_float16-vk_float64-vk_v13 "${GITHUB_WORKSPACE}/bundle-aot-vulkan"
+          .github/scripts/build-gpu-aot-bundle.sh windows vulkan cmake-vulkan-vk_int8-vk_int16-vk_int64-vk_float16-vk_float64-vk_v13 "${GITHUB_WORKSPACE}/bundle-aot-vulkan"
 
       - name: Upload GPU AOT bundle (vulkan)
         uses: actions/upload-artifact@v7

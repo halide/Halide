@@ -847,7 +847,7 @@ jobs:
             -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
             -DVCPKG_MANIFEST_FEATURES=developer \
             -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=host \
+            -DHalide_TARGET=cmake \
             -DWITH_TEST_CORRECTNESS=ON \
             -DWITH_TEST_PERFORMANCE=ON \
             -DWITH_TEST_GENERATOR=OFF \
@@ -880,7 +880,7 @@ jobs:
         run: |
           rm -f gpu-jit.tar.xz
           CUDA_SDK_DIR="${HOME}/cuda-sdk" \
-            .github/scripts/build-gpu-aot-bundle.sh linux cuda host-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
+            .github/scripts/build-gpu-aot-bundle.sh linux cuda cmake-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
           tar --use-compress-program="xz -T0 -3" -cf gpu-aot-cuda.tar.xz -C bundle-aot-cuda .
           ls -lh gpu-aot-cuda.tar.xz
           rm -rf bundle-aot-cuda
@@ -897,7 +897,7 @@ jobs:
         if: matrix.uv_group == 'ci-llvm-main'
         run: |
           rm -f gpu-aot-cuda.tar.xz
-          .github/scripts/build-gpu-aot-bundle.sh linux opencl host-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
+          .github/scripts/build-gpu-aot-bundle.sh linux opencl cmake-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
           tar --use-compress-program="xz -T0 -3" -cf gpu-aot-opencl.tar.xz -C bundle-aot-opencl .
           ls -lh gpu-aot-opencl.tar.xz
           rm -rf bundle-aot-opencl
