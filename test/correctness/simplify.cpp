@@ -295,6 +295,13 @@ void check_algebra() {
     check((x % 2 + y + x) % 2, y % 2);
     check((y * z + x % 2 + x) % 2, (y * z) % 2);
     check((x % 3 + x) % 2, (x % 3 + x) % 2);
+    // An inner modulo by a multiple of the outer one drops out, whatever it is
+    // combined with.
+    check((x % 8 + y) % 4, (x + y) % 4);
+    check((y * z + x % 6) % 3, (y * z + x) % 3);
+    check((x % 8 - y) % 4, (x - y) % 4);
+    check((y - x % 8) % 4, (y - x) % 4);
+    check((x % 6 + y) % 4, (x % 6 + y) % 4);
     // Also when the two are on either side of a let.
     check(Let::make("w", ((y - x % 4) / 4) * 4 + x % 4, (w - x + 3) % 4 + w * z),
           (((y - x % 4) / 4) * 4 + x % 4) * z + 3);
