@@ -1053,16 +1053,15 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::add_kernel(Stmt s,
                     internal_error << "CL Image argument " << args[i].name
                                    << " is neither read nor write";
                 }
-                stream << "image" << dims << "d_t ";
+                stream << "image" << dims << "d_t " << print_name(args[i].name);
             } else {
                 stream << " " << get_memory_space(args[i].name) << " ";
                 if (!args[i].write) {
                     stream << "const ";
                 }
-                stream << print_type(args[i].type) << " *"
-                       << "restrict ";
+                stream << "uchar *restrict __cl_raw_" << print_name(args[i].name);
             }
-            stream << print_name(args[i].name);
+            stream << ",\n const ulong __cl_offset_" << print_name(args[i].name);
             Allocation alloc;
             alloc.type = args[i].type;
             allocations.push(args[i].name, alloc);
@@ -1108,6 +1107,20 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::add_kernel(Stmt s,
            << ")\n";
 
     open_scope();
+
+    // Apply per-buffer byte offsets (from device_crop / device_slice) in the
+    // kernel so crops do not depend on clCreateSubBuffer alignment limits.
+    for (const auto &arg : args) {
+        if (arg.is_buffer && arg.memory_type != MemoryType::GPUTexture) {
+            const string space = get_memory_space(arg.name);
+            const string qual = arg.write ? "" : "const ";
+            const string type = print_type(arg.type);
+            const string pname = print_name(arg.name);
+            stream << get_indent() << space << " " << qual << type << " *restrict " << pname
+                   << " = (" << space << " " << qual << type << " *)(__cl_raw_" << pname
+                   << " + __cl_offset_" << pname << ");\n";
+        }
+    }
 
     // Reinterpret half args passed as uint16 back to half
     for (const auto &arg : args) {
