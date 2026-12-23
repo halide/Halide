@@ -31,8 +31,8 @@ void check(Buffer<float> a, Buffer<float> b) {
 
 int main(int argc, char **argv) {
 
-    Func f1, f2, f3, f4, f5;
-    Func g1, g2, g3, g4, g5;
+    Func f1, f2, f3, f4, f5, f6;
+    Func g1, g2, g3, g4, g5, g6;
 
     Var x, xi;
     Expr v = x * 1.34f + 1.0142f;
@@ -46,7 +46,7 @@ int main(int argc, char **argv) {
     f1(x) = p / v;
 
     // Now test various vectorization widths with an explicit 1.0. On
-    // arm 2 and 4 trigger optimizations. On x86 4 and 8 do.
+    // arm 2 and 4 trigger optimizations. On x86 4, 8, and 16 do.
     f2(x) = fast_inverse(v);
     f2.vectorize(x, 2);
 
@@ -55,6 +55,9 @@ int main(int argc, char **argv) {
 
     f4(x) = fast_inverse(v);
     f4.vectorize(x, 8);
+
+    f6(x) = fast_inverse(v);
+    f6.vectorize(x, 16);
 
     // Same thing for reciprocal square root.
     g1(x) = p / sqrt(v);
@@ -67,6 +70,9 @@ int main(int argc, char **argv) {
 
     g4(x) = fast_inverse_sqrt(v);
     g4.vectorize(x, 8);
+
+    g6(x) = fast_inverse_sqrt(v);
+    g6.vectorize(x, 16);
 
     // Also test both on the GPU.
     f5(x) = fast_inverse(v);
@@ -83,24 +89,28 @@ int main(int argc, char **argv) {
     Buffer<float> imf3 = f3.realize({10000});
     Buffer<float> imf4 = f4.realize({10000});
     Buffer<float> imf5 = f5.realize({10000});
+    Buffer<float> imf6 = f6.realize({10000});
 
     Buffer<float> img1 = g1.realize({10000});
     Buffer<float> img2 = g2.realize({10000});
     Buffer<float> img3 = g3.realize({10000});
     Buffer<float> img4 = g4.realize({10000});
     Buffer<float> img5 = g5.realize({10000});
+    Buffer<float> img6 = g6.realize({10000});
 
     printf("Testing accuracy of inverse\n");
     check(imf1, imf2);
     check(imf1, imf3);
     check(imf1, imf4);
     check(imf1, imf5);
+    check(imf1, imf6);
     printf("Pass.\n");
     printf("Testing accuracy of inverse sqrt\n");
     check(img1, img2);
     check(img1, img3);
     check(img1, img4);
     check(img1, img5);
+    check(img1, img6);
     printf("Pass.\n");
 
     printf("Success!\n");
