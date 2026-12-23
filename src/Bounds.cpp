@@ -1283,11 +1283,13 @@ protected:
             return;
         }
 
-        // If it's pure and all the args are unvarying, just return the call.
+        // If it's pure, lanewise, and all the args are unvarying, just return
+        // the call.
         if (!const_bound &&
             (op->call_type == Call::PureExtern ||
              op->call_type == Call::PureIntrinsic ||
-             op->call_type == Call::Image)) {
+             op->call_type == Call::Image) &&
+            op->is_lanewise()) {
             std::vector<Expr> new_args(op->args.size());
             bool const_args = true;
             for (size_t i = 0; i < op->args.size() && const_args; i++) {
@@ -1308,7 +1310,8 @@ protected:
 
         // Bounds rules for specific call ops
         if (op->is_tag() ||
-            op->is_intrinsic(Call::memoize_expr)) {
+            op->is_intrinsic(Call::memoize_expr) ||
+            op->is_intrinsic(Call::dynamic_shuffle)) {
             interval = arg_bounds.get(0);
         } else if (op->is_intrinsic(Call::require)) {
             interval = arg_bounds.get(1);

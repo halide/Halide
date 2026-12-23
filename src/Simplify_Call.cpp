@@ -66,7 +66,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
     // directly; anything that falls through to the general case at the bottom
     // gets the same treatment there.
     auto lift_broadcast_out = [&](const std::vector<Expr> &args) -> Expr {
-        if (!op->type.is_vector() || !op->is_pure()) {
+        if (!op->type.is_vector() || !op->is_pure() || !op->is_lanewise()) {
             return Expr();
         }
         const int lanes = op->type.lanes();
