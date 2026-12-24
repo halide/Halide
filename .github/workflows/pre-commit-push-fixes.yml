@@ -12,7 +12,12 @@ jobs:
   push-fixes:
     name: Push auto-fixes to PR branch
     runs-on: ubuntu-slim
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: >-
+      github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'failure'
+      && github.event.workflow_run.head_repository.full_name
+      && github.event.workflow_run.head_branch
+      && github.event.workflow_run.head_sha
     steps:
       - name: Download auto-fix artifacts
         id: download
@@ -24,25 +29,14 @@ jobs:
           github-token: ${{ github.token }}
         continue-on-error: true
 
-      - name: Read PR metadata
+      - name: Verify patch
         if: steps.download.outcome == 'success'
-        id: pr
         run: |
-          {
-            echo "number=$(jq -r '.number' /tmp/pre-commit-fixes/pr-metadata.json)"
-            echo "head-repo=$(jq -r '.head_repo' /tmp/pre-commit-fixes/pr-metadata.json)"
-            echo "head-ref=$(jq -r '.head_ref' /tmp/pre-commit-fixes/pr-metadata.json)"
-            echo "maintainer-can-modify=$(jq -r '.maintainer_can_modify' /tmp/pre-commit-fixes/pr-metadata.json)"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Abort if maintainer edits not allowed
-        if: >-
-          steps.download.outcome == 'success'
-          && steps.pr.outputs.head-repo != github.repository
-          && steps.pr.outputs.maintainer-can-modify != 'true'
-        run: |
-          echo "::warning::PR #${{ steps.pr.outputs.number }} does not allow maintainer edits. Cannot push auto-fixes to fork."
-          echo "skip=true" >> "$GITHUB_ENV"
+          patch=/tmp/pre-commit-fixes/pre-commit-fixes.patch
+          if [ ! -f "$patch" ] || [ -L "$patch" ] || [ ! -s "$patch" ]; then
+            echo "::warning::No non-empty pre-commit patch found. Skipping."
+            echo "skip=true" >> "$GITHUB_ENV"
+          fi
 
       - uses: actions/create-github-app-token@v3
         if: steps.download.outcome == 'success' && env.skip != 'true'
@@ -54,29 +48,53 @@ jobs:
       - name: Get GitHub App user ID
         if: steps.download.outcome == 'success' && env.skip != 'true'
         id: get-user-id
-        run: echo "user-id=$(gh api "/users/${{ steps.app-token.outputs.app-slug }}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
+        run: echo "user-id=$(gh api "/users/${APP_SLUG}[bot]" --jq .id)" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
 
       - uses: actions/checkout@v7
         if: steps.download.outcome == 'success' && env.skip != 'true'
         with:
-          repository: ${{ steps.pr.outputs.head-repo }}
-          ref: ${{ steps.pr.outputs.head-ref }}
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
+          ref: ${{ github.event.workflow_run.head_branch }}
           token: ${{ steps.app-token.outputs.token }}
+          allow-unsafe-pr-checkout: true
 
       - name: Apply and push fixes
         if: steps.download.outcome == 'success' && env.skip != 'true'
+        env:
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
+          EXPECTED_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          USER_ID: ${{ steps.get-user-id.outputs.user-id }}
         run: |
-          git config user.name "${{ steps.app-token.outputs.app-slug }}[bot]"
-          git config user.email "${{ steps.get-user-id.outputs.user-id }}+${{ steps.app-token.outputs.app-slug }}[bot]@users.noreply.github.com"
+          if [ -z "$EXPECTED_HEAD_SHA" ] || [ "$(git rev-parse HEAD)" != "$EXPECTED_HEAD_SHA" ]; then
+            echo "::warning::${HEAD_REPO}:${HEAD_REF} moved since pre-commit ran (expected ${EXPECTED_HEAD_SHA}, at $(git rev-parse HEAD)). Skipping stale auto-fixes."
+            exit 0
+          fi
+
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${USER_ID}+${APP_SLUG}[bot]@users.noreply.github.com"
 
           if [ "$(git log -1 --format='%ae')" = "$(git config user.email)" ]; then
             echo "::error::pre-commit auto-fixes were not idempotent. Please fix manually."
             exit 1
           fi
 
-          git apply /tmp/pre-commit-fixes/pre-commit-fixes.patch
-          git add -A
+          git apply --index /tmp/pre-commit-fixes/pre-commit-fixes.patch
           git commit -m "Apply pre-commit auto-fixes"
-          git push
+
+          if push_output=$(git push 2>&1); then
+            [ -n "$push_output" ] && printf '%s\n' "$push_output"
+          else
+            status=$?
+            [ -n "$push_output" ] && printf '%s\n' "$push_output" >&2
+            if [ "$HEAD_REPO" != "$REPO" ] && [[ "$push_output" == *"Permission to "*" denied"* || "$push_output" == *"returned error: 403"* ]]; then
+              echo "::warning::Could not push auto-fixes to fork ${HEAD_REPO}:${HEAD_REF} (maintainer edits may not be allowed or PR was closed)."
+              exit 0
+            fi
+            exit "$status"
+          fi

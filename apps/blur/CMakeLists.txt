@@ -31,10 +31,3 @@ target_link_libraries(
 
 # Test that the app actually works!
 add_test(NAME blur_app COMMAND blur)
-set_tests_properties(
-    blur_app
-    PROPERTIES
-    LABELS blur
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)

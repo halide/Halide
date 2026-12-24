@@ -89,10 +89,3 @@ target_link_libraries(
 
 # Test that the app actually works!
 add_test(NAME mat_mul COMMAND cuda_mat_mul)
-set_tests_properties(
-    mat_mul
-    PROPERTIES
-    LABELS cuda_mat_mul
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)

@@ -79,6 +79,7 @@ constexpr uint64_t arm64_hwcap_asimdhp = 1ull << 10;
 constexpr uint64_t arm64_hwcap_asimddp = 1ull << 20;
 constexpr uint64_t arm64_hwcap_sve = 1ull << 22;
 constexpr uint64_t arm64_hwcap2_sve2 = 1ull << 1;
+constexpr uint64_t arm64_hwcap2_sme2 = 1ull << 37;
 constexpr uint64_t arm32_hwcap_asimdhp = 1ull << 23;
 constexpr uint64_t arm32_hwcap_asimddp = 1ull << 24;
 
@@ -88,6 +89,7 @@ constexpr int pf_arm_fmac = 27;
 constexpr int pf_arm_v82_dp = 43;
 constexpr int pf_arm_sve = 46;
 constexpr int pf_arm_sve2 = 47;
+constexpr int pf_arm_sme2 = 71;
 
 std::vector<int> sorted_features(const std::vector<halide_target_feature_t> &features) {
     std::vector<int> result;
@@ -113,10 +115,16 @@ std::string feature_names(const std::vector<int> &features) {
 template<typename Ops>
 bool check(const char *name, const Ops &ops, const ArmDetection &detection,
            std::initializer_list<halide_target_feature_t> expected_features,
-           bool expected_scalable_vector) {
+           bool expected_scalable_vector,
+           bool expected_sme2 = false,
+           int expected_sme_svl_bits = 0) {
     bool ok = true;
     const std::vector<int> got = sorted_features(ops.features);
     const std::vector<int> want = sorted_features(expected_features);
+    if (ops.features.size() != got.size()) {
+        printf("%s: reported duplicate features\n", name);
+        ok = false;
+    }
     if (got != want) {
         printf("%s: detected features\n  %s\nbut expected\n  %s\n",
                name, feature_names(got).c_str(), feature_names(want).c_str());
@@ -127,7 +135,30 @@ bool check(const char *name, const Ops &ops, const ArmDetection &detection,
                name, (int)detection.have_scalable_vector, (int)expected_scalable_vector);
         ok = false;
     }
+    if (detection.have_sme2 != expected_sme2) {
+        printf("%s: reported SME2 as %d but expected %d\n",
+               name, (int)detection.have_sme2, (int)expected_sme2);
+        ok = false;
+    }
+    if (detection.sme_streaming_vector_bits != expected_sme_svl_bits) {
+        printf("%s: reported SME streaming vector bits as %d but expected %d\n",
+               name, detection.sme_streaming_vector_bits, expected_sme_svl_bits);
+        ok = false;
+    }
     return ok;
+}
+
+bool can_use_target_features_sim(const std::vector<int> &known,
+                                 const std::vector<int> &available,
+                                 std::initializer_list<halide_target_feature_t> requested) {
+    for (halide_target_feature_t f : requested) {
+        const int v = (int)f;
+        if (std::binary_search(known.begin(), known.end(), v) &&
+            !std::binary_search(available.begin(), available.end(), v)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -190,12 +221,22 @@ int main(int argc, char **argv) {
                     false);
     }
 
+    // Linux, AArch64: SME2 from AT_HWCAP2. Linux auxv doesn't report SVL, so
+    // sme_streaming_vector_bits stays 0 for libHalide to probe via rdsvl.
+    {
+        FakeAuxvOps ops;
+        ops.hwcap2 = arm64_hwcap2_sme2;
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+        ok &= check("Linux aarch64 with SME2", ops, detection,
+                    {halide_target_feature_sme2}, false, true, 0);
+    }
+
     // The 64-bit bit positions must not be read on a 32-bit machine, or we'd
     // claim features the CPU doesn't have.
     {
         FakeAuxvOps ops;
         ops.hwcap = arm64_hwcap_asimddp | arm64_hwcap_asimdhp;
-        ops.hwcap2 = arm64_hwcap2_sve2;
+        ops.hwcap2 = arm64_hwcap2_sve2 | arm64_hwcap2_sme2;
         const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm32);
         ok &= check("Linux arm32 doesn't read aarch64 hwcap bits", ops, detection, {}, false);
     }
@@ -227,13 +268,149 @@ int main(int argc, char **argv) {
         ok &= check("macOS arm64 without dotprod or fp16", ops, detection, {}, false);
     }
 
-    // macOS, 32-bit: a Swift core is identified by cputype/cpusubtype.
+    // Apple arm64: SME2 with every supported sme_max_svl_b value. Both sme2 and
+    // the exact sme_svl* feature must be marked available, and
+    // sme_streaming_vector_bits must reflect sme_max_svl_b * 8.
+    {
+        struct SvlCase {
+            int bytes;
+            int bits;
+            halide_target_feature_t feature;
+        };
+        const SvlCase svl_cases[] = {
+            {16, 128, halide_target_feature_sme_svl128},
+            {32, 256, halide_target_feature_sme_svl256},
+            {64, 512, halide_target_feature_sme_svl512},
+            {128, 1024, halide_target_feature_sme_svl1024},
+            {256, 2048, halide_target_feature_sme_svl2048},
+        };
+        for (const SvlCase &tc : svl_cases) {
+            FakeSysctlOps ops;
+            ops.sysctls = {{"hw.optional.arm.FEAT_SME2", 1},
+                           {"hw.optional.arm.sme_max_svl_b", tc.bytes}};
+            const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+            const std::string label = "Apple arm64 SME2 with sme_max_svl_b=" + std::to_string(tc.bytes);
+            ok &= check(label.c_str(), ops, detection,
+                        {halide_target_feature_sme2, tc.feature},
+                        false, true, tc.bits);
+        }
+    }
+
+    // Apple arm64: FEAT_SME2=1 but sme_max_svl_b=0. Fail closed and report
+    // neither SME2 nor any SVL feature.
     {
         FakeSysctlOps ops;
-        ops.sysctls = {{"hw.cputype", 12}, {"hw.cpusubtype", 11}};
+        ops.sysctls = {{"hw.optional.arm.FEAT_SME2", 1},
+                       {"hw.optional.arm.sme_max_svl_b", 0}};
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+        ok &= check("Apple arm64 FEAT_SME2=1 with sme_max_svl_b=0", ops, detection, {}, false, false, 0);
+    }
+
+    // Apple arm64: FEAT_SME2=1 but sme_max_svl_b sysctl is missing.
+    {
+        FakeSysctlOps ops;
+        ops.sysctls = {{"hw.optional.arm.FEAT_SME2", 1}};
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+        ok &= check("Apple arm64 FEAT_SME2=1 without sme_max_svl_b", ops, detection, {}, false, false, 0);
+    }
+
+    // Apple arm64: FEAT_SME2=1 with unsupported sme_max_svl_b values.
+    for (int bad_svl_bytes : {-64, 48, 512}) {
+        FakeSysctlOps ops;
+        ops.sysctls = {{"hw.optional.arm.FEAT_SME2", 1},
+                       {"hw.optional.arm.sme_max_svl_b", bad_svl_bytes}};
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+        const std::string label = "Apple arm64 FEAT_SME2=1 with unsupported sme_max_svl_b=" + std::to_string(bad_svl_bytes);
+        ok &= check(label.c_str(), ops, detection, {}, false, false, 0);
+    }
+
+    // Apple arm64: FEAT_SME2=0 even when sme_max_svl_b is nonzero (e.g., SME1
+    // only). Must not report SME2 or any SVL feature, and should not query
+    // sme_max_svl_b.
+    {
+        FakeSysctlOps ops;
+        ops.sysctls = {{"hw.optional.arm.FEAT_SME2", 0},
+                       {"hw.optional.arm.sme_max_svl_b", 64}};
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+        ok &= check("Apple arm64 FEAT_SME2=0 with sme_max_svl_b=64", ops, detection, {}, false, false, 0);
+        for (const std::string &name : ops.sysctls_queried) {
+            if (name == "hw.optional.arm.sme_max_svl_b") {
+                printf("Apple arm64 FEAT_SME2=0: unexpectedly queried %s\n", name.c_str());
+                ok = false;
+            }
+        }
+    }
+
+    // Apple AOT multitarget dispatch: verify known/available masks built from
+    // for_each_detectable_arm_feature + detect_arm_features select only the
+    // matching SVL slice on M4-class Apple silicon, and fall back to baseline
+    // when sme_max_svl_b is 0.
+    {
+        std::vector<halide_target_feature_t> known_raw;
+        for_each_detectable_arm_feature([&](halide_target_feature_t f) {
+            known_raw.push_back(f);
+        });
+        const std::vector<int> known = sorted_features(known_raw);
+
+        FakeSysctlOps m4_ops;
+        m4_ops.sysctls = {{"hw.optional.arm.FEAT_DotProd", 1},
+                          {"hw.optional.arm.FEAT_FP16", 1},
+                          {"hw.optional.arm.FEAT_SME2", 1},
+                          {"hw.optional.arm.sme_max_svl_b", 64}};
+        (void)detect_arm_features(m4_ops, ArmArch::Arm64);
+        const std::vector<int> m4_avail = sorted_features(m4_ops.features);
+        if (!can_use_target_features_sim(known, m4_avail,
+                                         {halide_target_feature_sme2, halide_target_feature_sme_svl512})) {
+            printf("Apple AOT dispatch: M4 should accept sme2-sme_svl512\n");
+            ok = false;
+        }
+        for (halide_target_feature_t wrong_svl : {halide_target_feature_sme_svl128,
+                                                  halide_target_feature_sme_svl256,
+                                                  halide_target_feature_sme_svl1024,
+                                                  halide_target_feature_sme_svl2048}) {
+            if (can_use_target_features_sim(known, m4_avail,
+                                            {halide_target_feature_sme2, wrong_svl})) {
+                printf("Apple AOT dispatch: M4 should reject mismatched SVL feature %s\n",
+                       Halide::Target::feature_to_name((Halide::Target::Feature)wrong_svl).c_str());
+                ok = false;
+            }
+        }
+
+        FakeSysctlOps zero_svl_ops;
+        zero_svl_ops.sysctls = {{"hw.optional.arm.FEAT_DotProd", 1},
+                                {"hw.optional.arm.FEAT_FP16", 1},
+                                {"hw.optional.arm.FEAT_SME2", 1},
+                                {"hw.optional.arm.sme_max_svl_b", 0}};
+        (void)detect_arm_features(zero_svl_ops, ArmArch::Arm64);
+        const std::vector<int> zero_svl_avail = sorted_features(zero_svl_ops.features);
+        if (can_use_target_features_sim(known, zero_svl_avail,
+                                        {halide_target_feature_sme2, halide_target_feature_sme_svl512})) {
+            printf("Apple AOT dispatch: sme_max_svl_b=0 must reject sme2-sme_svl512\n");
+            ok = false;
+        }
+        if (!can_use_target_features_sim(known, zero_svl_avail, {})) {
+            printf("Apple AOT dispatch: sme_max_svl_b=0 must accept baseline fallback\n");
+            ok = false;
+        }
+    }
+
+    // macOS, 32-bit: a Swift core is identified by cputype/cpusubtype, and
+    // 32-bit ARM must never query or report SME2.
+    {
+        FakeSysctlOps ops;
+        ops.sysctls = {{"hw.cputype", 12},
+                       {"hw.cpusubtype", 11},
+                       {"hw.optional.arm.FEAT_SME2", 1},
+                       {"hw.optional.arm.sme_max_svl_b", 64}};
         const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm32);
         ok &= check("macOS arm32 Swift", ops, detection,
-                    {halide_target_feature_armv7s}, false);
+                    {halide_target_feature_armv7s}, false, false, 0);
+        for (const std::string &name : ops.sysctls_queried) {
+            if (name == "hw.optional.arm.FEAT_SME2" || name == "hw.optional.arm.sme_max_svl_b") {
+                printf("macOS arm32 Swift: unexpectedly queried %s\n", name.c_str());
+                ok = false;
+            }
+        }
     }
 
     {
@@ -270,6 +447,24 @@ int main(int argc, char **argv) {
         ops.windows_features = {pf_arm_sve};
         const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
         ok &= check("Windows arm64 with SVE but not SVE2", ops, detection, {}, false);
+    }
+
+    // Windows on ARM64: SME2 via IsProcessorFeaturePresent. Windows doesn't
+    // report SVL here, so sme_streaming_vector_bits remains 0.
+    {
+        FakeWindowsOps ops;
+        ops.windows_features = {pf_arm_sme2};
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm64);
+        ok &= check("Windows arm64 with SME2", ops, detection,
+                    {halide_target_feature_sme2}, false, true, 0);
+    }
+
+    // 32-bit Windows ARM must ignore AArch64 SME2.
+    {
+        FakeWindowsOps ops;
+        ops.windows_features = {pf_arm_sme2};
+        const ArmDetection detection = detect_arm_features(ops, ArmArch::Arm32);
+        ok &= check("Windows arm32 ignores SME2", ops, detection, {}, false, false, 0);
     }
 
     if (!ok) {

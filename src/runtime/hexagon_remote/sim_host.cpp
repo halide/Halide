@@ -1,6 +1,8 @@
 #include <cassert>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "HexagonWrapper.h"
@@ -15,7 +17,30 @@
 
 typedef unsigned int handle_t;
 
-std::unique_ptr<HexagonWrapper> sim;
+// Use a trivially-destructible pointer and an immortal mutex so they remain
+// valid to inspect and lock if an AOT __attribute__((destructor)) calls
+// halide_hexagon_remote_release_library() after __cxa_atexit has already
+// destroyed the simulator. Reading a destroyed std::unique_ptr is UB, and
+// GCC's -flifetime-dse elides libstdc++'s trailing null-out in ~unique_ptr(),
+// leaving a dangling pointer.
+HexagonWrapper *sim = nullptr;
+
+// We need to only allow one thread at a time to interact with the runtime.
+// This is done by simply locking this mutex at the entry of each exported
+// runtime function. This is not very efficient, but the simulator is slow
+// anyways.
+std::mutex &sim_mutex() {
+    static auto *m = new std::mutex();
+    return *m;
+}
+
+struct SimCleanup {
+    ~SimCleanup() {
+        std::lock_guard<std::mutex> guard(sim_mutex());
+        std::unique_ptr<HexagonWrapper> p(sim);
+        sim = nullptr;
+    }
+} sim_cleanup;
 
 bool debug_mode = false;
 
@@ -24,7 +49,19 @@ int init_sim() {
         return 0;
     }
 
-    sim = std::make_unique<HexagonWrapper>(HEX_CPU_V65);
+    std::unique_ptr<HexagonWrapper> new_sim;
+    // Allow overriding the simulated Hexagon CPU (e.g. "v68", "v73").
+    const char *sim_cpu = getenv("HL_HEXAGON_SIM_CPU");
+    if (sim_cpu && sim_cpu[0]) {
+        std::string cpu_name(sim_cpu);
+        new_sim = std::make_unique<HexagonWrapper>(cpu_name.data());
+    } else {
+#ifdef HEX_CPU_ID_V68N_1024
+        new_sim = std::make_unique<HexagonWrapper>(HEX_CPU_V68);
+#else
+        new_sim = std::make_unique<HexagonWrapper>(HEX_CPU_V65);
+#endif
+    }
 
     HEXAPI_Status status = HEX_STAT_SUCCESS;
 
@@ -35,13 +72,13 @@ int init_sim() {
         // available in the working directory, I guess.
         sim_remote_path = "hexagon_sim_remote";
     }
-    status = sim->ConfigureExecutableBinary(sim_remote_path);
+    status = new_sim->ConfigureExecutableBinary(sim_remote_path);
     if (status != HEX_STAT_SUCCESS) {
         printf("HexagonWrapper::ConfigureExecutableBinary failed: %d\n", status);
         return -1;
     }
 
-    status = sim->ConfigureNULLPointerBehavior(HEX_NULLPTR_FATAL);
+    status = new_sim->ConfigureNULLPointerBehavior(HEX_NULLPTR_FATAL);
     if (status != HEX_STAT_SUCCESS) {
         printf("HexagonWrapper::ConfigureNULLPointerBehavior failed: %d\n", status);
         return -1;
@@ -51,7 +88,7 @@ int init_sim() {
     // example: HL_HEXAGON_MEMFILL=0
     const char *memfill = getenv("HL_HEXAGON_MEMFILL");
     if (memfill && memfill[0] != 0) {
-        status = sim->ConfigureMemFill(atoi(memfill));
+        status = new_sim->ConfigureMemFill(atoi(memfill));
         if (status != HEX_STAT_SUCCESS) {
             printf("HexagonWrapper::ConfigureMemFill failed: %d\n", status);
             return -1;
@@ -60,7 +97,7 @@ int init_sim() {
 
     const char *timing = getenv("HL_HEXAGON_TIMING");
     if (timing && timing[0] != 0) {
-        status = sim->ConfigureTimingMode(HEX_TIMING);
+        status = new_sim->ConfigureTimingMode(HEX_TIMING);
         if (status != HEX_STAT_SUCCESS) {
             printf("HexagonWrapper::ConfigureTimingMode failed: %d\n", status);
             return -1;
@@ -80,7 +117,7 @@ int init_sim() {
     for (auto i : traces) {
         const char *trace = getenv(i.env_var);
         if (trace && trace[0] != 0) {
-            status = sim->SetTracing(i.hex_trace, trace);
+            status = new_sim->SetTracing(i.hex_trace, trace);
             if (status != HEX_STAT_SUCCESS) {
                 printf("HexagonWrapper::SetTracing failed: %d\n", status);
                 return -1;
@@ -93,7 +130,7 @@ int init_sim() {
     const char *s = getenv("HL_HEXAGON_SIM_DBG_PORT");
     if (s && (pnum = atoi(s))) {
         printf("Debugger port: %d\n", pnum);
-        status = sim->ConfigureRemoteDebug(pnum);
+        status = new_sim->ConfigureRemoteDebug(pnum);
         if (status != HEX_STAT_SUCCESS) {
             printf("HexagonWrapper::ConfigureRemoteDebug failed: %d\n", status);
             return -1;
@@ -105,7 +142,7 @@ int init_sim() {
     // Configure packet analysis for hexagon-prof.
     const char *packet_analyze = getenv("HL_HEXAGON_PACKET_ANALYZE");
     if (packet_analyze && packet_analyze[0]) {
-        status = sim->ConfigurePacketAnalysis(packet_analyze);
+        status = new_sim->ConfigurePacketAnalysis(packet_analyze);
         if (status != HEX_STAT_SUCCESS) {
             printf("HexagonWrapper::ConfigurePacketAnalysis failed: %d\n", status);
             return -1;
@@ -115,17 +152,19 @@ int init_sim() {
     // Control use of dlopenbuf. This is to enable testing of the
     // custom implementation of dlopen, which is not used whenever
     // dlopenbuf is available.
-    status = sim->EndOfConfiguration();
+    status = new_sim->EndOfConfiguration();
     if (status != HEX_STAT_SUCCESS) {
         printf("HexagonWrapper::EndOfConfiguration failed: %d\n", status);
         return -1;
     }
 
-    status = sim->LoadExecutableBinary();
+    status = new_sim->LoadExecutableBinary();
     if (status != HEX_STAT_SUCCESS) {
         printf("HexagonWrapper::LoadExecutableBinary failed: %d\n", status);
         return -1;
     }
+
+    sim = new_sim.release();
     return 0;
 }
 
@@ -342,17 +381,11 @@ public:
     remote_buffer &operator=(const remote_buffer &) = delete;
 };
 
-// We need to only allow one thread at a time to interact with the runtime.
-// This is done by simply locking this mutex at the entry of each exported
-// runtime function. This is not very efficient, but the simulator is slow
-// anyways.
-std::mutex mutex;
-
 extern "C" {
 
 DLLEXPORT
 int halide_hexagon_remote_load_library(const char *soname, int sonameLen, const unsigned char *code, int codeLen, handle_t *module_ptr) {
-    std::lock_guard<std::mutex> guard(mutex);
+    std::lock_guard<std::mutex> guard(sim_mutex());
 
     int ret = init_sim();
     if (ret != 0) {
@@ -378,7 +411,7 @@ int halide_hexagon_remote_load_library(const char *soname, int sonameLen, const 
 
 DLLEXPORT
 int halide_hexagon_remote_get_symbol_v4(handle_t module_ptr, const char *name, int nameLen, handle_t *sym) {
-    std::lock_guard<std::mutex> guard(mutex);
+    std::lock_guard<std::mutex> guard(sim_mutex());
 
     assert(sim);
 
@@ -396,7 +429,7 @@ int halide_hexagon_remote_run(handle_t module_ptr, handle_t function,
                               const host_buffer *input_buffersPtrs, int input_buffersLen,
                               host_buffer *output_buffersPtrs, int output_buffersLen,
                               const host_buffer *input_scalarsPtrs, int input_scalarsLen) {
-    std::lock_guard<std::mutex> guard(mutex);
+    std::lock_guard<std::mutex> guard(sim_mutex());
 
     assert(sim);
 
@@ -454,7 +487,7 @@ int halide_hexagon_remote_run(handle_t module_ptr, handle_t function,
 
 DLLEXPORT
 int halide_hexagon_remote_release_library(handle_t module_ptr) {
-    std::lock_guard<std::mutex> guard(mutex);
+    std::lock_guard<std::mutex> guard(sim_mutex());
 
     if (!sim) {
         // Due to static destructor ordering issues, the simulator

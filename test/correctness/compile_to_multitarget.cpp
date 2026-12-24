@@ -263,6 +263,9 @@ void test_compile_to_word1_vector_targets(Func &j) {
         {"c10",
          {"arm-64-linux-sme2-sme_svl512",
           "arm-64-linux-sme2-sme_svl128"}},
+        {"c11",
+         {"arm-64-macos-sme2-sme_svl512",
+          "arm-64-macos"}},
     };
 
     for (const auto &tc : cases) {
