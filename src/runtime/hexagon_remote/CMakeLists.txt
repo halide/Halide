@@ -1,3 +1,11 @@
+cmake_minimum_required(VERSION 3.28)
+project(Halide_hexagon_remote LANGUAGES C CXX)
+
+if (PROJECT_IS_TOP_LEVEL)
+    cmake_path(SET _Halide_cmake_dir NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake")
+    list(PREPEND CMAKE_MODULE_PATH "${_Halide_cmake_dir}")
+endif ()
+
 include(ExternalProject)
 include(GNUInstallDirs)
 

@@ -567,6 +567,43 @@ int main(int argc, char **argv) {
         Internal::JITSharedRuntime::set_num_threads(old_threads);
     }
 
+    // Regression test: folded async producer inside a GuardWithIf-partitioned
+    // loop produces an epilogue loop whose no-op Acquire count depends on the
+    // loop variable.
+    {
+        Var x("x"), y("y"), xo("xo"), xi("xi"), yo("yo"), yi("yi");
+        Func f0("f0"), f1("f1"), f2("f2"), f3("f3"), f4("f4"), f5("f5");
+        f0(x, y) = cast<uint32_t>(x) + cast<uint32_t>(y) + 5;
+        f1(x, y) = cast<uint32_t>(3) + f0(x + 1, y);
+        f2(x, y) = ((cast<uint32_t>(6) + f1(x - 1, y)) * 3 + f0(x, y - 1)) * 3 + f1(x + 1, y + 1);
+        f3(x, y) = cast<uint32_t>(9) + f2(x, y + 1);
+        f4(x, y) = cast<uint32_t>(12) + f3(x + 1, y + 1);
+        f5(x, y) = cast<uint32_t>(15) + f4(x - 1, y);
+
+        f5.split(y, yo, yi, 2).reorder(yi, yo, x);
+        f4.compute_at(f5, yo).store_root().async().split(y, yo, yi, 3, TailStrategy::GuardWithIf).reorder(x, yi, yo).parallel(yo).parallel(x);
+        f3.compute_at(f4, x).async().reorder(x, y);
+        f2.compute_at(f3, x).store_at(f4, x).async().split(x, xo, xi, 4, TailStrategy::GuardWithIf).reorder(xi, xo, y).parallel(y).parallel(xi);
+        f1.compute_at(f4, yi).store_at(f4, yo).async().reorder(x, y).parallel(x);
+        f0.compute_root().async().split(x, xo, xi, 2).reorder(xi, xo, y).parallel(y);
+
+        for (int h : {33, 34}) {
+            Buffer<uint32_t> out = f5.realize({13, h});
+            out.for_each_element([&](int x, int y) {
+                uint32_t v_f1_m = 3 + (uint32_t)x + (uint32_t)(y + 2) + 5;
+                uint32_t v_f0 = (uint32_t)x + (uint32_t)(y + 1) + 5;
+                uint32_t v_f1_p = 3 + (uint32_t)(x + 2) + (uint32_t)(y + 3) + 5;
+                uint32_t v_f2 = ((6 + v_f1_m) * 3 + v_f0) * 3 + v_f1_p;
+                uint32_t correct = 15 + 12 + 9 + v_f2;
+                if (out(x, y) != correct) {
+                    printf("out(%d, %d) = %u instead of %u\n",
+                           x, y, out(x, y), correct);
+                    exit(1);
+                }
+            });
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }

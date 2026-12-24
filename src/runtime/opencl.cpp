@@ -345,10 +345,9 @@ public:
     ClContext &operator=(ClContext &&) = delete;
 };
 
-// OpenCL doesn't support creating sub-buffers from some-buffers.  In
-// order to support more generalized (and frankly, minimally useful)
-// crop behavior, we store a cl_mem and an offset and then create
-// sub-buffers as needed.
+// Store the underlying cl_mem along with a byte offset for crops and slices;
+// kernels receive both so offsets do not need to satisfy clCreateSubBuffer's
+// CL_DEVICE_MEM_BASE_ADDR_ALIGN requirement.
 struct device_handle {
     // Important: order these to avoid any padding between fields;
     // some Win32 compiler optimizer configurations can inconsistently
@@ -1245,29 +1244,9 @@ WEAK int halide_opencl_run(void *user_context,
 
     // Set args
     int i = 0;
-
-    // Count sub buffers needed for crops.
-    int sub_buffers_needed = 0;
+    int cl_arg_idx = 0;
     while (arg_sizes[i] != 0) {
-        if (arg_is_buffer[i] &&
-            ((device_handle *)((halide_buffer_t *)args[i])->device)->offset != 0) {
-            sub_buffers_needed++;
-        }
-        i += 1;
-    }
-    cl_mem *sub_buffers = nullptr;
-    int sub_buffers_saved = 0;
-    if (sub_buffers_needed > 0) {
-        sub_buffers = (cl_mem *)malloc(sizeof(cl_mem) * sub_buffers_needed);
-        if (sub_buffers == nullptr) {
-            return halide_error_code_out_of_memory;
-        }
-        memset(sub_buffers, 0, sizeof(cl_mem) * sub_buffers_needed);
-    }
-
-    i = 0;
-    while (arg_sizes[i] != 0) {
-        debug(user_context) << "    clSetKernelArg " << i
+        debug(user_context) << "    clSetKernelArg " << cl_arg_idx
                             << " " << (int)arg_sizes[i]
                             << " [" << (*((void **)args[i])) << " ...] "
                             << arg_is_buffer[i] << "\n";
@@ -1279,28 +1258,18 @@ WEAK int halide_opencl_run(void *user_context,
             cl_mem mem = ((device_handle *)((halide_buffer_t *)this_arg)->device)->mem;
             uint64_t offset = ((device_handle *)((halide_buffer_t *)this_arg)->device)->offset;
 
-            if (offset != 0) {
-                cl_buffer_region region = {(size_t)offset, ((halide_buffer_t *)this_arg)->size_in_bytes()};
-                // The sub-buffer encompasses the linear range of addresses that
-                // span the crop.
-                mem = clCreateSubBuffer(mem, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-                sub_buffers[sub_buffers_saved++] = mem;
-                debug(user_context) << "Create subbuffer " << (void *)mem << ": "
-                                    << "offset=" << region.origin << ", size=" << region.size << "\n";
-            }
+            debug(user_context) << "Mapped dev handle is: " << (void *)mem
+                                << ", offset: " << offset << "\n";
+            err = clSetKernelArg(f, cl_arg_idx++, sizeof(mem), &mem);
             if (err == CL_SUCCESS) {
-                debug(user_context) << "Mapped dev handle is: " << (void *)mem << "\n";
-                err = clSetKernelArg(f, i, sizeof(mem), &mem);
+                err = clSetKernelArg(f, cl_arg_idx++, sizeof(offset), &offset);
             }
         } else {
-            err = clSetKernelArg(f, i, arg_sizes[i], this_arg);
+            err = clSetKernelArg(f, cl_arg_idx++, arg_sizes[i], this_arg);
         }
 
         if (err != CL_SUCCESS) {
-            for (int sub_buf_index = 0; sub_buf_index < sub_buffers_saved; sub_buf_index++) {
-                clReleaseMemObject(sub_buffers[sub_buf_index]);
-            }
-            free(sub_buffers);
+            clReleaseKernel(f);
             return error_opencl(user_context, err, "clSetKernelArg failed");
         }
         i++;
@@ -1308,9 +1277,10 @@ WEAK int halide_opencl_run(void *user_context,
     // Set the shared mem buffer last
     // Always set at least 1 byte of shmem, to keep the launch happy
     debug(user_context)
-        << "    clSetKernelArg " << i << " " << shared_mem_bytes << " [nullptr]\n";
-    err = clSetKernelArg(f, i, (shared_mem_bytes > 0) ? shared_mem_bytes : 1, nullptr);
+        << "    clSetKernelArg " << cl_arg_idx << " " << shared_mem_bytes << " [nullptr]\n";
+    err = clSetKernelArg(f, cl_arg_idx, (shared_mem_bytes > 0) ? shared_mem_bytes : 1, nullptr);
     if (err != CL_SUCCESS) {
+        clReleaseKernel(f);
         return error_opencl(user_context, err, "clSetKernelArg failed");
     }
 
@@ -1326,14 +1296,8 @@ WEAK int halide_opencl_run(void *user_context,
                                  0, nullptr, nullptr);
     debug(user_context) << get_opencl_error_name(err) << "\n";
 
-    // Now that the kernel is enqueued, OpenCL is holding its own
-    // references to sub buffers and the local ones can be released.
-    for (int sub_buf_index = 0; sub_buf_index < sub_buffers_saved; sub_buf_index++) {
-        clReleaseMemObject(sub_buffers[sub_buf_index]);
-    }
-    free(sub_buffers);
-
     if (err != CL_SUCCESS) {
+        clReleaseKernel(f);
         return error_opencl(user_context, err, "clEnqueueNDRangeKernel failed");
     }
 
