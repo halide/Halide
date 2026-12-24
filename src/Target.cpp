@@ -1727,11 +1727,11 @@ bool Target::supports_type(const Type &t, DeviceAPI device) const {
         // SM 6.2+: native 16-bit float (float16_t) and int (int16_t, uint16_t).
         // SM 6.6+: native 8-bit int (int8_t, uint8_t). Earlier SMs widen to int32.
         // SM 6.9+: long vectors (5–1024 lanes) via vector<T, N> syntax.
-        if (t.bits() == 64) {
-            return get_d3d12compute_capability_lower_bound() >= 60;
-        }
         if (t.lanes() > 4) {
             return get_d3d12compute_capability_lower_bound() >= 69;
+        }
+        if (t.bits() == 64) {
+            return get_d3d12compute_capability_lower_bound() >= 60;
         }
         return true;
     } else if (device == DeviceAPI::Vulkan) {
