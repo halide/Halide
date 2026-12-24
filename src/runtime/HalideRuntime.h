@@ -431,20 +431,20 @@ extern int halide_set_num_threads(int n);
  * goes to sleep, so a parallel loop that starts after the pool has been idle
  * for more than a few microseconds pays to wake its threads up. While the
  * keep-awake count is positive, idle threads (workers, and threads waiting for
- * parallel loops they started to finish) instead keep polling for work,
- * calling halide_thread_yield() between polls. This makes back-to-back small
- * parallel loops, separated by serial work, much cheaper. The cost is that
- * those threads keep their cores busy while the count is held, even with no
- * work to do, so hold it only around phases that run many short parallel loops
- * (e.g. a benchmark, or a model's inference loop) and release it afterwards.
+ * parallel loops they started to finish) instead keep polling for work, as do
+ * threads waiting to acquire a contended halide_mutex. This makes
+ * back-to-back small parallel loops, separated by serial work, much cheaper.
+ * The cost is that those threads keep their cores busy while the count is
+ * held, even with no work to do, so hold it only around phases that run many
+ * short parallel loops (e.g. a benchmark, or a model's inference loop) and
+ * release it afterwards.
  * Workers blocked on a semaphore of an async pipeline still go to sleep.
  *
  * Holders compose: the pool stays awake until every reference is released.
  * When the count returns to zero, spinning threads go to sleep on their next
  * poll. As a backstop against leaked references, and against competing for
  * cores with other thread pools for long periods, an idle thread goes to sleep
- * anyway after polling a few thousand times without finding work (a few
- * milliseconds, depending on the cost of halide_thread_yield); the next
+ * anyway after polling for a few milliseconds without finding work; the next
  * parallel loop wakes it as usual.
  *
  * Threads that are already asleep when the first reference is acquired start
@@ -1667,7 +1667,10 @@ typedef enum halide_target_feature_t {
     halide_target_feature_no_metadata,            ///< Don't emit the _argv() and _metadata() entry points for exported functions, keeping the argument names and target string out of the binary.
     halide_target_feature_arm64e,                 ///< Enable Apple ARM64e pointer authentication ABI (requires ARMv8.3a; 64-bit iOS/macOS only).
     halide_target_feature_arm64e_x1,              ///< Enable Apple ARM64e.x1 pointer authentication and checked pointer arithmetic ABI (FEAT_PAuth_LR and FEAT_CPA2; 64-bit iOS/macOS only).
-    halide_target_feature_end                     ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
+    halide_target_feature_debug_symbols,          ///< Emit debug info that maps the generated code to the lines of the .stmt output, so debuggers and profilers can step through and annotate the lowered IR.
+    /// Like debug_symbols, but map the generated code to the lines of the .conceptual.stmt output instead.
+    halide_target_feature_debug_symbols_conceptual,
+    halide_target_feature_end  ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
 } halide_target_feature_t;
 
 /** The specific processor a compilation Target can be tuned for.

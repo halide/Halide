@@ -40,29 +40,12 @@ jobs:
             echo "has-fixes=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Save PR metadata
-        if: ${{ !cancelled() && steps.diff.outputs.has-fixes == 'true' }}
-        run: |
-          jq -n \
-            --argjson number "$PR_NUMBER" \
-            --arg head_repo "$PR_HEAD_REPO" \
-            --arg head_ref "$PR_HEAD_REF" \
-            --argjson maintainer_can_modify "$PR_MAINTAINER_CAN_MODIFY" \
-            '$ARGS.named' | tee /tmp/pr-metadata.json
-        env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_MAINTAINER_CAN_MODIFY: ${{ github.event.pull_request.maintainer_can_modify }}
-
       - name: Upload auto-fix artifacts
         if: ${{ !cancelled() && steps.diff.outputs.has-fixes == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: pre-commit-fixes
-          path: |
-            /tmp/pre-commit-fixes.patch
-            /tmp/pr-metadata.json
+          path: /tmp/pre-commit-fixes.patch
           retention-days: 1
 
       - name: Annotate codespell errors

@@ -371,6 +371,17 @@ bool dim_match(const Dim &candidate, const VarOrRVar &var) {
 
 }  // namespace
 
+Expr Stage::value() const {
+    user_assert(definition.values().size() == 1)
+        << "Can't call Stage::value() on " << name()
+        << ", because it has multiple values. Use Stage::values() instead.\n";
+    return definition.values()[0];
+}
+
+Tuple Stage::values() const {
+    return Tuple(definition.values());
+}
+
 std::string Stage::name() const {
     std::string stage_name = (stage_index == 0) ? function.name() : function.name() + ".update(" + std::to_string(stage_index - 1) + ")";
     return stage_name;
@@ -1142,7 +1153,10 @@ Func Stage::rfactor(const vector<pair<RVar, Var>> &preserved) {
     SubstitutionMap rdom_promises;
     for (int i = 0; i < (int)rdom.domain().size(); i++) {
         const auto &[var, min, extent] = rdom.domain()[i];
-        rdom_promises.emplace(var, promise_clamped(RVar(rdom, i), min, min + extent - 1));
+        // The RVar is marked likely because the clamp only has an effect
+        // in the tail of a split RVar that doesn't divide its extent (which
+        // the intermediate guards off with a predicate).
+        rdom_promises.emplace(var, promise_clamped(likely(RVar(rdom, i)), min, min + extent - 1));
     }
 
     // Project the RDom into each side
@@ -3706,6 +3720,49 @@ Func &Func::compute_inline() {
     return compute_at(LoopLevel::inlined());
 }
 
+namespace {
+
+// A Func's LoopLevels stay unlocked until lowering, since a LoopLevel passed to
+// compute_at() and friends may still be set() afterwards, and an unlocked
+// LoopLevel cannot be queried with is_inlined(). eager_inline() acts now, so it
+// only needs the value the level holds now: compare its fields against
+// LoopLevel::inlined() directly rather than locking it.
+bool currently_inlined(const LoopLevel &level) {
+    const LoopLevel inlined = LoopLevel::inlined();
+    return level.func_name() == inlined.func_name() &&
+           level.var_name() == inlined.var_name();
+}
+
+const char *const eager_inline_schedule_hint =
+    ", but only a Func with a schedule compatible with inlining (as for "
+    "compute_inline()) can be inlined.\n";
+
+void check_eager_inline_level(const Function &f, const LoopLevel &level, const char *directives) {
+    if (currently_inlined(level)) {
+        return;
+    }
+    // An undefined LoopLevel is one the caller still intends to set().
+    const bool undefined = level.var_name() == LoopLevel().var_name();
+    user_error << "eager_inline() cannot inline " << f.name()
+               << ": it is scheduled " << directives
+               << (undefined ? " at a LoopLevel that has not been set yet" : "")
+               << eager_inline_schedule_hint;
+}
+
+// Check eager-only placement constraints, then the shared inline schedule rules.
+// Directives that merely warn (split(), bound(), etc.) are allowed.
+void check_eager_inline_schedule(const Function &f) {
+    const FuncSchedule &func_s = f.schedule();
+    const StageSchedule &stage_s = f.definition().schedule();
+
+    check_eager_inline_level(f, func_s.compute_level(), "compute_root() or compute_at()");
+    check_eager_inline_level(f, func_s.hoist_storage_level(), "hoist_storage_root() or hoist_storage()");
+    check_eager_inline_level(f, stage_s.fuse_level().level, "compute_with()");
+    validate_schedule_inlined_function(f, "inlined by eager_inline()");
+}
+
+}  // namespace
+
 Stage &Stage::eager_inline(const std::vector<Func> &fs) {
     vector<Function> funcs;
     map<string, Func> by_name;
@@ -3716,6 +3773,7 @@ Stage &Stage::eager_inline(const std::vector<Func> &fs) {
             << "eager_inline() cannot inline " << f.name()
             << ": it must be a pure Func with no update or extern definition and "
             << "no specializations.\n";
+        check_eager_inline_schedule(f.function());
         funcs.push_back(f.function());
         by_name.emplace(f.name(), f);
     }

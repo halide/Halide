@@ -156,11 +156,4 @@ if (NOT MSVC)
         NAME process_raw_linear_interleaved_basic
         COMMAND process_raw_linear_interleaved_basic 256 128 async rw
     )
-    set_tests_properties(
-        process_yuv_linear_basic process_raw_linear_interleaved_basic
-        PROPERTIES
-        LABELS hexagon_dma
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
 endif ()

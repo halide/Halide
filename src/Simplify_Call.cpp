@@ -66,7 +66,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
     // directly; anything that falls through to the general case at the bottom
     // gets the same treatment there.
     auto lift_broadcast_out = [&](const std::vector<Expr> &args) -> Expr {
-        if (!op->type.is_vector() || !op->is_pure()) {
+        if (!op->type.is_vector() || !op->is_pure() || !op->is_lanewise()) {
             return Expr();
         }
         const int lanes = op->type.lanes();
@@ -630,6 +630,13 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
             arg_info.bounds <= upper_info.bounds) {
             if (info) {
                 *info = arg_info;
+            }
+            // A likely tag on the value only says the clamp rarely has an
+            // effect (see the bounds of promise_clamped in Bounds.cpp), so it
+            // goes with the clamp. Left behind, it would block simplification
+            // of the arithmetic around it (e.g. dense vector indices).
+            if (const Call *l = Call::as_intrinsic(arg, {Call::likely})) {
+                return l->args[0];
             }
             return arg;
         } else if (b_arg && b_lower && b_upper) {

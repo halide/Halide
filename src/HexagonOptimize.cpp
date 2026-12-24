@@ -1716,8 +1716,8 @@ class EliminateInterleaves : public IRMutator {
             return true;
         }
 
-        // ...these calls cannot. Furthermore, these calls have the
-        // same return type as the arguments, which means our test
+        // ...these hexagon PureExterns cannot. Furthermore, they have the
+        // same return type as the arguments, which means the lane/width check
         // below will be inaccurate.
         static const set<string> not_interleavable = {
             "halide.hexagon.interleave.vb",
@@ -1726,9 +1726,6 @@ class EliminateInterleaves : public IRMutator {
             "halide.hexagon.deinterleave.vb",
             "halide.hexagon.deinterleave.vh",
             "halide.hexagon.deinterleave.vw",
-            Call::get_intrinsic_name(Call::hvx_gather),
-            Call::get_intrinsic_name(Call::hvx_scatter),
-            Call::get_intrinsic_name(Call::hvx_scatter_acc),
         };
         if (not_interleavable.count(op->name) != 0) {
             return false;
@@ -1746,8 +1743,9 @@ class EliminateInterleaves : public IRMutator {
                     return false;
                 }
             }
+            return true;
         }
-        return true;
+        return op->is_lanewise();
     }
 
     // Indicates the minimum Hexagon Vector Extension (HVX) target version required for using these instructions.

@@ -1,18 +1,3 @@
-cmake_minimum_required(VERSION 3.28)
-project(Halide_generator_tests)
-
-# These tests can also be built as a standalone project against an installed
-# Halide, which is how they are cross-compiled (see "Cross compiling" in
-# doc/HalideCMakePackage.md).
-if (PROJECT_IS_TOP_LEVEL)
-    enable_testing()
-    find_package(Halide REQUIRED)
-    cmake_path(SET Halide_SOURCE_DIR NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../..")
-    list(APPEND CMAKE_MODULE_PATH "${Halide_SOURCE_DIR}/cmake")
-    include(HalideTestHelpers)
-    option(WITH_AUTOSCHEDULERS "Build tests that use the Halide autoschedulers" ON)
-endif ()
-
 ##
 # Convenience methods for defining test cases in this directory.
 ##
@@ -75,7 +60,7 @@ function(add_wasm_executable TARGET)
     )
 
     if ("${Halide_TARGET}" MATCHES "webgpu")
-        set(EMCC_FLAGS ${EMCC_FLAGS} -s USE_WEBGPU=1 -s ASYNCIFY)
+        set(EMCC_FLAGS ${EMCC_FLAGS} --use-port=emdawnwebgpu -s JSPI -Wno-experimental)
     endif ()
 
     set(SRCS)
@@ -83,10 +68,7 @@ function(add_wasm_executable TARGET)
         list(APPEND SRCS "${CMAKE_CURRENT_SOURCE_DIR}/${S}")
     endforeach ()
 
-    set(INCLUDES)
-    foreach (I IN LISTS args_INCLUDES)
-        list(APPEND INCLUDES "-I${I}")
-    endforeach ()
+    set(INCLUDES "$<LIST:TRANSFORM,$<LIST:FILTER,${args_INCLUDES},EXCLUDE,^$>,PREPEND,-I>")
 
     set(DEPS)
     foreach (D IN LISTS args_DEPS)
@@ -97,9 +79,9 @@ function(add_wasm_executable TARGET)
         OUTPUT
             "${TARGET}.wasm"
             "${TARGET}.js"
-        COMMAND ${EMCXX} ${EMCC_FLAGS} ${INCLUDES} ${SRCS} ${DEPS} -o "${TARGET}.js"
+        COMMAND ${EMCXX} ${EMCC_FLAGS} "${INCLUDES}" ${SRCS} ${DEPS} -o "${TARGET}.js"
         DEPENDS ${EMCXX} ${SRCS} ${DEPS}
-        VERBATIM
+        COMMAND_EXPAND_LISTS VERBATIM
     )
 
     add_custom_target("${TARGET}" ALL DEPENDS "${TARGET}.wasm" "${TARGET}.js")
@@ -116,7 +98,7 @@ function(add_wasm_halide_test TARGET)
         return()
     endif ()
 
-    find_package(NodeJS 16.13 REQUIRED)
+    find_package(NodeJS 25 REQUIRED)
     add_halide_test(
         "${TARGET}"
         GROUPS ${args_GROUPS}
@@ -281,12 +263,12 @@ function(_add_one_aot_test TARGET)
             target_compile_definitions("${TARGET}" PRIVATE WITH_DAWN_NATIVE)
         endif ()
     endif ()
-    if (args_LINK_TO_GPU)
+    if (args_LINK_TO_GPU AND NOT WIN32)
         if (Halide_TARGET MATCHES "cuda")
             if (NOT TARGET CUDA::cuda_driver)
                 find_package(CUDAToolkit REQUIRED)
             endif ()
-            target_link_libraries("${TARGET}" PRIVATE CUDA::cuda_driver CUDA::cudart)
+            target_link_libraries("${TARGET}" PRIVATE CUDA::cuda_driver)
         endif ()
         if (Halide_TARGET MATCHES "opencl")
             if (NOT TARGET OpenCL::OpenCL)
@@ -346,7 +328,7 @@ function(_add_halide_aot_tests NAME)
             OPTIONS "${OPTIONS}"
             INCLUDES
             ${args_INCLUDES}
-            "${Halide_BINARY_DIR}/include"
+            $<TARGET_PROPERTY:Halide::Runtime,INTERFACE_INCLUDE_DIRECTORIES>
             "${Halide_SOURCE_DIR}/test/common"
             "${Halide_SOURCE_DIR}/tools"
             "${CMAKE_CURRENT_BINARY_DIR}"
@@ -383,7 +365,7 @@ endfunction()
 # acquire_release_aottest.cpp
 # acquire_release_generator.cpp
 _add_halide_libraries(acquire_release)
-_add_halide_aot_tests(acquire_release LINK_TO_GPU)
+_add_halide_aot_tests(acquire_release LINK_TO_GPU GROUPS gpu)
 
 # configure_jittest.cpp
 # example_jittest.cpp
@@ -410,7 +392,7 @@ _add_halide_aot_tests(
     alias
     ENABLE_IF WITH_AUTOSCHEDULERS
     HALIDE_LIBRARIES alias ${EXTRA_ALIAS_LIBS}
-    GROUPS multithreaded
+    GROUPS multithreaded gpu
 )
 
 # all_type_names_aottest.cpp
@@ -471,7 +453,7 @@ _add_halide_aot_tests(blur2x2)
 # buffer_copy_aottest.cpp
 # buffer_copy_generator.cpp
 _add_halide_libraries(buffer_copy)
-_add_halide_aot_tests(buffer_copy)
+_add_halide_aot_tests(buffer_copy GROUPS gpu)
 
 # can_use_target_aottest.cpp
 # can_use_target_generator.cpp
@@ -486,6 +468,7 @@ _add_halide_aot_tests(
     # Alas, this test requires direct access to
     # internal header runtime/device_interface.h
     INCLUDES "${Halide_SOURCE_DIR}/src/runtime"
+    GROUPS gpu
 )
 
 # configure_aottest.cpp
@@ -555,7 +538,7 @@ endif ()  # (NOT ${_USING_WASM})
 # define_extern_opencl_aottest.cpp
 # define_extern_opencl_generator.cpp
 _add_halide_libraries(define_extern_opencl)
-_add_halide_aot_tests(define_extern_opencl LINK_TO_GPU)
+_add_halide_aot_tests(define_extern_opencl LINK_TO_GPU GROUPS gpu)
 
 # embed_image_aottest.cpp
 # embed_image_generator.cpp
@@ -605,24 +588,24 @@ if ((NOT ${_USING_WASM}) AND (NOT Halide_TARGET MATCHES "vulkan"))
         gpu_multi_context_threaded
         HALIDE_LIBRARIES gpu_multi_context_threaded_add gpu_multi_context_threaded_mul
         LINK_TO_GPU
-        GROUPS multithreaded
+        GROUPS multithreaded gpu
     )
 endif ()
 
 # gpu_object_lifetime_aottest.cpp
 # gpu_object_lifetime_generator.cpp
 _add_halide_libraries(gpu_object_lifetime FEATURES debug)
-_add_halide_aot_tests(gpu_object_lifetime)
+_add_halide_aot_tests(gpu_object_lifetime GROUPS gpu)
 
 # gpu_only_aottest.cpp
 # gpu_only_generator.cpp
 _add_halide_libraries(gpu_only)
-_add_halide_aot_tests(gpu_only)
+_add_halide_aot_tests(gpu_only GROUPS gpu)
 
 # gpu_texture_aottest.cpp
 # gpu_texture_generator.cpp
 _add_halide_libraries(gpu_texture)
-_add_halide_aot_tests(gpu_texture)
+_add_halide_aot_tests(gpu_texture GROUPS gpu)
 
 # image_from_array_aottest.cpp
 # image_from_array_generator.cpp
@@ -665,7 +648,7 @@ _add_halide_aot_tests(
     profiler_instances
     ENABLE_IF NOT ${_USING_WASM}
     OMIT_C_BACKEND
-    GROUPS multithreaded
+    GROUPS multithreaded gpu
 )
 
 # metadata_tester_aottest.cpp
@@ -709,7 +692,7 @@ _add_halide_aot_tests(metadata_tester HALIDE_LIBRARIES metadata_tester metadata_
 # metal_completion_handler_override_aottest.cpp
 # metal_completion_handler_override_generator.cpp
 _add_halide_libraries(metal_completion_handler_override FEATURES user_context)
-_add_halide_aot_tests(metal_completion_handler_override)
+_add_halide_aot_tests(metal_completion_handler_override GROUPS gpu)
 
 # msan_aottest.cpp
 # msan_generator.cpp
@@ -801,7 +784,7 @@ _add_halide_aot_tests(nested_externs HALIDE_LIBRARIES ${NESTED_EXTERNS_LIBS} GRO
 # opencl_runtime_aottest.cpp
 # opencl_runtime_generator.cpp
 _add_halide_libraries(opencl_runtime)
-_add_halide_aot_tests(opencl_runtime)
+_add_halide_aot_tests(opencl_runtime GROUPS gpu)
 
 # output_assign_aottest.cpp
 # output_assign_generator.cpp

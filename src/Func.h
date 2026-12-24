@@ -119,6 +119,20 @@ public:
     /** Return the name of this stage, e.g. "f.update(2)" */
     std::string name() const;
 
+    /** The right-hand side of the definition this Stage refers to: the pure
+     * definition for Stage(f), the update definition for f.update(i), and the
+     * specialization's own definition for a Stage returned by specialize()
+     * (whereas Func::value() and Func::update_value() always return the
+     * unspecialized definition). The result reflects every schedule-time
+     * rewrite of that definition so far, e.g. by eager_inline(), rfactor(),
+     * or hoist_invariants(). It may contain Let nodes. value() is an error if
+     * the definition is Tuple-valued; values() returns a Tuple with one
+     * element for a single-valued definition. */
+    // @{
+    Expr value() const;
+    Tuple values() const;
+    // @}
+
     /** Calling rfactor() on an associative update definition a Func will split
      * the update into an intermediate which computes the partial results and
      * replaces the current update definition with a new definition which merges
@@ -205,8 +219,15 @@ public:
      *
      * Each inlined Func must be inlinable: a pure Func (no update or extern
      * definition) with no specializations, and with a schedule compatible with
-     * inlining (as for compute_inline()). The inlined Funcs are otherwise
-     * unchanged; only this stage's calls to them are replaced. */
+     * inlining (as for compute_inline()). That is, it must not be scheduled
+     * compute_root(), compute_at(), store_root(), store_at(),
+     * hoist_storage_root(), hoist_storage(), compute_with(), or memoize(), and
+     * none of its loops may be parallel (including GPU blocks or threads),
+     * vectorized, or unrolled. Passing any other Func is an error. The schedule
+     * is checked as it stands when eager_inline() is called. Directives that do
+     * not affect inlined calls (e.g. split() or bound()) produce warnings but
+     * are allowed. The inlined Funcs are otherwise unchanged; only this stage's
+     * calls to them are replaced. */
     // @{
     Stage &eager_inline(const std::vector<Func> &fs);
 
@@ -2828,10 +2849,9 @@ public:
      * rewriting the definition in place. This is useful to surface structure that
      * other schedule-time directives need to see.
      *
-     * Each inlined Func must be inlinable: a pure Func (no update or extern
-     * definition) with no specializations, and with a schedule compatible with
-     * inlining (as for compute_inline()). The inlined Funcs are otherwise
-     * unchanged; only this definition's calls to them are replaced. */
+     * Each inlined Func must be inlinable; see \ref Stage::eager_inline for
+     * what that requires of its definition and schedule. The inlined Funcs are
+     * otherwise unchanged; only this definition's calls to them are replaced. */
     // @{
     Func &eager_inline(const std::vector<Func> &fs);
 

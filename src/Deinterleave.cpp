@@ -279,11 +279,20 @@ private:
     }
 
     Expr visit(const Call *op) override {
-        // Vector calls are always parallel across the lanes, so we
-        // can just deinterleave the args.
-
-        // Beware of intrinsics for which this is not true!
         Type t = op->type.with_lanes(new_lanes);
+        if (op->is_intrinsic(Call::dynamic_shuffle) && new_lanes > 1) {
+            // The lookup table is not lane-parallel with the result; only
+            // the indices are (and dynamic_shuffle requires a vector result).
+            std::vector<Expr> args = op->args;
+            args[1] = mutate(args[1]);
+            return Call::make(t, op->name, args, op->call_type,
+                              op->func, op->value_index, op->image, op->param);
+        }
+        if (!op->is_lanewise()) {
+            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
+        }
+        // Vector calls are otherwise parallel across the lanes, so we
+        // can just deinterleave the args.
         auto args = mutate(op->args);
         return Call::make(t, op->name, args, op->call_type,
                           op->func, op->value_index, op->image, op->param);
@@ -491,6 +500,16 @@ class Interleaver : public IRMutator {
             // deinterleaving potentially changes the order of execution.
             should_deinterleave = false;
         }
+        return IRMutator::visit(op);
+    }
+
+    Expr visit(const VectorReduce *op) override {
+        // The reduction changes the lane count, so a request to
+        // deinterleave its input must not escape to the enclosing
+        // expression, which may have too few lanes (or be scalar).
+        // Loads inside the reduction are still deinterleaved locally.
+        ScopedValue<bool> old_should_deinterleave(should_deinterleave);
+        ScopedValue<int> old_num_lanes(num_lanes);
         return IRMutator::visit(op);
     }
 

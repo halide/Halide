@@ -59,7 +59,6 @@ foreach (benchmark IN LISTS benchmark_targets)
                     PROPERTIES
                     LABELS "linear_algebra;${vendor};${level};slow_tests"
                     PASS_REGULAR_EXPRESSION "${func}[ \t]+${size}"
-                    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
                 )
             endforeach ()
         endforeach ()

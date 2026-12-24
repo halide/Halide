@@ -140,6 +140,33 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (target.has_feature(Target::OpenCL)) {
+        printf("Test realizing to/from unaligned OpenCL crop.\n");
+        ImageParam in(Int(32), 2);
+        Var x, y, xi, yi;
+        Func f;
+        f(x, y) = in(x, y) + 42;
+        f.gpu_tile(x, y, xi, yi, 8, 8);
+
+        Halide::Buffer<int32_t> gpu_input = make_gpu_buffer(hexagon_rpc);
+        Halide::Buffer<int32_t> gpu_output = make_gpu_buffer(hexagon_rpc);
+
+        // Byte offset 3 * 4 + 5 * 128 * 4 = 2572 is only 4-byte aligned,
+        // below any device's CL_DEVICE_MEM_BASE_ADDR_ALIGN.
+        gpu_input.crop({{3, 64}, {5, 64}});
+        gpu_output.crop({{3, 64}, {5, 64}});
+
+        in.set(gpu_input);
+        f.realize(gpu_output, target);
+
+        gpu_output.copy_to_host();
+        for (int i = 0; i < 64; i++) {
+            for (int j = 0; j < 64; j++) {
+                assert(gpu_output(3 + i, 5 + j) == (i + 3) + 256 * (j + 5) + 42);
+            }
+        }
+    }
+
     printf("Success!\n");
 
     return 0;
