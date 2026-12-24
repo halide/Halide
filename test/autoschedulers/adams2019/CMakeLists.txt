@@ -67,19 +67,20 @@ target_link_libraries(
     adams2019_test_apps_autoscheduler
     PRIVATE Halide::Halide Halide::Tools ${CMAKE_DL_LIBS}
 )
-add_dependencies(adams2019_test_apps_autoscheduler Halide_Adams2019)
+add_dependencies(adams2019_test_apps_autoscheduler Halide::Adams2019)
 
 add_halide_test(
     adams2019_test_apps_autoscheduler
     COMMAND
-        adams2019_test_apps_autoscheduler $<TARGET_FILE:Halide_Adams2019>
+        adams2019_test_apps_autoscheduler $<TARGET_FILE:Halide::Adams2019>
         "${Halide_SOURCE_DIR}/src/autoschedulers/adams2019/baseline.weights"
     GROUPS adams2019 autoschedulers_cpu multithreaded
 )
 set_tests_properties(
     adams2019_test_apps_autoscheduler
     PROPERTIES
-    ENVIRONMENT_MODIFICATION "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide_Adams2019>"
+    ENVIRONMENT_MODIFICATION
+        "LD_LIBRARY_PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide::Adams2019>"
 )
 
 # test_function_dag

@@ -2,7 +2,9 @@
 # Remove the NDEBUG flag for the directory scope.
 ##
 
+include(SetHalideCompilerWarnings)
 include(WipeStandardFlags)
+include(HalideGPUTestBundle)
 wipe_standard_flags("[/-]D *NDEBUG")
 wipe_standard_flags("[/-]O[^ ]+")
 
@@ -10,7 +12,7 @@ wipe_standard_flags("[/-]O[^ ]+")
 # Define helper targets for defining tests
 ##
 
-if (NOT TARGET Halide::Test)
+if (TARGET Halide::Halide AND NOT TARGET Halide::Test)
     # Capture common halide test features in a single target.
     add_library(Halide_test INTERFACE)
     add_library(Halide::Test ALIAS Halide_test)
@@ -37,7 +39,7 @@ if (NOT TARGET Halide::Test)
     )
 endif ()
 
-if (NOT TARGET Halide::ExpectAbort)
+if (TARGET Halide::Halide AND NOT TARGET Halide::ExpectAbort)
     # Add an OBJECT (not static) library to convert abort calls into exit(1).
     add_library(Halide_expect_abort OBJECT ${Halide_SOURCE_DIR}/test/common/expect_abort.cpp)
     add_library(Halide::ExpectAbort ALIAS Halide_expect_abort)
@@ -98,6 +100,17 @@ function(add_halide_test TARGET)
         set_tests_properties(${TARGET} PROPERTIES RUN_SERIAL TRUE)
     endif ()
 
+    if (WIN32 AND TARGET Halide::Halide)
+        get_target_property(_halide_lib_type Halide::Halide TYPE)
+        if (_halide_lib_type STREQUAL "SHARED_LIBRARY")
+            set_property(TEST ${TARGET}
+                APPEND
+                PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Halide::Halide>"
+            )
+        endif ()
+    endif ()
+
     if (NOT args_USE_EXIT_CODE_ONLY)
         set_tests_properties(${TARGET} PROPERTIES PASS_REGULAR_EXPRESSION "Success!")
     endif ()
@@ -116,6 +129,10 @@ function(add_halide_test TARGET)
         endif ()
         add_dependencies(${META_TARGET} ${TARGET})
     endforeach ()
+
+    if ("gpu" IN_LIST args_GROUPS)
+        halide_register_gpu_target("${TARGET}")
+    endif ()
 
 endfunction()
 

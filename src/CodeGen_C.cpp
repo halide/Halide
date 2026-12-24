@@ -14,7 +14,6 @@
 #include "Param.h"
 #include "Simplify.h"
 #include "StrictifyFloat.h"
-#include "Substitute.h"
 #include "Type.h"
 #include "Util.h"
 #include "Var.h"
@@ -160,7 +159,9 @@ protected:
     // GCC's __builtin_shuffle takes an integer vector of
     // the size of its input vector. Make sure this type exists.
     void visit(const Shuffle *op) override {
-        vector_types_used.insert(Int(32, op->vectors[0].type().lanes()));
+        if (op->vectors[0].type().is_vector()) {
+            vector_types_used.insert(Int(32, op->vectors[0].type().lanes()));
+        }
         IRGraphVisitor::visit(op);
     }
 
@@ -1376,15 +1377,18 @@ void CodeGen_C::close_scope(const std::string &comment) {
 }
 
 void CodeGen_C::visit(const Variable *op) {
-    if (starts_with(op->name, "::")) {
+    // A variable that a let defines is the id of the value of the let.
+    const string *bound = bound_ids.find(op->name);
+    const string &name = bound ? *bound : op->name;
+    if (starts_with(name, "::")) {
         // This is the name of a global, so we can't modify it.
-        id = op->name;
+        id = name;
     } else {
         // This substitution ensures const correctness for all calls
-        if (op->name == "__user_context") {
+        if (name == "__user_context") {
             id = "_ucon";
         } else {
-            id = print_name(op->name);
+            id = print_name(name);
         }
     }
 }
@@ -1909,6 +1913,23 @@ void CodeGen_C::visit(const Call *op) {
         rhs << print_expr(op->args[0]) << " % " << print_expr(op->args[1]);
     } else if (op->is_intrinsic(Call::mux)) {
         rhs << print_expr(lower_mux(op));
+    } else if (op->is_intrinsic(Call::dynamic_shuffle)) {
+        internal_assert(op->args.size() == 4);
+        string table = print_scalarized_expr(op->args[0]);
+        string index = print_expr(op->args[1]);
+        if (op->type.is_scalar()) {
+            rhs << table << "[" << index << "]";
+        } else {
+            string ops = print_type(op->type) + "_ops";
+            string result = print_assignment(op->type, ops + "::broadcast(0)");
+            for (int lane = 0; lane < op->type.lanes(); lane++) {
+                std::ostringstream replace;
+                replace << ops << "::replace(" << result << ", " << lane << ", "
+                        << table << "[" << index << "[" << lane << "]])";
+                result = print_assignment(op->type, replace.str());
+            }
+            rhs << result;
+        }
     } else if (op->is_intrinsic(Call::signed_integer_overflow)) {
         user_error << "Signed integer overflow occurred during constant-folding. Signed"
                       " integer overflow for int32 and int64 is undefined behavior in"
@@ -2136,7 +2157,6 @@ void CodeGen_C::visit(const Store *op) {
 
 void CodeGen_C::visit(const Let *op) {
     string id_value = print_expr(op->value);
-    Expr body = op->body;
     if (op->value.type().is_handle() && op->name != "__user_context") {
         // The body might contain a Load that references this directly
         // by name, so we can't rewrite the name.
@@ -2144,11 +2164,10 @@ void CodeGen_C::visit(const Let *op) {
         stream << get_indent() << "auto "
                << name << " = " << id_value << ";\n";
         stream << get_indent() << "halide_maybe_unused(" << name << ");\n";
-    } else {
-        Expr new_var = Variable::make(op->value.type(), id_value);
-        body = substitute(op->name, new_var, body);
+        id_value = op->name;
     }
-    print_expr(body);
+    ScopedBinding<string> bind(bound_ids, op->name, id_value);
+    print_expr(op->body);
 }
 
 void CodeGen_C::visit(const Select *op) {
@@ -2230,8 +2249,6 @@ void CodeGen_C::visit(const VectorReduce *op) {
 
 void CodeGen_C::visit(const LetStmt *op) {
     string id_value = print_expr(op->value);
-    Stmt body = op->body;
-
     if (op->value.type().is_handle() && op->name != "__user_context") {
         // The body might contain a Load or Store that references this
         // directly by name, so we can't rewrite the name.
@@ -2239,11 +2256,10 @@ void CodeGen_C::visit(const LetStmt *op) {
         stream << get_indent() << "auto "
                << name << " = " << id_value << ";\n";
         stream << get_indent() << "halide_maybe_unused(" << name << ");\n";
-    } else {
-        Expr new_var = Variable::make(op->value.type(), id_value);
-        body = substitute(op->name, new_var, body);
+        id_value = op->name;
     }
-    body.accept(this);
+    ScopedBinding<string> bind(bound_ids, op->name, id_value);
+    op->body.accept(this);
 }
 
 // Halide asserts have different semantics to C asserts.  They're
@@ -2350,7 +2366,10 @@ void CodeGen_C::visit(const For *op) {
            << "++)\n";
 
     open_scope();
-    op->body.accept(this);
+    {
+        ScopedBinding<string> bind(bound_ids, op->name, op->name);
+        op->body.accept(this);
+    }
     close_scope("for " + print_name(op->name));
 }
 

@@ -708,6 +708,61 @@ void check_vectors() {
     check(ramp(x * 16 + 14, 1, 4) / broadcast(16, 4),
           ramp(x * 16 + 14, 1, 4) / broadcast(16, 4));
 
+    // The same holds when the base's alignment is only known from its
+    // ExprInfo, e.g. for a sum of products, or for a variable with known
+    // alignment.
+    check(ramp(x * 32 + y * 16, 1, 4) / broadcast(64, 4),
+          broadcast((x * 32 + y * 16) / 64, 4));
+    check(ramp(x * 32 + y * 16, 2, 8) / broadcast(64, 8),
+          broadcast((x * 32 + y * 16) / 64, 8));
+    check(ramp(x * 32 + y * 16 + 3, -1, 4) / broadcast(64, 4),
+          broadcast((x * 32 + y * 16 + 3) / 64, 4));
+    check(ramp(x * 32 + y * 16, 1, 4) / broadcast(-64, 4),
+          broadcast((x * 32 + y * 16) / -64, 4));
+    check(ramp(x * 64 + (y % 2) * 16 + ((y % 4) / 2) * 32, 1, 4) / broadcast(128, 4),
+          broadcast((((y % 4) / 2) * 32 + (x * 64 + (y % 2) * 16)) / 128, 4));
+    {
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(16, 12));
+        check(ramp(x, 1, 4) / broadcast(16, 4), broadcast(x / 16, 4), alignment);
+        check(ramp(x, 1, 5) / broadcast(16, 5), ramp(x, 1, 5) / broadcast(16, 5), alignment);
+    }
+    // ... but not when some lane crosses into a neighboring multiple.
+    check(ramp(x * 32 + y * 16 + 1, -1, 4) / broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 1, -1, 4) / broadcast(64, 4));
+    check(ramp(x * 32 + y * 16 + 13, 1, 4) / broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 13, 1, 4) / broadcast(64, 4));
+
+    // And the analogous Mod cases (without crossing a multiple vs crossing).
+    check(ramp(x * 32 + y * 16, 1, 4) % broadcast(64, 4),
+          ramp((x * 32 + y * 16) % 64, 1, 4));
+    check(ramp(x * 32 + y * 16 + 3, -1, 4) % broadcast(64, 4),
+          ramp((x * 32 + y * 16 + 3) % 64, -1, 4));
+    check(ramp(x * 32 + y * 16, 1, 4) % broadcast(-64, 4),
+          ramp((x * 32 + y * 16) % -64, 1, 4));
+    {
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(16, 12));
+        check(ramp(x, 1, 4) % broadcast(16, 4), ramp(12, 1, 4), alignment);
+        check(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), alignment);
+    }
+    {
+        Scope<Interval> bounds;
+        bounds.push("x", Interval(16, 28));
+        check_in_bounds(ramp(x, 1, 4) % broadcast(16, 4), ramp(x % 16, 1, 4), bounds);
+        check_in_bounds(ramp(x, 1, 5) % broadcast(16, 5), ramp(x, 1, 5) % broadcast(16, 5), bounds);
+        check_in_bounds(ramp(x + 1, 1, 3) % broadcast(16, 3), ramp((x + 1) % 16, 1, 3), bounds);
+        check_in_bounds(ramp(x + 1, 1, 4) % broadcast(16, 4), ramp(x + 1, 1, 4) % broadcast(16, 4), bounds);
+        bounds.push("y", Interval(16, 19));
+        check_in_bounds(ramp(y * 4 + 2, 1, 4) % broadcast(32, 4), ramp((y * 4 + 2) % 32, 1, 4), bounds);
+        check_in_bounds(ramp(y * 4 + 2, 1, 18) % broadcast(32, 18), ramp((y * 4 + 2) % 32, 1, 18), bounds);
+        check_in_bounds(ramp(y * 4 + 2, 1, 19) % broadcast(32, 19), ramp(y * 4 + 2, 1, 19) % broadcast(32, 19), bounds);
+    }
+    check(ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 1, -1, 4) % broadcast(64, 4));
+    check(ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4),
+          ramp(x * 32 + y * 16 + 13, 1, 4) % broadcast(64, 4));
+
     // Any linear combination of simple ramps and broadcasts should
     // reduce to a single ramp or broadcast.
     std::mt19937 rng(0);
@@ -1233,6 +1288,34 @@ void check_bounds() {
     // The condition c0 == c1 + c2 is necessary; these must not fire.
     check(min(max(x, 3), max(y, -1) + 5), min(max(x, 3), max(y, -1) + 5));
     check(max(min(x, 3), min(y, -1) + 5), max(min(x, 3), min(y, -1) + 5));
+
+    // A min or max with one side of a select that is offset from the other
+    // operand is known on that side.
+    check(min(x, select(y < z, x + -2, w)), select(y < z, x + -2, min(w, x)));
+    check(min(x, select(y < z, x + 2, w)), select(y < z, x, min(w, x)));
+    check(max(x, select(y < z, x + -2, w)), select(y < z, x, max(w, x)));
+    check(max(x, select(y < z, x + 2, w)), select(y < z, x + 2, max(w, x)));
+
+    // Nested mins and maxes where one term is an offset of another
+    check(min(min(x + -2, y), x), min(x + -2, y));
+    check(min(min(x + 2, y), x), min(x, y));
+    check(max(max(x + 2, y), x), max(x + 2, y));
+    check(max(max(x + -2, y), x), max(x, y));
+
+    // A min of two maxes, one of which is never greater than the other
+    check(min(max(x + -2, y), max(x, y) + 1), max(x + -2, y));
+    check(min(max(x + -4, y), max(x + -2, y) + 1), max(x + -4, y));
+    check(min(max(x + 2, y), max(x, y) + -1), max(x, y) + -1);
+    check(max(min(x + 2, y), min(x, y) + -1), min(x + 2, y));
+    check(max(min(x + 4, y), min(x + 2, y) + -1), min(x + 4, y));
+    check(max(min(x + -2, y), min(x, y) + 1), min(x, y) + 1);
+    // Neither max dominates; these must not fire.
+    check(min(max(x + 2, y), max(x, y) + 1), min(max(x + 2, y), max(x, y) + 1));
+    check(max(min(x + -2, y), min(x, y) + -1), max(min(x + -2, y), min(x, y) + -1));
+
+    // A comparison against a select whose sides give the same answer
+    check(select(w < z, y, min(y, x)) < x + -2, y < x + -2);
+    check(x + 2 < select(w < z, y, max(y, x)), x < y + -2);
     check(max(x + 1, y) - max(x, y - 1), 1);
     check(min(x + 1, y) - min(y - 1, x), 1);
     check(max(x + 1, y) - max(y - 1, x), 1);
@@ -2552,6 +2635,18 @@ void check_unreachable() {
           Evaluate::make(unreachable()));
     check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None, Evaluate::make(unreachable())),
           Evaluate::make(0));
+
+    // Facts that contradict the bounds of a sum or difference make it
+    // unreachable. The facts about the pair have to come first, or the
+    // comparison itself would already fold to false.
+    Var z("z");
+    check_with_assumptions(max(z - x, y) / 2, unreachable(), {z <= x, 0 <= z, x <= -1});
+    check_with_assumptions(max(x + z * 5, y) / 2, unreachable(), {x > z * -5, x <= -1, z <= 0});
+
+    // An unreachable value in a require only means the requirement fails.
+    Expr r = Call::make(Int(32), Call::require, {0 < x, unreachable(), Expr("msg")}, Call::PureIntrinsic);
+    check(Block::make(not_no_op(r), not_no_op(y)),
+          Block::make(not_no_op(r), not_no_op(y)));
 }
 
 void check_facts() {
@@ -2781,6 +2876,69 @@ void check_facts() {
     check_with_assumptions(x * 64 + 4 <= y, x * 64 + 4 <= y, {x * 64 - 60 <= y, y % 64 == 3});
 }
 
+void check_not_folded(const Expr &e, const Scope<Interval> &bi = Scope<Interval>()) {
+    Expr simpler = simplify(e, bi);
+    if (is_const(simpler)) {
+        std::cerr
+            << "\nSimplification failure:\n"
+            << "Input: " << e << "\n"
+            << "Output: " << simpler << "\n"
+            << "Expected a non-constant output\n";
+        abort();
+    }
+}
+
+void check_expr_info() {
+    Expr x = Var("x"), y = Var("y"), z = Var("z");
+
+    // Float rounding doesn't preserve integer alignment. These are equal
+    // for x = 2, z = 0.
+    {
+        Scope<Interval> bi;
+        bi.push("x", Interval(0, 3));
+        bi.push("z", Interval(0, 1));
+        check_not_folded(cast<float>(x * 3 + ((1 << 24) - 1)) == cast<float>(z * 6 + ((1 << 24) + 4)), bi);
+    }
+
+    // Float addition rounds. This is true for x = y = 0.
+    {
+        Scope<Interval> bi;
+        bi.push("x", Interval(0, 1));
+        bi.push("y", Interval(0, 1));
+        check_not_folded(cast<int>(cast<float>(x * 2 + (1 << 24)) + cast<float>(y * 2 + 1)) == (1 << 24), bi);
+    }
+
+    Expr x64 = Variable::make(Int(64), "x64");
+    Expr y64 = Variable::make(Int(64), "y64");
+    Expr int64_min = make_const(Int(64), INT64_MIN);
+
+    // Dividing a negative number by INT64_MIN gives one.
+    {
+        Scope<Interval> bi;
+        bi.push("x64", Interval(make_const(Int(64), -5), make_const(Int(64), -1)));
+        check_in_bounds(x64 / int64_min, make_const(Int(64), 1), bi);
+        check(make_const(Int(64), -1) / int64_min, make_const(Int(64), 1));
+    }
+
+    // INT64_MIN + 1 divided by -1 is INT64_MAX.
+    {
+        Scope<Interval> bi;
+        bi.push("x64", Interval(int64_min, make_const(Int(64), -((int64_t)1 << 62))));
+        bi.push("y64", Interval(make_const(Int(64), -2), make_const(Int(64), -1)));
+        check_not_folded(x64 / y64 <= make_const(Int(64), (int64_t)1 << 62), bi);
+    }
+
+    // u is zero or 2^43, so u * s isn't necessarily a multiple of three
+    // when the multiplication wraps.
+    {
+        Expr u = cast<uint64_t>(x64 & int64_min) / make_const(UInt(64), 1 << 20);
+        Expr s = select(x > 0,
+                        cast<uint64_t>(cast<uint32_t>(y)) * make_const(UInt(64), 3),
+                        cast<uint64_t>(cast<uint32_t>(z)) * make_const(UInt(64), 6));
+        check_not_folded((u * s) % make_const(UInt(64), 3));
+    }
+}
+
 int main(int argc, char **argv) {
     check_invariant();
     check_casts();
@@ -2794,6 +2952,7 @@ int main(int argc, char **argv) {
     check_lets();
     check_unreachable();
     check_facts();
+    check_expr_info();
 
     // Miscellaneous cases that don't fit into one of the categories above.
     Expr x = Var("x"), y = Var("y");
@@ -3014,6 +3173,54 @@ int main(int argc, char **argv) {
     {
         Stmt body = AssertStmt::make(x >= 0, y);
         check(For::make("t", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None, body),
+              Evaluate::make(0));
+    }
+
+    {
+        Expr sema = Variable::make(type_of<halide_semaphore_t *>(), "sema");
+        Expr sema2 = Variable::make(type_of<halide_semaphore_t *>(), "sema2");
+        Expr i = Variable::make(Int(32), "i");
+        Expr impure = Call::make(Int(32), "impure_fn", {}, Call::Extern);
+
+        // Iterated no-op acquire with loop-invariant semaphore and count simplifies.
+        check(For::make("i", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, 2, Evaluate::make(0))),
+              Acquire::make(sema, 8, Evaluate::make(0)));
+
+        // When loop extent is not statically non-negative, guard against negative counts.
+        check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, 2, Evaluate::make(0))),
+              IfThenElse::make(0 <= x, Acquire::make(sema, x * 2 + 2, Evaluate::make(0))));
+
+        // Must not drop the loop when the acquire count or semaphore depends on the loop var.
+        Stmt loop_var_count = For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                        Acquire::make(sema, i + 1, Evaluate::make(0)));
+        check(loop_var_count, loop_var_count);
+
+        Stmt loop_var_count_2 = For::make("i", 0, 1, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                          Acquire::make(sema, i + 1, Evaluate::make(0)));
+        check(loop_var_count_2, loop_var_count_2);
+
+        Stmt loop_var_sema = For::make("i", 0, 1, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                       Acquire::make(select(i == 0, sema, sema2), 1, Evaluate::make(0)));
+        check(loop_var_sema, loop_var_sema);
+
+        // Single-iteration loops still collapse via LetStmt even if count uses the loop var.
+        check(For::make("i", 0, 0, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, i + 1, Evaluate::make(0))),
+              Acquire::make(sema, 1, Evaluate::make(0)));
+
+        // Must not collapse when count is impure.
+        Stmt impure_count = For::make("i", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                      Acquire::make(sema, impure, Evaluate::make(0)));
+        check(impure_count, impure_count);
+
+        // Pure no-op bodies referencing the loop var must not leak the loop var.
+        check(For::make("i", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, 2, Evaluate::make(i))),
+              Acquire::make(sema, 8, Evaluate::make(0)));
+        check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Evaluate::make(i)),
               Evaluate::make(0));
     }
 

@@ -169,6 +169,78 @@ def test_target():
         hl.target_feature_for_device_api(hl.DeviceAPI.OpenCL) == hl.TargetFeature.OpenCL
     )
 
+    def assert_invalid_target(s, expected_msg):
+        try:
+            hl.Target(s)
+        except hl.HalideError as e:
+            assert expected_msg in str(e)
+        else:
+            assert False, f"Did not see expected HalideError for {s}!"
+
+    # ARM64e feature round-tripping and validation
+    t_arm64e = hl.Target(
+        hl.TargetOS.IOS, hl.TargetArch.ARM, 64, [hl.TargetFeature.ARM64e]
+    )
+    assert t_arm64e.has_feature(hl.TargetFeature.ARM64e)
+    assert t_arm64e.to_string() == "arm-64-ios-arm64e"
+    assert hl.Target.validate_target_string("arm-64-ios-arm64e")
+    assert hl.Target.validate_target_string("arm-64-macos-arm64e")
+    assert_invalid_target(
+        "arm-64-linux-arm64e",
+        "Target feature arm64e requires 64-bit ARM on iOS or macOS.",
+    )
+    assert_invalid_target(
+        "x86-64-macos-arm64e",
+        "Target feature arm64e is incompatible with the Target's architecture.",
+    )
+    assert_invalid_target(
+        "arm-64-ios-arm64e-simulator",
+        "Target feature arm64e cannot be combined with simulator.",
+    )
+
+    t_arm64e_x1 = hl.Target(
+        hl.TargetOS.IOS, hl.TargetArch.ARM, 64, [hl.TargetFeature.ARM64eX1]
+    )
+    assert t_arm64e_x1.has_feature(hl.TargetFeature.ARM64eX1)
+    assert t_arm64e_x1.to_string() == "arm-64-ios-arm64e_x1"
+    assert hl.Target.validate_target_string("arm-64-ios-arm64e_x1")
+    assert hl.Target.validate_target_string("arm-64-macos-arm64e_x1")
+    assert_invalid_target(
+        "arm-64-linux-arm64e_x1",
+        "Target feature arm64e_x1 requires 64-bit ARM on iOS or macOS.",
+    )
+    assert_invalid_target(
+        "x86-64-macos-arm64e_x1",
+        "Target feature arm64e_x1 is incompatible with the Target's architecture.",
+    )
+    assert_invalid_target(
+        "arm-64-ios-arm64e_x1-simulator",
+        "Target feature arm64e_x1 cannot be combined with simulator.",
+    )
+
+    # TargetOSVersion and min_os_version
+    v_empty = hl.TargetOSVersion()
+    assert v_empty.empty() and not bool(v_empty) and str(v_empty) == ""
+
+    v14 = hl.TargetOSVersion(14)
+    v15_2_1 = hl.TargetOSVersion(15, 2, 1)
+    assert not v14.empty() and bool(v14)
+    assert v14 == hl.TargetOSVersion(14, 0, 0)
+    assert v14 < v15_2_1 and v15_2_1 > v14
+    assert (v14.major_version, v14.minor_version, v14.patch_version) == (14, 0, 0)
+    assert str(v14) == "14.0" and str(v15_2_1) == "15.2.1"
+
+    t_min_os = hl.Target("arm-64-ios14")
+    assert t_min_os.min_os_version == v14
+    assert t_min_os.to_string() == "arm-64-ios14.0"
+    assert hl.Target("arm-64-macos").with_min_os_version(
+        hl.TargetOSVersion(13, 5)
+    ) == hl.Target("arm-64-macos13.5")
+    assert_invalid_target(
+        "arm-64-linux15.0",
+        "Target min_os_version is only supported on iOS and macOS.",
+    )
+
     # with_feature with non-convertible lists
     try:
         t1 = hl.Target(hl.TargetOS.Linux, hl.TargetArch.X86, 32, ["this is a string"])

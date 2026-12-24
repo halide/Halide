@@ -117,8 +117,11 @@ ConstantInterval ConstantInterval::make_union(const ConstantInterval &a, const C
     return result;
 }
 
-ConstantInterval ConstantInterval::make_intersection(const ConstantInterval &a,
-                                                     const ConstantInterval &b) {
+namespace {
+
+// The intersection of two intervals, which is empty (min > max) if they don't
+// overlap.
+ConstantInterval intersection_or_empty(const ConstantInterval &a, const ConstantInterval &b) {
     ConstantInterval result;
     if (a.min_defined) {
         if (b.min_defined) {
@@ -142,12 +145,29 @@ ConstantInterval ConstantInterval::make_intersection(const ConstantInterval &a,
         result.max_defined = b.max_defined;
         result.max = b.max;
     }
+    return result;
+}
+
+}  // namespace
+
+ConstantInterval ConstantInterval::make_intersection(const ConstantInterval &a,
+                                                     const ConstantInterval &b) {
+    ConstantInterval result = intersection_or_empty(a, b);
     // Our class invariant is that whenever they're both defined, min <=
     // max. Intersection is the only method that could break that, and it
     // happens when the intersected intervals do not overlap.
     internal_assert(!result.is_bounded() || result.min <= result.max)
         << "Empty ConstantInterval constructed in make_intersection";
     return result;
+}
+
+bool ConstantInterval::intersect_if_nonempty(const ConstantInterval &other) {
+    ConstantInterval result = intersection_or_empty(*this, other);
+    if (result.is_bounded() && result.min > result.max) {
+        return false;
+    }
+    *this = result;
+    return true;
 }
 
 ConstantInterval covering_constant_interval(const Interval &in) {
@@ -292,8 +312,14 @@ ConstantInterval operator/(const ConstantInterval &a, const ConstantInterval &b)
 
     result.min = INT64_MAX;
     result.max = INT64_MIN;
+    bool max_overflows = false;
 
     auto consider_case = [&](int64_t a, int64_t b) {
+        if (a == INT64_MIN && b == -1) {
+            // The quotient is 2^63, which isn't representable
+            max_overflows = true;
+            return;
+        }
         int64_t v = div_imp(a, b);
         result.min = std::min(result.min, v);
         result.max = std::max(result.max, v);
@@ -331,7 +357,8 @@ ConstantInterval operator/(const ConstantInterval &a, const ConstantInterval &b)
     result.min_defined = ((a.min_defined && b_positive) ||
                           (a.max_defined && b_negative));
     result.max_defined = ((a.max_defined && b_positive) ||
-                          (a.min_defined && b_negative));
+                          (a.min_defined && b_negative)) &&
+                         !max_overflows;
 
     // That's as far as we can get knowing the sign of the
     // denominator. For bounded numerators, we additionally know

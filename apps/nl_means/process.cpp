@@ -12,9 +12,9 @@ using namespace Halide::Runtime;
 using namespace Halide::Tools;
 
 int main(int argc, char **argv) {
-    if (argc < 7) {
-        printf("Usage: ./process input.png patch_size search_area sigma timing_iterations output.png\n"
-               "e.g.: ./process input.png 7 7 0.12 10 output.png\n");
+    if (argc < 6) {
+        printf("Usage: ./process input.png patch_size search_area sigma output.png\n"
+               "e.g.: ./process input.png 7 7 0.12 output.png\n");
         return 0;
     }
 
@@ -23,7 +23,6 @@ int main(int argc, char **argv) {
     int search_area = atoi(argv[3]);
     float sigma = atof(argv[4]);
     Buffer<float, 3> output(input.width(), input.height(), 3);
-    int timing_iterations = atoi(argv[5]);
 
     nl_means(input, patch_size, search_area, sigma, output);
 
@@ -33,20 +32,20 @@ int main(int argc, char **argv) {
            input.width(), input.height(), patch_size, search_area, sigma);
 
     // Manually-tuned version
-    double min_t_manual = benchmark(timing_iterations, 1, [&]() {
+    double min_t_manual = benchmark([&]() {
         nl_means(input, patch_size, search_area, sigma, output);
         output.device_sync();
     });
     printf("Manually-tuned time: %gms\n", min_t_manual * 1e3);
 
     // Auto-scheduled version
-    double min_t_auto = benchmark(timing_iterations, 1, [&]() {
+    double min_t_auto = benchmark([&]() {
         nl_means_auto_schedule(input, patch_size, search_area, sigma, output);
         output.device_sync();
     });
     printf("Auto-scheduled time: %gms\n", min_t_auto * 1e3);
 
-    convert_and_save_image(output, argv[6]);
+    convert_and_save_image(output, argv[5]);
 
     printf("Success!\n");
     return 0;

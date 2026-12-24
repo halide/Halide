@@ -114,7 +114,6 @@ DECLARE_CPP_INITMOD(alignment_128)
 DECLARE_CPP_INITMOD(alignment_32)
 DECLARE_CPP_INITMOD(alignment_64)
 DECLARE_CPP_INITMOD(allocation_cache)
-DECLARE_CPP_INITMOD(android_clock)
 DECLARE_CPP_INITMOD(android_host_cpu_count)
 DECLARE_CPP_INITMOD(android_io)
 DECLARE_CPP_INITMOD(cache)
@@ -129,7 +128,9 @@ DECLARE_CPP_INITMOD(float16_t)
 DECLARE_CPP_INITMOD(fopen)
 DECLARE_CPP_INITMOD(fopen_lfs)
 DECLARE_CPP_INITMOD(force_include_types)
+DECLARE_CPP_INITMOD(freebsd_clock)
 DECLARE_CPP_INITMOD(freebsd_host_cpu_count)
+DECLARE_CPP_INITMOD(freebsd_i386_clock)
 DECLARE_CPP_INITMOD(freebsd_thread_id)
 DECLARE_CPP_INITMOD(fuchsia_clock)
 DECLARE_CPP_INITMOD(fuchsia_host_cpu_count)
@@ -161,7 +162,6 @@ DECLARE_CPP_INITMOD(osx_thread_id)
 DECLARE_CPP_INITMOD(osx_yield)
 DECLARE_CPP_INITMOD(posix_aligned_alloc)
 DECLARE_CPP_INITMOD(posix_allocator)
-DECLARE_CPP_INITMOD(posix_clock)
 DECLARE_CPP_INITMOD(posix_error_handler)
 DECLARE_CPP_INITMOD(posix_get_symbol)
 DECLARE_CPP_INITMOD(posix_io)
@@ -180,13 +180,11 @@ DECLARE_CPP_INITMOD(qurt_threads)
 DECLARE_CPP_INITMOD(qurt_threads_tsan)
 DECLARE_CPP_INITMOD(qurt_yield)
 DECLARE_CPP_INITMOD(runtime_api)
+DECLARE_CPP_INITMOD(spin_pause)
 DECLARE_CPP_INITMOD(timer_profiler)
 DECLARE_CPP_INITMOD(to_string)
 DECLARE_CPP_INITMOD(trace_helper)
 DECLARE_CPP_INITMOD(tracing)
-// DECLARE_CPP_INITMOD(webgpu)  // TODO(https://github.com/halide/Halide/issues/7248)
-DECLARE_CPP_INITMOD(webgpu_dawn)
-DECLARE_CPP_INITMOD(webgpu_emscripten)
 DECLARE_CPP_INITMOD(windows_clock)
 DECLARE_CPP_INITMOD(windows_cuda)
 DECLARE_CPP_INITMOD(windows_get_symbol)
@@ -235,10 +233,12 @@ DECLARE_NO_INITMOD(arm_no_neon)
 
 #if defined(WITH_ARM) || defined(WITH_AARCH64)
 DECLARE_CPP_INITMOD(arm_cpu_features)
+DECLARE_CPP_INITMOD(arm_spin_pause)
 DECLARE_CPP_INITMOD(linux_arm_cpu_features)
 DECLARE_CPP_INITMOD(osx_arm_cpu_features)
 #else
 DECLARE_NO_INITMOD(arm_cpu_features)
+DECLARE_NO_INITMOD(arm_spin_pause)
 DECLARE_NO_INITMOD(linux_arm_cpu_features)
 DECLARE_NO_INITMOD(osx_arm_cpu_features)
 #endif  // WITH_ARM || WITH_AARCH64
@@ -291,6 +291,29 @@ DECLARE_NO_INITMOD(vulkan)
 DECLARE_NO_INITMOD(windows_vulkan)
 #endif  // WITH_VULKAN
 
+#ifdef WITH_WEBGPU
+// TODO(https://github.com/halide/Halide/issues/7248)
+#ifdef WITH_X86
+DECLARE_CPP_INITMOD(webgpu_dawn_x86)
+#else
+DECLARE_NO_INITMOD(webgpu_dawn_x86)
+#endif
+#ifdef WITH_ARM
+DECLARE_CPP_INITMOD(webgpu_dawn_arm)
+#else
+DECLARE_NO_INITMOD(webgpu_dawn_arm)
+#endif
+#ifdef WITH_WEBASSEMBLY
+DECLARE_CPP_INITMOD(webgpu_emscripten)
+#else
+DECLARE_NO_INITMOD(webgpu_emscripten)
+#endif
+#else
+DECLARE_NO_INITMOD(webgpu_dawn_x86)
+DECLARE_NO_INITMOD(webgpu_dawn_arm)
+DECLARE_NO_INITMOD(webgpu_emscripten)
+#endif  // WITH_WEBGPU
+
 #ifdef WITH_X86
 // keep-sorted start by_regex=["INITMOD\\(.+"]
 DECLARE_CPP_INITMOD(linux_x86_cpu_features)
@@ -300,6 +323,7 @@ DECLARE_LL_INITMOD(x86_avx)
 DECLARE_LL_INITMOD(x86_avx2)
 DECLARE_LL_INITMOD(x86_avx512)
 DECLARE_CPP_INITMOD(x86_cpu_features)
+DECLARE_CPP_INITMOD(x86_spin_pause)
 DECLARE_LL_INITMOD(x86_sse41)
 // keep-sorted end
 #else
@@ -311,6 +335,7 @@ DECLARE_NO_INITMOD(x86_avx)
 DECLARE_NO_INITMOD(x86_avx2)
 DECLARE_NO_INITMOD(x86_avx512)
 DECLARE_NO_INITMOD(x86_cpu_features)
+DECLARE_NO_INITMOD(x86_spin_pause)
 DECLARE_NO_INITMOD(x86_sse41)
 // keep-sorted end
 #endif  // WITH_X86
@@ -332,10 +357,12 @@ DECLARE_NO_INITMOD(hexagon_cpu_features)
 #endif  // WITH_HEXAGON
 
 #ifdef WITH_WEBASSEMBLY
+DECLARE_CPP_INITMOD(wasm_clock)
 DECLARE_CPP_INITMOD(wasm_cpu_features)
 DECLARE_LL_INITMOD(wasm_math)
 DECLARE_CPP_INITMOD(wasm_thread_id)
 #else
+DECLARE_NO_INITMOD(wasm_clock)
 DECLARE_NO_INITMOD(wasm_cpu_features)
 DECLARE_NO_INITMOD(wasm_math)
 DECLARE_NO_INITMOD(wasm_thread_id)
@@ -431,33 +458,50 @@ llvm::DataLayout get_data_layout_for_target(Target target) {
 
 }  // namespace
 
-namespace Internal {
-
 namespace {
 
-std::optional<llvm::VersionTuple> get_os_version_constraint(const llvm::Triple &triple) {
+struct OSVersionResolution {
+    std::optional<llvm::VersionTuple> version;
+    std::optional<llvm::VersionTuple> clamped_from;
+};
+
+OSVersionResolution resolve_os_version_constraint(const Target &target, const llvm::Triple &triple) {
+    const Target::OSVersion requested_os = Internal::resolve_requested_min_os_version(target);
+
     if (!triple.isOSBinFormatMachO()) {
-        return std::nullopt;
+        return {};
     }
 
-    // These version constraints track the minimum deployment targets
-    // supported by the latest Xcode version, which is currently 26.2.
-    // See the table here: https://developer.apple.com/support/xcode/
-    if (triple.isMacOSX() && triple.isX86()) {
-        return llvm::VersionTuple(11, 0, 0);
+    const llvm::VersionTuple min_supported = triple.getMinimumSupportedOSVersion();
+
+    if (!requested_os.empty()) {
+        const llvm::VersionTuple requested(requested_os.major_version,
+                                           requested_os.minor_version,
+                                           requested_os.patch_version);
+        if (!min_supported.empty() && requested < min_supported) {
+            return {min_supported, requested};
+        }
+        return {requested, std::nullopt};
     }
 
-    if (triple.isiOS()) {
-        return llvm::VersionTuple(15, 0, 0);
+    const Target::OSVersion default_ver = Internal::default_min_os_version(target.os);
+    if (!default_ver.empty()) {
+        const llvm::VersionTuple default_tuple(default_ver.major_version,
+                                               default_ver.minor_version,
+                                               default_ver.patch_version);
+        if (!min_supported.empty() && default_tuple < min_supported) {
+            return {min_supported, std::nullopt};
+        }
+        return {default_tuple, std::nullopt};
     }
 
-    llvm::VersionTuple t = triple.getMinimumSupportedOSVersion();
-    return t.empty() ? std::nullopt : std::make_optional(t);
+    if (!min_supported.empty()) {
+        return {min_supported, std::nullopt};
+    }
+    return {};
 }
 
-}  // namespace
-
-llvm::Triple get_triple_for_target(const Target &target) {
+llvm::Triple build_base_triple(const Target &target) {
     llvm::Triple triple;
 
     if (target.arch == Target::X86) {
@@ -504,7 +548,19 @@ llvm::Triple get_triple_for_target(const Target &target) {
         } else {
             user_assert(target.bits == 64) << "Target bits must be 32 or 64\n";
 #ifdef WITH_AARCH64
-            triple.setArch(llvm::Triple::aarch64);
+            if (target.has_feature(Target::ARM64e) || target.has_feature(Target::ARM64eX1)) {
+                // TODO: Use AArch64SubArch_arm64e_x1 for ARM64eX1 once minimum
+                // supported LLVM has full AArch64SubArch_arm64e_x1 codegen/MC
+                // support. AArch64SubArch_arm64e_x1 does not exist in LLVM 22,
+                // and in LLVM 23-24 Triple::isArm64e() returns false for it
+                // (disabling Darwin arm64e PAC ABI lowering) while
+                // MachObjectWriter::writeHeader() omits the versioned ptrauth
+                // ABI bit. Until then, compile_llvm_module_to_object() stamps
+                // the versioned arm64e.x1 Mach-O cpusubtype (0x8000000c).
+                triple.setArch(llvm::Triple::aarch64, llvm::Triple::AArch64SubArch_arm64e);
+            } else {
+                triple.setArch(llvm::Triple::aarch64);
+            }
 #else
             user_error << "AArch64 llvm target not enabled in this build of Halide\n";
 #endif
@@ -539,7 +595,9 @@ llvm::Triple get_triple_for_target(const Target &target) {
         } else if (target.os == Target::MacOS) {
             triple.setVendor(llvm::Triple::Apple);
             triple.setOS(llvm::Triple::MacOSX);
-            triple.setArchName("arm64");
+            if (!target.has_feature(Target::ARM64e) && !target.has_feature(Target::ARM64eX1)) {
+                triple.setArchName("arm64");
+            }
         } else if (target.os == Target::NoOS) {
             // For bare-metal environments
 
@@ -604,10 +662,37 @@ llvm::Triple get_triple_for_target(const Target &target) {
         triple.setEnvironment(llvm::Triple::Simulator);
     }
 
+    return triple;
+}
+
+llvm::Triple get_triple_for_module(const Target &target) {
+    llvm::Triple triple = build_base_triple(target);
+    const OSVersionResolution res = resolve_os_version_constraint(target, triple);
+    if (res.clamped_from) {
+        user_warning << "Requested minimum OS version " << res.clamped_from->getAsString()
+                     << " for target " << target.to_string()
+                     << " is lower than the minimum supported by this architecture ("
+                     << res.version->getAsString() << "); clamping to "
+                     << res.version->getAsString() << ".\n";
+    }
+    if (res.version) {
+        // llvm::Triple determines the version by parsing the OSName.
+        triple.setOSName((triple.getOSName() + res.version->getAsString()).str());
+    }
+    return triple;
+}
+
+}  // namespace
+
+namespace Internal {
+
+llvm::Triple get_triple_for_target(const Target &target) {
+    llvm::Triple triple = build_base_triple(target);
+
     // Setting a minimum OS version here enables LLVM to include platform
     // metadata in the MachO object file. Without this, Xcode 15's ld
     // issues warnings about missing the "platform load command".
-    if (auto version = get_os_version_constraint(triple)) {
+    if (auto version = resolve_os_version_constraint(target, triple).version) {
         // llvm::Triple determines the version by parsing the OSName.
         triple.setOSName((triple.getOSName() + version->getAsString()).str());
     }
@@ -636,7 +721,7 @@ void convert_weak_to_linkonce(llvm::GlobalValue &gv) {
 void link_modules(std::vector<std::unique_ptr<llvm::Module>> &modules, Target t,
                   bool allow_stripping_all_weak_functions = false) {
     llvm::DataLayout data_layout = get_data_layout_for_target(t);
-    llvm::Triple triple = Internal::get_triple_for_target(t);
+    llvm::Triple triple = get_triple_for_module(t);
 
     // Set the layout and triple on the modules before linking, so
     // llvm doesn't complain while combining them.
@@ -1011,11 +1096,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_posix_allocator(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_print(c, bits_64, debug));
-                if (t.arch == Target::X86) {
-                    modules.push_back(get_initmod_linux_clock(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_clock(c, bits_64, debug));
-                }
+                modules.push_back(get_initmod_linux_clock(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_io(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));
@@ -1026,7 +1107,11 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 modules.push_back(get_initmod_posix_allocator(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_print(c, bits_64, debug));
-                modules.push_back(get_initmod_posix_clock(c, bits_64, debug));
+                if (t.arch == Target::X86 && !bits_64) {
+                    modules.push_back(get_initmod_freebsd_i386_clock(c, bits_64, debug));
+                } else {
+                    modules.push_back(get_initmod_freebsd_clock(c, bits_64, debug));
+                }
                 modules.push_back(get_initmod_posix_io(c, bits_64, debug));
                 modules.push_back(get_initmod_freebsd_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));
@@ -1036,7 +1121,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 add_allocator();
                 modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_print(c, bits_64, debug));
-                modules.push_back(get_initmod_posix_clock(c, bits_64, debug));
+                modules.push_back(get_initmod_wasm_clock(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_io(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));
@@ -1062,11 +1147,7 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 add_allocator();
                 modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_print(c, bits_64, debug));
-                if (t.arch == Target::ARM || t.arch == Target::RISCV) {
-                    modules.push_back(get_initmod_android_clock(c, bits_64, debug));
-                } else {
-                    modules.push_back(get_initmod_posix_clock(c, bits_64, debug));
-                }
+                modules.push_back(get_initmod_linux_clock(c, bits_64, debug));
                 modules.push_back(get_initmod_android_io(c, bits_64, debug));
                 modules.push_back(get_initmod_android_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_linux_yield(c, bits_64, debug));  // TODO: verify
@@ -1090,11 +1171,12 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 add_allocator();
                 modules.push_back(get_initmod_posix_error_handler(c, bits_64, debug));
                 modules.push_back(get_initmod_posix_print(c, bits_64, debug));
-                modules.push_back(get_initmod_posix_clock(c, bits_64, debug));
+                modules.push_back(get_initmod_osx_clock(c, bits_64, debug));
                 modules.push_back(get_initmod_ios_io(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_host_cpu_count(c, bits_64, debug));
                 modules.push_back(get_initmod_osx_yield(c, bits_64, debug));
                 add_darwin_posix_threads();
+                modules.push_back(get_initmod_osx_get_symbol(c, bits_64, debug));
             } else if (t.os == Target::QuRT) {
                 modules.push_back(get_initmod_posix_aligned_alloc(c, bits_64, debug));
                 modules.push_back(get_initmod_qurt_allocator(c, bits_64, debug));
@@ -1155,6 +1237,13 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
         if (module_type != ModuleJITInlined && module_type != ModuleAOTNoRuntime) {
             // These modules are always used and shared
             modules.push_back(get_initmod_gpu_device_selection(c, bits_64, debug));
+            if (t.arch == Target::X86) {
+                modules.push_back(get_initmod_x86_spin_pause(c, bits_64, debug));
+            } else if (t.arch == Target::ARM) {
+                modules.push_back(get_initmod_arm_spin_pause(c, bits_64, debug));
+            } else {
+                modules.push_back(get_initmod_spin_pause(c, bits_64, debug));
+            }
             if (t.arch != Target::Hexagon) {
                 // These modules don't behave correctly on a real
                 // Hexagon device (they do work in the simulator
@@ -1394,7 +1483,14 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
                 if (t.os == Target::WebAssemblyRuntime) {
                     modules.push_back(get_initmod_webgpu_emscripten(c, bits_64, debug));
                 } else {
-                    modules.push_back(get_initmod_webgpu_dawn(c, bits_64, debug));
+                    user_assert(bits_64) << "Native WebGPU target only available on 64-bit targets for now.\n";
+                    if (t.arch == Target::X86) {
+                        modules.push_back(get_initmod_webgpu_dawn_x86(c, bits_64, debug));
+                    } else if (t.arch == Target::ARM) {
+                        modules.push_back(get_initmod_webgpu_dawn_arm(c, bits_64, debug));
+                    } else {
+                        user_error << "WebGPU can only be used on X86 or ARM architectures.\n";
+                    }
                 }
             }
         }

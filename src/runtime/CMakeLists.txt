@@ -7,10 +7,10 @@ set(RUNTIME_CPP
     alignment_32
     alignment_64
     allocation_cache
-    android_clock
     android_host_cpu_count
     android_io
     arm_cpu_features
+    arm_spin_pause
     cache
     can_use_target
     cuda
@@ -23,7 +23,9 @@ set(RUNTIME_CPP
     fopen
     fopen_lfs
     force_include_types
+    freebsd_clock
     freebsd_host_cpu_count
+    freebsd_i386_clock
     freebsd_thread_id
     fuchsia_clock
     fuchsia_host_cpu_count
@@ -62,7 +64,6 @@ set(RUNTIME_CPP
     osx_yield
     posix_aligned_alloc
     posix_allocator
-    posix_clock
     posix_error_handler
     posix_get_symbol
     posix_io
@@ -83,15 +84,18 @@ set(RUNTIME_CPP
     qurt_yield
     riscv_cpu_features
     runtime_api
+    spin_pause
     timer_profiler
     to_string
     trace_helper
     tracing
     vulkan
+    wasm_clock
     wasm_cpu_features
     wasm_thread_id
     # webgpu # TODO(https://github.com/halide/Halide/issues/7248)
-    webgpu_dawn
+    webgpu_dawn_arm
+    webgpu_dawn_x86
     webgpu_emscripten
     windows_aarch64_cpu_features_arm
     windows_clock
@@ -108,6 +112,7 @@ set(RUNTIME_CPP
     windows_yield
     write_debug_image
     x86_cpu_features
+    x86_spin_pause
     # keep-sorted end
 )
 
@@ -235,12 +240,31 @@ foreach (i IN LISTS RUNTIME_CPP)
                     set(TARGET "x86_64-unknown-windows-unknown")
                 endif ()
             endif ()
-        elseif (i MATCHES "webgpu")
+        elseif (i MATCHES "webgpu_emscripten")
+            # for WASM, we need to set a wasm target rather than a generic or native target
             if (j EQUAL 32)
-                # wasm32 will fail for some i386 builds, but i386 won't
                 set(TARGET "wasm32-unknown-unknown-unknown")
             else ()
                 set(TARGET "wasm64-unknown-unknown-unknown")
+            endif ()
+        elseif (i MATCHES "webgpu_dawn_x86$")
+            if (j EQUAL 32)
+                # use default generic targets from below
+                set(TARGET "i386-unknown-unknown-unknown")
+            else ()
+                # due to struct passing, we need to use the correct arch
+                set(TARGET "x86_64-unknown-unknown-unknown")
+            endif ()
+        elseif (i MATCHES "webgpu_dawn_arm$")
+            if (j EQUAL 32 AND "ARM" IN_LIST Halide_LLVM_COMPONENTS)
+                # 32-bit ARM is compiled but emits no code (guarded by #ifndef BITS_64 in the source).
+                # Use generic 32-bit target to avoid cross-compilation issues on some platforms.
+                set(TARGET "i386-unknown-unknown-unknown")
+            elseif (j EQUAL 64 AND "AArch64" IN_LIST Halide_LLVM_COMPONENTS)
+                # due to struct passing, we need to use the correct arch
+                set(TARGET "aarch64-unknown-unknown-unknown")
+            else ()
+                continue()
             endif ()
         else ()
             # don't be fooled: these are just generic 32/64-bit targets for our purposes here

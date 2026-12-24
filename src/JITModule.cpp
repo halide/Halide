@@ -4,6 +4,20 @@
 #include <set>
 #include <string>
 
+#include "CodeGen_Internal.h"
+#include "CodeGen_LLVM.h"
+#include "Debug.h"
+#include "IRPrinter.h"
+#include "JITModule.h"
+#include "LLVM_Headers.h"
+#include "LLVM_Output.h"
+#include "LLVM_Runtime_Linker.h"
+#include "Pipeline.h"
+#include "Util.h"
+#include "WasmExecutor.h"
+
+// Must be included after LLVM_Headers.h because <windows.h> defines macros
+// (e.g. IMAGE_FILE_MACHINE_UNKNOWN) that conflict with llvm/BinaryFormat/COFF.h.
 #ifdef _WIN32
 #ifdef _MSC_VER
 #define NOMINMAX
@@ -13,17 +27,6 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #endif
-
-#include "CodeGen_Internal.h"
-#include "CodeGen_LLVM.h"
-#include "Debug.h"
-#include "JITModule.h"
-#include "LLVM_Headers.h"
-#include "LLVM_Output.h"
-#include "LLVM_Runtime_Linker.h"
-#include "Pipeline.h"
-#include "Util.h"
-#include "WasmExecutor.h"
 
 namespace Halide {
 namespace Internal {
@@ -219,7 +222,7 @@ void load_webgpu() {
     if (!env_libname.empty()) {
         error = try_load(env_libname.c_str());
     }
-    if (!error.empty()) {
+    if (env_libname.empty() || !error.empty()) {
         const char *libnames[] = {
             // Dawn (Chromium).
             "libwebgpu_dawn.so",
@@ -291,7 +294,7 @@ JITModule::Symbol compile_and_get_function(llvm::orc::LLJIT &JIT, const string &
     auto addr = JIT.lookup(name);
     internal_assert(addr) << llvm::toString(addr.takeError()) << "\n";
 
-    void *f = (void *)addr->getValue();
+    void *f = (void *)addr->toPtr<void()>();
     if (!f) {
         internal_error << "Compiling " << name << " returned nullptr\n";
     }
@@ -319,7 +322,7 @@ public:
                 iter = module.exports().find(name.substr(1));
             }
             if (iter != module.exports().end()) {
-                return (uint64_t)iter->second.address;
+                return llvm::orc::ExecutorAddr::fromPtr(iter->second.address).getValue();
             }
         }
         uint64_t result = SectionMemoryManager::getSymbolAddress(name);
@@ -340,10 +343,49 @@ JITModule::JITModule() {
     jit_module = new JITModuleContents();
 }
 
+namespace {
+
+// Debug info of JIT-compiled code points into a .stmt file in the temp
+// directory, named after its contents so that recompiling the same pipeline
+// reuses it.
+std::string write_jit_stmt_file(const std::string &module_name, const std::string &text, const std::string &extension) {
+    llvm::MD5 md5;
+    md5.update(text);
+    llvm::MD5::MD5Result digest = md5.final();
+    llvm::SmallString<32> checksum;
+    llvm::MD5::stringifyResult(digest, checksum);
+
+    llvm::SmallString<256> path;
+    llvm::sys::path::system_temp_directory(/* ErasedOnReboot */ true, path);
+    llvm::sys::path::append(path, "halide-jit-" + module_name + "-" + checksum.str().substr(0, 16).str() + extension);
+    if (!llvm::sys::fs::exists(path)) {
+        std::error_code error;
+        llvm::raw_fd_ostream out(path, error);
+        if (error) {
+            debug(1) << "Could not write " << path.str().str() << ": " << error.message() << "\n";
+        } else {
+            out << text;
+        }
+    }
+    debug(1) << "Debug info of JIT module " << module_name << " refers to " << path.str().str() << "\n";
+    return path.str().str();
+}
+
+}  // namespace
+
 JITModule::JITModule(const Module &m, const LoweredFunc &fn,
                      const std::vector<JITModule> &dependencies) {
     jit_module = new JITModuleContents();
-    std::unique_ptr<llvm::Module> llvm_module(compile_module_to_llvm_module(m, *jit_module->context));
+    std::optional<StmtSourceMap> debug_source;
+    if (m.target().has_feature(Target::DebugSymbols)) {
+        debug_source = print_with_source_map(m);
+        debug_source->path = write_jit_stmt_file(m.name(), debug_source->text, ".stmt");
+    } else if (m.target().has_feature(Target::DebugSymbolsConceptual)) {
+        debug_source = print_with_source_map(m.get_conceptual_stmt());
+        debug_source->path = write_jit_stmt_file(m.name(), debug_source->text, ".conceptual.stmt");
+    }
+    std::unique_ptr<llvm::Module> llvm_module(
+        compile_module_to_llvm_module(m, *jit_module->context, debug_source ? &*debug_source : nullptr));
     std::vector<JITModule> deps_with_runtime = dependencies;
     std::vector<JITModule> shared_runtime = JITSharedRuntime::get(llvm_module.get(), m.target());
     deps_with_runtime.insert(deps_with_runtime.end(), shared_runtime.begin(), shared_runtime.end());
@@ -362,6 +404,18 @@ void compile_module_impl(
 
     // Ensure that LLVM is initialized
     CodeGen_LLVM::initialize_llvm();
+#if LLVM_VERSION >= 240
+    m->getContext().getLibraryOptions().assign(get_llvm_library_options());
+#endif
+
+    if (!WasmModule::can_jit_target(target)) {
+        auto pac_abi = [](const Target &x) {
+            return x.has_feature(Target::ARM64eX1) ? 2 : (x.has_feature(Target::ARM64e) ? 1 : 0);
+        };
+        const Target host = get_host_target();
+        user_assert(pac_abi(target) == pac_abi(host))
+            << "Cannot JIT target (" << target << ") with a different arm64e pointer authentication ABI than the host (" << host << ").\n";
+    }
 
     // Make the execution engine
     debug(2) << "Creating new execution engine\n";
@@ -369,6 +423,7 @@ void compile_module_impl(
     string error_string;
 
     llvm::for_each(*m, set_function_attributes_from_halide_target_options);
+    apply_arm64e_pointer_authentication(*m, target);
 
     llvm::TargetOptions options;
     get_target_options(*m, options);
@@ -415,9 +470,13 @@ void compile_module_impl(
                             llvm::jitlink::JITLinkMemoryManager &
 #endif
                         ) {
-            return std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(session, [&](const llvm::MemoryBuffer &) {
+            auto layer = std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(session, [&](const llvm::MemoryBuffer &) {
                 return std::make_unique<HalideJITMemoryManager>(dependencies);
             });
+            if (target.has_feature(Target::DebugSymbols) || target.has_feature(Target::DebugSymbolsConceptual)) {
+                layer->registerJITEventListener(*llvm::JITEventListener::createGDBRegistrationListener());
+            }
+            return layer;
         };
     } else {
         linkerBuilder = [](llvm::orc::ExecutionSession &session
@@ -439,6 +498,30 @@ void compile_module_impl(
                                   .setCompileFunctionCreator(compilerBuilder)
                                   .setObjectLinkingLayerCreator(linkerBuilder)
                                   .create());
+
+    if ((target.has_feature(Target::DebugSymbols) || target.has_feature(Target::DebugSymbolsConceptual)) &&
+        llvm::isa<llvm::orc::ObjectLinkingLayer>(JIT->getObjLinkingLayer())) {
+        // Tell debuggers about the code, through the GDB JIT interface. The
+        // function that registers it with the debugger is looked up among the
+        // symbols of the process, which do not include it when LLVM is linked
+        // statically, so define it there. It is also exported from libHalide
+        // (see exported_symbols.ldscript/.osx) for lookups that go through
+        // dlsym.
+        if (llvm::orc::JITDylibSP process = JIT->getProcessSymbolsJITDylib()) {
+            llvm::orc::SymbolMap symbols;
+            symbols[JIT->mangleAndIntern("llvm_orc_registerJITLoaderGDBAllocAction")] =
+                llvm::orc::ExecutorSymbolDef(llvm::orc::ExecutorAddr::fromPtr(&llvm_orc_registerJITLoaderGDBAllocAction),
+                                             llvm::JITSymbolFlags::Exported);
+            if (llvm::Error error = process->define(llvm::orc::absoluteSymbols(std::move(symbols)))) {
+                debug(1) << "Could not define the debugger registration function for JIT code: "
+                         << llvm::toString(std::move(error)) << "\n";
+            }
+        }
+        if (llvm::Error error = llvm::orc::enableDebuggerSupport(*JIT)) {
+            debug(1) << "Could not enable debugger support for JIT code: "
+                     << llvm::toString(std::move(error)) << "\n";
+        }
+    }
 
     auto ctors = llvm::orc::getConstructors(*m);
     llvm::orc::CtorDtorRunner ctorRunner(JIT->getMainJITDylib());
@@ -1172,8 +1255,16 @@ JITModule &make_module(llvm::Module *for_module, Target target,
                                           runtime_kind != MainShared);
         if (for_module) {
             clone_target_options(*for_module, *module);
+        } else {
+            CodeGen_LLVM::new_for_target(one_gpu.with_implied_features(),
+                                         *runtime.jit_module->context)
+                ->apply_target_options(*module);
         }
         module->setModuleIdentifier(module_name);
+
+        if (one_gpu.has_feature(Target::TSAN)) {
+            CodeGen_LLVM::instrument_module_for_tsan(*module);
+        }
 
         std::set<std::string> halide_exports_unique;
 

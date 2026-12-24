@@ -1,9 +1,12 @@
 #include "Module.h"
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "CodeGen_C.h"
@@ -12,6 +15,7 @@
 #include "Debug.h"
 #include "HexagonOffload.h"
 #include "IROperator.h"
+#include "IRPrinter.h"
 #include "LLVM_Headers.h"
 #include "LLVM_Output.h"
 #include "LLVM_Runtime_Linker.h"
@@ -612,10 +616,24 @@ void Module::compile(const std::map<OutputFileType, std::string> &output_files) 
 
     TemporaryFileDir temp_assembly_dir;
 
+    // Debug info can point into the stmt, or into the conceptual stmt.
+    const bool conceptual_debug_symbols = target().has_feature(Target::DebugSymbolsConceptual);
+    const bool debug_symbols = target().has_feature(Target::DebugSymbols) || conceptual_debug_symbols;
+    const bool html = contains(output_files, OutputFileType::stmt_html) ||
+                      contains(output_files, OutputFileType::conceptual_stmt_html);
+
     std::string assembly_path;
     if (contains(output_files, OutputFileType::assembly)) {
         assembly_path = output_files.at(OutputFileType::assembly);
-    } else if (contains(output_files, OutputFileType::stmt_html) || contains(output_files, OutputFileType::conceptual_stmt_html)) {
+    }
+
+    // The html shows which assembly came from which line of IR, according to
+    // the debug info in it. Without the debug_symbols feature, only that
+    // assembly gets debug info, so it can't double as the assembly output.
+    std::string html_assembly_path;
+    if (html && debug_symbols && !assembly_path.empty()) {
+        html_assembly_path = assembly_path;
+    } else if (html) {
         // We need assembly in order to generate stmt_html, but the user doesn't
         // want it on its own, so we will generate it to a temp directory, since some
         // build systems (e.g. Bazel) are strict about what you can generate to the 'expected'
@@ -623,22 +641,66 @@ void Module::compile(const std::map<OutputFileType, std::string> &output_files) 
         std::string path;
         if (contains(output_files, OutputFileType::stmt_html)) {
             path = output_files.at(OutputFileType::stmt_html);
-        } else if (contains(output_files, OutputFileType::conceptual_stmt_html)) {
-            path = output_files.at(OutputFileType::conceptual_stmt_html);
         } else {
-            internal_error << "A html file path is required to determine the output of the temporary assembly file.\n";
+            path = output_files.at(OutputFileType::conceptual_stmt_html);
         }
-        assembly_path = temp_assembly_dir.add_temp_file(path,
-                                                        get_output_info(target()).at(OutputFileType::assembly).extension,
-                                                        target());
-        debug(1) << "Module.compile(): creating temp file for assembly output at " << assembly_path << "\n";
+        html_assembly_path = temp_assembly_dir.add_temp_file(path,
+                                                             get_output_info(target()).at(OutputFileType::assembly).extension,
+                                                             target());
+        debug(1) << "Module.compile(): creating temp file for assembly output at " << html_assembly_path << "\n";
+    }
+
+    // Debug info points into the stmt (or conceptual stmt) output. If that
+    // isn't requested, it points to where it would go if it were: next to the
+    // compiled code.
+    auto stmt_path = [&](OutputFileType stmt) {
+        if (contains(output_files, stmt)) {
+            return output_files.at(stmt);
+        }
+        const auto info = get_output_info(target());
+        for (OutputFileType t : {OutputFileType::object, OutputFileType::static_library,
+                                 OutputFileType::assembly, OutputFileType::bitcode,
+                                 OutputFileType::llvm_assembly, OutputFileType::stmt_html,
+                                 OutputFileType::conceptual_stmt_html}) {
+            if (contains(output_files, t)) {
+                std::string path = output_files.at(t);
+                const std::string &extension = info.at(t).extension;
+                if (ends_with(path, extension)) {
+                    path.resize(path.size() - extension.size());
+                }
+                return path + info.at(stmt).extension;
+            }
+        }
+        return name() + info.at(stmt).extension;
+    };
+    std::optional<Internal::StmtSourceMap> debug_source;
+    if (debug_symbols || html) {
+        debug_source = Internal::print_with_source_map(*this);
+        debug_source->path = stmt_path(OutputFileType::stmt);
+    }
+    std::optional<Internal::StmtSourceMap> conceptual_source;
+    if (conceptual_debug_symbols || contains(output_files, OutputFileType::conceptual_stmt_html)) {
+        conceptual_source = Internal::print_with_source_map(get_conceptual_stmt());
+        conceptual_source->path = stmt_path(OutputFileType::conceptual_stmt);
     }
 
     if (contains(output_files, OutputFileType::object) || contains(output_files, OutputFileType::assembly) ||
         contains(output_files, OutputFileType::bitcode) || contains(output_files, OutputFileType::llvm_assembly) ||
-        contains(output_files, OutputFileType::static_library) || !assembly_path.empty()) {
+        contains(output_files, OutputFileType::static_library) || !html_assembly_path.empty()) {
         llvm::LLVMContext context;
-        std::unique_ptr<llvm::Module> llvm_module(compile_module_to_llvm_module(*this, context));
+        const Internal::StmtSourceMap *source = conceptual_debug_symbols ? &*conceptual_source :
+                                                debug_source             ? &*debug_source :
+                                                                           nullptr;
+        std::unique_ptr<llvm::Module> llvm_module(compile_module_to_llvm_module(*this, context, source));
+
+        if (!html_assembly_path.empty() && html_assembly_path != assembly_path) {
+            debug(1) << "Module.compile(): assembly for html " << html_assembly_path << "\n";
+            auto out = make_raw_fd_ostream(html_assembly_path);
+            compile_llvm_module_to_assembly(*llvm_module, *out);
+        }
+        if (html && !debug_symbols) {
+            llvm::StripDebugInfo(*llvm_module);
+        }
 
         if (contains(output_files, OutputFileType::object)) {
             const auto &f = output_files.at(OutputFileType::object);
@@ -664,10 +726,9 @@ void Module::compile(const std::map<OutputFileType, std::string> &output_files) 
                 out->flush();  // create_static_library() is happier if we do this
             }
             debug(1) << "Module.compile(): static_library " << output_files.at(OutputFileType::static_library) << "\n";
-            Target base_target(target().os, target().arch, target().bits, target().processor_tune);
+            Target base_target(target().os, target().arch, target().bits, target().processor_tune, {}, 0, target().min_os_version);
             create_static_library(temp_object_dir.files(), base_target, output_files.at(OutputFileType::static_library));
         }
-        // Don't use contains() here, we might need assembly output for stmt_html
         if (!assembly_path.empty()) {
             debug(1) << "Module.compile(): assembly " << assembly_path << "\n";
             auto out = make_raw_fd_ostream(assembly_path);
@@ -688,24 +749,32 @@ void Module::compile(const std::map<OutputFileType, std::string> &output_files) 
     if (contains(output_files, OutputFileType::stmt)) {
         debug(1) << "Module.compile(): stmt " << output_files.at(OutputFileType::stmt) << "\n";
         std::ofstream file(output_files.at(OutputFileType::stmt));
-        file << *this;
+        if (debug_source) {
+            file << debug_source->text;
+        } else {
+            file << *this;
+        }
     }
     if (contains(output_files, OutputFileType::conceptual_stmt)) {
         debug(1) << "Module.compile(): conceptual_stmt " << output_files.at(OutputFileType::conceptual_stmt) << "\n";
         std::ofstream file(output_files.at(OutputFileType::conceptual_stmt));
-        file << get_conceptual_stmt();
+        if (conceptual_source) {
+            file << conceptual_source->text;
+        } else {
+            file << get_conceptual_stmt();
+        }
     }
     if (contains(output_files, OutputFileType::stmt_html)) {
-        internal_assert(!assembly_path.empty());
         debug(1) << "Module.compile(): stmt_html " << output_files.at(OutputFileType::stmt_html) << "\n";
         Internal::print_to_stmt_html(output_files.at(OutputFileType::stmt_html),
-                                     *this, assembly_path);
+                                     *this, html_assembly_path, *debug_source,
+                                     conceptual_debug_symbols ? &*conceptual_source : nullptr);
     }
     if (contains(output_files, OutputFileType::conceptual_stmt_html)) {
-        internal_assert(!assembly_path.empty());
         debug(1) << "Module.compile(): conceptual_stmt_html " << output_files.at(OutputFileType::conceptual_stmt_html) << "\n";
         Internal::print_to_conceptual_stmt_html(output_files.at(OutputFileType::conceptual_stmt_html),
-                                                *this, assembly_path);
+                                                *this, html_assembly_path, *debug_source, *conceptual_source,
+                                                conceptual_debug_symbols);
     }
     if (contains(output_files, OutputFileType::device_code)) {
         debug(1) << "Module.compile(): device_code " << output_files.at(OutputFileType::device_code) << "\n";
@@ -901,7 +970,8 @@ void compile_multitarget(const std::string &fn_name,
     // array-of-uint64 for calls to halide_can_use_target_features() anyway,
     // so we'll just build and maintain in that form to avoid extra conversion.
     constexpr int kFeaturesWordCount = (Target::FeatureEnd + 63) / (sizeof(uint64_t) * 8);
-    uint64_t runtime_features[kFeaturesWordCount] = {(uint64_t)-1LL};
+    uint64_t runtime_features[kFeaturesWordCount];
+    std::fill(std::begin(runtime_features), std::end(runtime_features), ~uint64_t{0});
 
     TemporaryFileDir temp_obj_dir;
     std::vector<Expr> wrapper_args;
@@ -909,6 +979,8 @@ void compile_multitarget(const std::string &fn_name,
     std::vector<LoweredArgument> base_target_args;
     std::vector<AutoSchedulerResults> auto_scheduler_results;
     MetadataNameMap metadata_name_map;
+
+    const Target base_target_with_implied = base_target.with_implied_features();
 
     for (size_t i = 0; i < targets.size(); ++i) {
         const Target &target = targets[i];
@@ -919,8 +991,15 @@ void compile_multitarget(const std::string &fn_name,
             target.bits != base_target.bits) {
             user_error << "All Targets must have matching arch-bits-os for compile_multitarget.\n";
         }
-        // Some features must match across all targets.
-        static const std::array<Target::Feature, 11> must_match_features = {{
+        if (target.min_os_version != base_target.min_os_version) {
+            user_error << "All Targets must have matching min_os_version for compile_multitarget.\n";
+        }
+        // Some features must match across all targets. Compare after expanding
+        // implied features (e.g. ARM64eX1 implies ARM64e) so unexpanded
+        // targets match targets that already have implied features set.
+        static constexpr std::array must_match_features = {
+            Target::ARM64e,
+            Target::ARM64eX1,
             Target::ASAN,
             Target::CPlusPlusMangling,
             Target::Debug,
@@ -931,10 +1010,11 @@ void compile_multitarget(const std::string &fn_name,
             Target::TSAN,
             Target::SanitizerCoverage,
             Target::UserContext,
-        }};
+        };
+        const Target target_with_implied = target.with_implied_features();
         for (auto f : must_match_features) {
-            if (target.has_feature(f) != base_target.has_feature(f)) {
-                user_error << "All Targets must have feature '" << Target::feature_to_name(f) << "'' set identically for compile_multitarget.\n";
+            if (target_with_implied.has_feature(f) != base_target_with_implied.has_feature(f)) {
+                user_error << "All Targets must have feature '" << Target::feature_to_name(f) << "' set identically for compile_multitarget.\n";
                 break;
             }
         }
@@ -1006,6 +1086,11 @@ void compile_multitarget(const std::string &fn_name,
     if (!base_target.has_feature(Target::NoRuntime)) {
         // Start with a bare Target, set only the features we know are common to all.
         Target runtime_target(base_target.os, base_target.arch, base_target.bits, base_target.processor_tune);
+        runtime_target.min_os_version = base_target.min_os_version;
+        if (std::all_of(targets.begin(), targets.end(),
+                        [&](const Target &t) { return t.vector_bits == base_target.vector_bits; })) {
+            runtime_target.vector_bits = base_target.vector_bits;
+        }
         for (int i = 0; i < Target::FeatureEnd; ++i) {
             // We never want NoRuntime set here.
             if (i == Target::NoRuntime) {
@@ -1016,6 +1101,15 @@ void compile_multitarget(const std::string &fn_name,
             if (runtime_features[word] & (((uint64_t)1) << bit)) {
                 runtime_target.set_feature((Target::Feature)i);
             }
+        }
+        if (runtime_target.vector_bits == 0) {
+            runtime_target.set_feature(Target::SVE, false);
+            runtime_target.set_feature(Target::SVE2, false);
+            runtime_target.set_feature(Target::AVX10_1, false);
+        }
+        if (runtime_target.has_feature(Target::SME2) &&
+            runtime_target.sme_streaming_vector_bits() == 0) {
+            runtime_target.set_feature(Target::SME2, false);
         }
         std::string runtime_path = contains(output_files, OutputFileType::static_library) ?
                                        temp_obj_dir.add_temp_object_file(output_files.at(OutputFileType::static_library), "_runtime", runtime_target) :

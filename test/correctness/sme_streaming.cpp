@@ -1,10 +1,12 @@
 #include "Halide.h"
+#include "halide_test_dirs.h"
 #include "parse_llvm_ir.h"
 #include <fstream>
 #include <iomanip>
 #include <limits>
 #include <optional>
 #include <set>
+#include <type_traits>
 
 using namespace Halide;
 using namespace Halide::Internal;
@@ -93,7 +95,8 @@ bool check_llvm_attribute(const std::string &name,
                           const std::map<std::string, Attribute> &func_attr_map) {
     // Verify that streaming task must have LLVM function attribute "aarch64_pstate_sm_body"
     // and vice versa for non-streaming task
-    auto llvm_file_name = name + ".ll";
+    auto llvm_file_name = Internal::get_test_tmp_dir() + name + ".ll";
+    Internal::ensure_no_file_exists(llvm_file_name);
     m.compile({{OutputFileType::llvm_assembly, llvm_file_name}});
     std::unordered_map<std::string, std::string> attributes = parse_llvm_ir_attributes_from_file(llvm_file_name);
 
@@ -142,8 +145,9 @@ std::optional<Buffer<float>> realize_ref(Func &f) {
     return f.realize({WIDTH}, target_without_sme2());
 }
 
-bool check_correctness(const std::string &name, Func &f, const Buffer<float> &ref_output) {
-    Buffer<float> with_streaming = f.realize({WIDTH}, get_jit_target_from_environment());
+bool check_buffer_correctness(const std::string &name,
+                              const Buffer<float> &with_streaming,
+                              const Buffer<float> &ref_output) {
     constexpr float REL_TOLERANCE = 1e-6f;
     for (int x = 0; x < WIDTH; x++) {
         float diff = std::fabs(with_streaming(x) - ref_output(x));
@@ -159,15 +163,14 @@ bool check_correctness(const std::string &name, Func &f, const Buffer<float> &re
     return true;
 }
 
-bool check(Func &f, const std::string &name,
-           const std::multiset<TaskCall> &exp_calls,
-           const std::optional<Buffer<float>> &ref_output) {
+bool check_correctness(const std::string &name, Func &f, const Buffer<float> &ref_output) {
+    Buffer<float> with_streaming = f.realize({WIDTH}, get_jit_target_from_environment());
+    return check_buffer_correctness(name, with_streaming, ref_output);
+}
 
-    Target target("arm-64-linux-sme2-sme_svl512-no_asserts-no_runtime-no_bounds_query");
-    Module m = f.compile_to_module(f.infer_arguments(), "", target);
-
+bool check_module(Module &m, const std::string &name,
+                  const std::multiset<TaskCall> &exp_calls) {
     if (DEBUG) {
-        f.print_loop_nest();
         m.compile({{OutputFileType::stmt, "/dev/stdout"}});
     }
 
@@ -178,11 +181,29 @@ bool check(Func &f, const std::string &name,
 
     if (!check_calling_tasks(name, m, func_attr_map, exp_calls)) {
         return false;
-    };
+    }
 
     if (!check_llvm_attribute(name, m, func_attr_map)) {
         return false;
-    };
+    }
+
+    return true;
+}
+
+bool check(Func &f, const std::string &name,
+           const std::multiset<TaskCall> &exp_calls,
+           const std::optional<Buffer<float>> &ref_output) {
+
+    Target target("arm-64-linux-sme2-sme_svl512-no_asserts-no_runtime-no_bounds_query");
+    Module m = f.compile_to_module(f.infer_arguments(), "", target);
+
+    if (DEBUG) {
+        f.print_loop_nest();
+    }
+
+    if (!check_module(m, name, exp_calls)) {
+        return false;
+    }
 
     if (can_run_code) {
         assert(ref_output.has_value());
@@ -491,6 +512,121 @@ bool test_parallel() {
     return check(f, name, expected_calls, ref_output);
 }
 
+bool test_generator_output_streaming() {
+    class GeneratorOutputStreamingOutermost : public Generator<GeneratorOutputStreamingOutermost> {
+    public:
+        Output<Buffer<float, 1>> output{"output"};
+
+        void generate() {
+            output(gx) = gx * 0.1f;
+        }
+
+        void schedule() {
+            output.sme_streaming();
+        }
+
+    private:
+        Var gx{"gx"};
+    };
+
+    class GeneratorOutputStreamingVar : public Generator<GeneratorOutputStreamingVar> {
+    public:
+        Output<Buffer<float, 1>> output{"output"};
+
+        void generate() {
+            output(gx) = gx * 0.1f;
+        }
+
+        void schedule() {
+            Var gxo{"gxo"}, gxi{"gxi"};
+            output.split(gx, gxo, gxi, 256);
+            output.sme_streaming(gxi);
+        }
+
+    private:
+        Var gx{"gx"};
+    };
+
+    class GeneratorOutputStreamingHost : public Generator<GeneratorOutputStreamingHost> {
+    public:
+        Output<Buffer<float, 1>> output{"output"};
+
+        void generate() {
+            output(gx) = gx * 0.1f;
+        }
+
+        void schedule() {
+            Var gxo{"gxo"}, gxi{"gxi"};
+            output.split(gx, gxo, gxi, 256);
+            output.sme_streaming(gxo);
+            output.host(gxi);
+        }
+
+    private:
+        Var gx{"gx"};
+    };
+
+    class GeneratorOutputFuncStreaming : public Generator<GeneratorOutputFuncStreaming> {
+    public:
+        Output<Func> output{"output", Float(32), 1};
+
+        void generate() {
+            output(gx) = gx * 0.1f;
+        }
+
+        void schedule() {
+            output.sme_streaming();
+        }
+
+    private:
+        Var gx{"gx"};
+    };
+
+    const Target target("arm-64-linux-sme2-sme_svl512-no_asserts-no_runtime-no_bounds_query");
+    const std::multiset<TaskCall> expected_streaming_only{
+        {Attribute::NO_ATTRIBUTE, Attribute::SME_STREAMING_TASK}};
+    const std::multiset<TaskCall> expected_streaming_and_host{
+        {Attribute::NO_ATTRIBUTE, Attribute::SME_STREAMING_TASK},
+        {Attribute::SME_STREAMING_TASK, Attribute::SME_NONSTREAMING_TASK},
+    };
+
+    Func ref_func("ref_func");
+    ref_func(x) = x * 0.1f;
+    auto ref_output = realize_ref(ref_func);
+
+    auto run_gen_case = [&](auto *gen_tag, const std::string &name,
+                            const std::multiset<TaskCall> &expected_calls) -> bool {
+        using GenType = std::remove_pointer_t<decltype(gen_tag)>;
+        GeneratorContext context(target);
+        auto gen = context.create<GenType>();
+        Module m = gen->build_module(name);
+        if (!check_module(m, name, expected_calls)) {
+            return false;
+        }
+        if (can_run_code) {
+            assert(ref_output.has_value());
+            GeneratorContext jit_context(get_jit_target_from_environment());
+            auto jit_gen = jit_context.apply<GenType>();
+            Buffer<float> out = jit_gen->realize({WIDTH});
+            if (!check_buffer_correctness(name, out, *ref_output)) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    bool ok = true;
+    ok &= run_gen_case(static_cast<GeneratorOutputStreamingOutermost *>(nullptr),
+                       "test_generator_output_streaming_outermost", expected_streaming_only);
+    ok &= run_gen_case(static_cast<GeneratorOutputStreamingVar *>(nullptr),
+                       "test_generator_output_streaming_var", expected_streaming_only);
+    ok &= run_gen_case(static_cast<GeneratorOutputStreamingHost *>(nullptr),
+                       "test_generator_output_streaming_host", expected_streaming_and_host);
+    ok &= run_gen_case(static_cast<GeneratorOutputFuncStreaming *>(nullptr),
+                       "test_generator_output_func_streaming", expected_streaming_only);
+    return ok;
+}
+
 int main(int argc, char **argv) {
     can_run_code = get_jit_target_from_environment().has_feature(Target::SME2);
     if (!can_run_code) {
@@ -513,6 +649,7 @@ int main(int argc, char **argv) {
     ok &= test_update_rdom_rvar();
     ok &= test_compute_with();
     ok &= test_parallel();
+    ok &= test_generator_output_streaming();
 
     if (!ok) {
         return 1;

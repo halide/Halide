@@ -51,7 +51,7 @@ repos:
     rev: v2.4.3
     hooks:
       - id: codespell
-        args: [ --ignore-words-list, "CreateOr,implementors,PADD,re-use,re-used,re-using,SME,+sme,subtile,subtiles,tRe" ]
+        args: [ --ignore-words-list, "CreateOr,implementors,PADD,re-use,re-used,re-using,SME,+sme,strat,subtile,subtiles,tRe" ]
         exclude: |
           (?x)(
             ^src/autoschedulers/common/cmdline\.h$
@@ -118,7 +118,7 @@ repos:
       - id: taplo-format
 
   - repo: https://github.com/halide/cmtk-pre-commit
-    rev: v0.2.1
+    rev: v0.3.0
     hooks:
       - id: cmtk
 
@@ -136,6 +136,13 @@ repos:
         entry: python3 tools/check_cmake_style.py
         language: system
         files: (^|/)(CMakeLists\.txt|.*\.cmake)$
+
+      - id: check-gpu-test-labels
+        name: check GPU test labels
+        entry: python3 tools/check_gpu_test_labels.py
+        language: system
+        pass_filenames: false
+        files: ^(test/(correctness|performance|generator)/.*\.(cpp|c|h|txt)|apps/.*\.(cpp|h|txt)|tools/check_gpu_test_labels\.py)$
 
       - id: uv-lock
         name: ensure uv.lock is up to date

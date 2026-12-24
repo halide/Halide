@@ -345,10 +345,9 @@ public:
     ClContext &operator=(ClContext &&) = delete;
 };
 
-// OpenCL doesn't support creating sub-buffers from some-buffers.  In
-// order to support more generalized (and frankly, minimally useful)
-// crop behavior, we store a cl_mem and an offset and then create
-// sub-buffers as needed.
+// Store the underlying cl_mem along with a byte offset for crops and slices;
+// kernels receive both so offsets do not need to satisfy clCreateSubBuffer's
+// CL_DEVICE_MEM_BASE_ADDR_ALIGN requirement.
 struct device_handle {
     // Important: order these to avoid any padding between fields;
     // some Win32 compiler optimizer configurations can inconsistently
@@ -416,6 +415,11 @@ WEAK int create_opencl_context(void *user_context, cl_context *ctx, cl_command_q
     err = clGetPlatformIDs(max_platforms, platforms, &platform_count);
     if (err != CL_SUCCESS) {
         return error_opencl(user_context, err, "clGetPlatformIDs failed");
+    }
+    // platform_count is the number of platforms available, which can be more
+    // than the number written to platforms.
+    if (platform_count > max_platforms) {
+        platform_count = max_platforms;
     }
 
     cl_platform_id platform = nullptr;
@@ -489,6 +493,10 @@ WEAK int create_opencl_context(void *user_context, cl_context *ctx, cl_command_q
     err = clGetDeviceIDs(platform, device_type, maxDevices, devices, &deviceCount);
     if (err != CL_SUCCESS) {
         return error_opencl(user_context, err, "clGetDeviceIDs failed");
+    }
+    // Likewise, deviceCount can be more than the number written to devices.
+    if (deviceCount > maxDevices) {
+        deviceCount = maxDevices;
     }
 
     // If the user indicated a specific device index to use, use
@@ -971,6 +979,17 @@ WEAK int halide_opencl_device_malloc(void *user_context, halide_buffer_t *buf) {
 }
 
 namespace {
+// Whether a rectangle of the given number of slices, starting at byte offset
+// origin of the cl_mem, lies in it, counting the padding after its last row
+// and slice: drivers check the bounds of a rectangle that way (NVIDIA rejects
+// a rectangle whose last slice ends at the end of the buffer but whose slice
+// pitch reaches past it).
+WEAK bool opencl_rect_in_bounds(uint64_t c_mem, uint64_t origin, size_t slices, size_t slice_pitch) {
+    size_t mem_size = 0;
+    cl_int err = clGetMemObjectInfo(((device_handle *)c_mem)->mem, CL_MEM_SIZE, sizeof(size_t), &mem_size, nullptr);
+    return err == CL_SUCCESS && origin + slices * slice_pitch <= mem_size;
+}
+
 WEAK int opencl_do_multidimensional_copy(void *user_context, ClContext &ctx,
                                          const device_copy &c,
                                          int64_t src_idx, int64_t dst_idx,
@@ -978,6 +997,74 @@ WEAK int opencl_do_multidimensional_copy(void *user_context, ClContext &ctx,
     if (d > MAX_COPY_DIMS) {
         error(user_context) << "Buffer has too many dimensions to copy to/from GPU";
         return halide_error_code_bad_dimensions;
+    } else if (d > 0 && d < c.rect_dims && !(from_host && to_host)) {
+        // Copy the innermost d dimensions and the contiguous chunk as one
+        // rectangle.
+        size_t region[3] = {(size_t)c.chunk_size, (size_t)c.extent[0], (size_t)(d == 2 ? c.extent[1] : 1)};
+        size_t src_row_pitch = c.src_stride_bytes[0];
+        size_t dst_row_pitch = c.dst_stride_bytes[0];
+        size_t src_slice_pitch = d == 2 ? c.src_stride_bytes[1] : region[1] * src_row_pitch;
+        size_t dst_slice_pitch = d == 2 ? c.dst_stride_bytes[1] : region[1] * dst_row_pitch;
+        uint64_t src_off = from_host ? src_idx : src_idx + ((device_handle *)c.src)->offset;
+        uint64_t dst_off = to_host ? dst_idx : dst_idx + ((device_handle *)c.dst)->offset;
+
+        bool in_bounds = (from_host || opencl_rect_in_bounds(c.src, src_off, region[2], src_slice_pitch)) &&
+                         (to_host || opencl_rect_in_bounds(c.dst, dst_off, region[2], dst_slice_pitch));
+        if (!in_bounds) {
+            // The padding after the last row or slice reaches past the end of
+            // the buffer: copy all but the last row or slice as a rectangle
+            // (which ends where the last one starts), and the last one as a
+            // copy of one dimension less.
+            int outer = d - 1;
+            uint64_t last = c.extent[outer] - 1;
+            if (last > 0) {
+                device_copy head = c;
+                head.extent[outer] = last;
+                auto result = opencl_do_multidimensional_copy(user_context, ctx, head, src_idx, dst_idx,
+                                                              d, from_host, to_host);
+                if (result) {
+                    return result;
+                }
+            }
+            return opencl_do_multidimensional_copy(user_context, ctx, c,
+                                                   src_idx + last * c.src_stride_bytes[outer],
+                                                   dst_idx + last * c.dst_stride_bytes[outer],
+                                                   outer, from_host, to_host);
+        }
+
+        debug(user_context) << "    rect copy from " << (from_host ? "host" : "device")
+                            << " to " << (to_host ? "host" : "device") << ", "
+                            << (void *)c.src << " + " << src_off
+                            << " -> " << (void *)c.dst << " + " << dst_off
+                            << ", " << (uint64_t)region[0] << " x " << (uint64_t)region[1]
+                            << " x " << (uint64_t)region[2] << " bytes\n";
+        // The spec computes a buffer's offset as origin[2] * slice_pitch +
+        // origin[1] * row_pitch + origin[0] and only requires the rectangle to
+        // lie in the buffer, so the whole byte offset goes in origin[0]. On the
+        // host side it goes in the pointer.
+        size_t zero[3] = {0, 0, 0};
+        size_t src_origin[3] = {(size_t)src_off, 0, 0};
+        size_t dst_origin[3] = {(size_t)dst_off, 0, 0};
+        cl_int err;
+        if (!from_host && to_host) {
+            err = clEnqueueReadBufferRect(ctx.cmd_queue, ((device_handle *)c.src)->mem, CL_FALSE,
+                                          src_origin, zero, region,
+                                          src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
+                                          (void *)(c.dst + dst_off), 0, nullptr, nullptr);
+        } else if (from_host && !to_host) {
+            err = clEnqueueWriteBufferRect(ctx.cmd_queue, ((device_handle *)c.dst)->mem, CL_FALSE,
+                                           dst_origin, zero, region,
+                                           dst_row_pitch, dst_slice_pitch, src_row_pitch, src_slice_pitch,
+                                           (const void *)(c.src + src_off), 0, nullptr, nullptr);
+        } else {
+            err = clEnqueueCopyBufferRect(ctx.cmd_queue, ((device_handle *)c.src)->mem, ((device_handle *)c.dst)->mem,
+                                          src_origin, dst_origin, region,
+                                          src_row_pitch, src_slice_pitch, dst_row_pitch, dst_slice_pitch,
+                                          0, nullptr, nullptr);
+        }
+        if (err) {
+            return error_opencl(user_context, err, "rectangular buffer copy failed");
+        }
     } else if (d == 0) {
         cl_int err = 0;
 
@@ -1157,29 +1244,9 @@ WEAK int halide_opencl_run(void *user_context,
 
     // Set args
     int i = 0;
-
-    // Count sub buffers needed for crops.
-    int sub_buffers_needed = 0;
+    int cl_arg_idx = 0;
     while (arg_sizes[i] != 0) {
-        if (arg_is_buffer[i] &&
-            ((device_handle *)((halide_buffer_t *)args[i])->device)->offset != 0) {
-            sub_buffers_needed++;
-        }
-        i += 1;
-    }
-    cl_mem *sub_buffers = nullptr;
-    int sub_buffers_saved = 0;
-    if (sub_buffers_needed > 0) {
-        sub_buffers = (cl_mem *)malloc(sizeof(cl_mem) * sub_buffers_needed);
-        if (sub_buffers == nullptr) {
-            return halide_error_code_out_of_memory;
-        }
-        memset(sub_buffers, 0, sizeof(cl_mem) * sub_buffers_needed);
-    }
-
-    i = 0;
-    while (arg_sizes[i] != 0) {
-        debug(user_context) << "    clSetKernelArg " << i
+        debug(user_context) << "    clSetKernelArg " << cl_arg_idx
                             << " " << (int)arg_sizes[i]
                             << " [" << (*((void **)args[i])) << " ...] "
                             << arg_is_buffer[i] << "\n";
@@ -1191,28 +1258,18 @@ WEAK int halide_opencl_run(void *user_context,
             cl_mem mem = ((device_handle *)((halide_buffer_t *)this_arg)->device)->mem;
             uint64_t offset = ((device_handle *)((halide_buffer_t *)this_arg)->device)->offset;
 
-            if (offset != 0) {
-                cl_buffer_region region = {(size_t)offset, ((halide_buffer_t *)this_arg)->size_in_bytes()};
-                // The sub-buffer encompasses the linear range of addresses that
-                // span the crop.
-                mem = clCreateSubBuffer(mem, CL_MEM_READ_WRITE, CL_BUFFER_CREATE_TYPE_REGION, &region, &err);
-                sub_buffers[sub_buffers_saved++] = mem;
-                debug(user_context) << "Create subbuffer " << (void *)mem << ": "
-                                    << "offset=" << region.origin << ", size=" << region.size << "\n";
-            }
+            debug(user_context) << "Mapped dev handle is: " << (void *)mem
+                                << ", offset: " << offset << "\n";
+            err = clSetKernelArg(f, cl_arg_idx++, sizeof(mem), &mem);
             if (err == CL_SUCCESS) {
-                debug(user_context) << "Mapped dev handle is: " << (void *)mem << "\n";
-                err = clSetKernelArg(f, i, sizeof(mem), &mem);
+                err = clSetKernelArg(f, cl_arg_idx++, sizeof(offset), &offset);
             }
         } else {
-            err = clSetKernelArg(f, i, arg_sizes[i], this_arg);
+            err = clSetKernelArg(f, cl_arg_idx++, arg_sizes[i], this_arg);
         }
 
         if (err != CL_SUCCESS) {
-            for (int sub_buf_index = 0; sub_buf_index < sub_buffers_saved; sub_buf_index++) {
-                clReleaseMemObject(sub_buffers[sub_buf_index]);
-            }
-            free(sub_buffers);
+            clReleaseKernel(f);
             return error_opencl(user_context, err, "clSetKernelArg failed");
         }
         i++;
@@ -1220,9 +1277,10 @@ WEAK int halide_opencl_run(void *user_context,
     // Set the shared mem buffer last
     // Always set at least 1 byte of shmem, to keep the launch happy
     debug(user_context)
-        << "    clSetKernelArg " << i << " " << shared_mem_bytes << " [nullptr]\n";
-    err = clSetKernelArg(f, i, (shared_mem_bytes > 0) ? shared_mem_bytes : 1, nullptr);
+        << "    clSetKernelArg " << cl_arg_idx << " " << shared_mem_bytes << " [nullptr]\n";
+    err = clSetKernelArg(f, cl_arg_idx, (shared_mem_bytes > 0) ? shared_mem_bytes : 1, nullptr);
     if (err != CL_SUCCESS) {
+        clReleaseKernel(f);
         return error_opencl(user_context, err, "clSetKernelArg failed");
     }
 
@@ -1238,14 +1296,8 @@ WEAK int halide_opencl_run(void *user_context,
                                  0, nullptr, nullptr);
     debug(user_context) << get_opencl_error_name(err) << "\n";
 
-    // Now that the kernel is enqueued, OpenCL is holding its own
-    // references to sub buffers and the local ones can be released.
-    for (int sub_buf_index = 0; sub_buf_index < sub_buffers_saved; sub_buf_index++) {
-        clReleaseMemObject(sub_buffers[sub_buf_index]);
-    }
-    free(sub_buffers);
-
     if (err != CL_SUCCESS) {
+        clReleaseKernel(f);
         return error_opencl(user_context, err, "clEnqueueNDRangeKernel failed");
     }
 
@@ -1574,6 +1626,7 @@ WEAK halide_device_interface_impl_t opencl_device_interface_impl = {
     halide_opencl_device_release_crop,
     halide_opencl_wrap_cl_mem,
     halide_opencl_detach_cl_mem,
+    nullptr,
 };
 
 WEAK halide_device_interface_t opencl_device_interface = {
@@ -1974,6 +2027,7 @@ WEAK halide_device_interface_impl_t opencl_image_device_interface_impl = {
     halide_opencl_image_device_release_crop,
     halide_opencl_image_wrap_cl_mem,
     halide_opencl_detach_cl_mem,
+    nullptr,
 };
 
 WEAK halide_device_interface_t opencl_image_device_interface = {
