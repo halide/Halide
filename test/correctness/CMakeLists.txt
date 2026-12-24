@@ -321,7 +321,6 @@ tests(
     pointer_arithmetic.cpp
     popc_clz_ctz_bounds.cpp
     powerpc_cpu_detect.cpp
-    precompute.cpp
     precompute_compute_at.cpp
     precompute_output.cpp
     precompute_param.cpp
@@ -658,6 +657,7 @@ tests(
     newtons_method.cpp
     parallel_gpu_nested.cpp
     param.cpp
+    precompute.cpp
     reduction_non_rectangular.cpp
     register_shuffle.cpp
     round.cpp
