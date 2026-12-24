@@ -1,4 +1,8 @@
-# TODO: Remove when Ubuntu 26.04 support ships: https://github.com/rhysd/actionlint/pull/683
+# TODO: Remove ubuntu-26.04 when support ships: https://github.com/rhysd/actionlint/pull/683
 self-hosted-runner:
   labels:
     - ubuntu-26.04
+    - gpu
+    - nvidia
+    - d3d12
+    - vulkan

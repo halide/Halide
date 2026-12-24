@@ -32,6 +32,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  CUDA_SDK_VERSION: "12.9.1"
   EMSDK_VERSION: "7.0.5"
   HEXAGON_SDK_VERSION: "6.7.0.0"
   HEXAGON_SDK_SHA256: "00725fc449916d7b9af2c2a3c6b54d61f3c872d5dbc1d3ca3fd2f839b1d5dc70"
@@ -224,6 +225,8 @@ jobs:
             -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
           ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
             -L "performance|autoschedulers_cpu" --repeat until-pass:5
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
 
       - name: Test (no SSE4.1)
         run: |
@@ -779,3 +782,223 @@ jobs:
             ( cd "$method" && ./build.sh )
             ctest --test-dir "$method/${test_dir[$method]}" --output-on-failure
           done
+
+  build-linux-64-gpu-bundles:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
+    name: build linux-64 gpu bundles / ${{ matrix.uv_group }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-${{ matrix.uv_group }}
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev ocl-icd-opencl-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache minimal CUDA SDK
+        id: cache-cuda-sdk
+        uses: actions/cache@v5
+        with:
+          path: ~/cuda-sdk
+          key: cuda-sdk-linux-x64-${{ env.CUDA_SDK_VERSION }}-${{ hashFiles('.github/scripts/install-cuda-sdk.sh') }}
+
+      - name: Install minimal CUDA SDK
+        if: steps.cache-cuda-sdk.outputs.cache-hit != 'true'
+        run: .github/scripts/install-cuda-sdk.sh linux "${HOME}/cuda-sdk"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-linux-x64-apps-
+            vcpkg-archives-linux-x64-
+
+      - name: Build and package GPU JIT bundle
+        run: |
+          cmake -G Ninja -S test -B build-gpu-jit \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=cmake \
+            -DWITH_TEST_CORRECTNESS=ON \
+            -DWITH_TEST_PERFORMANCE=ON \
+            -DWITH_TEST_GENERATOR=OFF \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build-gpu-jit --target build_gpu
+          cmake --install build-gpu-jit --component Halide_GPUTests --prefix "${GITHUB_WORKSPACE}/bundle-jit"
+          driver_libs="$(find bundle-jit \( -iname 'libcuda.so*' -o -iname 'libnvidia-*.so*' -o -iname 'libOpenCL.so*' -o -iname 'libvulkan.so*' \) -print)"
+          if [[ -n "${driver_libs}" ]]; then
+            echo "ERROR: GPU driver libraries must not be bundled in Halide_GPUTests:" >&2
+            echo "${driver_libs}" >&2
+            exit 1
+          fi
+          tar --use-compress-program="xz -T0 -3" -cf gpu-jit.tar.xz -C bundle-jit .
+          ls -lh gpu-jit.tar.xz
+          rm -rf build-gpu-jit bundle-jit
+
+      - name: Upload GPU JIT bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-jit-linux-64-${{ matrix.uv_group }}
+          path: gpu-jit.tar.xz
+          retention-days: 1
+          compression-level: 0
+
+      - name: Build and package GPU AOT bundle (cuda)
+        run: |
+          rm -f gpu-jit.tar.xz
+          CUDA_SDK_DIR="${HOME}/cuda-sdk" \
+            .github/scripts/build-gpu-aot-bundle.sh linux cuda cmake-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
+          tar --use-compress-program="xz -T0 -3" -cf gpu-aot-cuda.tar.xz -C bundle-aot-cuda .
+          ls -lh gpu-aot-cuda.tar.xz
+          rm -rf bundle-aot-cuda
+
+      - name: Upload GPU AOT bundle (cuda)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-linux-64-${{ matrix.uv_group }}-cuda
+          path: gpu-aot-cuda.tar.xz
+          retention-days: 1
+          compression-level: 0
+
+      - name: Build and package GPU AOT bundle (opencl)
+        if: matrix.uv_group == 'ci-llvm-main'
+        run: |
+          rm -f gpu-aot-cuda.tar.xz
+          .github/scripts/build-gpu-aot-bundle.sh linux opencl cmake-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
+          tar --use-compress-program="xz -T0 -3" -cf gpu-aot-opencl.tar.xz -C bundle-aot-opencl .
+          ls -lh gpu-aot-opencl.tar.xz
+          rm -rf bundle-aot-opencl
+
+      - name: Upload GPU AOT bundle (opencl)
+        if: matrix.uv_group == 'ci-llvm-main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-linux-64-ci-llvm-main-opencl
+          path: gpu-aot-opencl.tar.xz
+          retention-days: 1
+          compression-level: 0
+
+  linux-64-gpu:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64-gpu-bundles
+    name: linux-64 gpu / ${{ matrix.backend }} (${{ matrix.uv_group }})
+    runs-on: [ self-hosted, linux, x64, gpu, nvidia ]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - uv_group: ci-llvm-main
+            backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: true
+          - uv_group: ci-llvm-23
+            backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: false
+          - uv_group: ci-llvm-22
+            backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: false
+          - uv_group: ci-llvm-main
+            backend: opencl
+            gpu_target: host-opencl
+            run_multi_gpu: false
+
+    steps:
+      - name: Download GPU JIT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-jit-linux-64-${{ matrix.uv_group }}
+
+      - name: Download GPU AOT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-aot-linux-64-${{ matrix.uv_group }}-${{ matrix.backend }}
+
+      - name: Extract bundles and log GPU info
+        run: |
+          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+          mkdir -p gpu-jit gpu-aot
+          tar -xJf gpu-jit.tar.xz -C gpu-jit
+          tar -xJf "gpu-aot-${{ matrix.backend }}.tar.xz" -C gpu-aot
+          rm -f gpu-jit.tar.xz "gpu-aot-${{ matrix.backend }}.tar.xz"
+
+      - name: Run GPU JIT correctness tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure
+          -LE "performance|correctness_multi_gpu"
+          -E "interpolate|lens_blur|unsharp"
+          -j "$(nproc)"
+
+      - name: Run multi-GPU test
+        if: matrix.run_multi_gpu
+        env:
+          HL_JIT_TARGET: host-cuda-opencl
+        run: ctest --test-dir gpu-jit --output-on-failure -L "correctness_multi_gpu"
+
+      - name: Run GPU JIT performance tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure
+          -L "performance" --repeat until-pass:5
+
+      - name: Run GPU AOT generator tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure
+          -LE "autoschedulers_cuda"
+          -E "interpolate|lens_blur|unsharp"
+          -j "$(nproc)"
+
+      - name: Run GPU AOT CUDA autoscheduler demos
+        if: matrix.backend == 'cuda'
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure
+          -L "autoschedulers_cuda" --repeat until-pass:5
+
+      - name: Run GPU AOT apps
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/apps --output-on-failure
+          -LE "slow_tests" --timeout 3600
