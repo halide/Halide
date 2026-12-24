@@ -278,6 +278,7 @@ tests(
     many_updates.cpp
     memoize_cloned.cpp
     memoize_different_compute_store.cpp
+    memoize_evict_in_use.cpp
     memoize_output_invalid.cpp
     memoize_prune_in_use.cpp
     memoize_redefine_eviction_key.cpp
@@ -833,6 +834,7 @@ set_target_properties(
     correctness_many_small_extern_stages
     correctness_memoize
     correctness_memoize_cloned
+    correctness_memoize_evict_in_use
     correctness_multiple_outputs_extern
     correctness_nested_parallel_stack
     correctness_non_nesting_extern_bounds_query
