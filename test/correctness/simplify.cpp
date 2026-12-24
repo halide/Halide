@@ -3205,6 +3205,54 @@ int main(int argc, char **argv) {
     }
 
     {
+        Expr sema = Variable::make(type_of<halide_semaphore_t *>(), "sema");
+        Expr sema2 = Variable::make(type_of<halide_semaphore_t *>(), "sema2");
+        Expr i = Variable::make(Int(32), "i");
+        Expr impure = Call::make(Int(32), "impure_fn", {}, Call::Extern);
+
+        // Iterated no-op acquire with loop-invariant semaphore and count simplifies.
+        check(For::make("i", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, 2, Evaluate::make(0))),
+              Acquire::make(sema, 8, Evaluate::make(0)));
+
+        // When loop extent is not statically non-negative, guard against negative counts.
+        check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, 2, Evaluate::make(0))),
+              IfThenElse::make(0 <= x, Acquire::make(sema, x * 2 + 2, Evaluate::make(0))));
+
+        // Must not drop the loop when the acquire count or semaphore depends on the loop var.
+        Stmt loop_var_count = For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                        Acquire::make(sema, i + 1, Evaluate::make(0)));
+        check(loop_var_count, loop_var_count);
+
+        Stmt loop_var_count_2 = For::make("i", 0, 1, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                          Acquire::make(sema, i + 1, Evaluate::make(0)));
+        check(loop_var_count_2, loop_var_count_2);
+
+        Stmt loop_var_sema = For::make("i", 0, 1, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                       Acquire::make(select(i == 0, sema, sema2), 1, Evaluate::make(0)));
+        check(loop_var_sema, loop_var_sema);
+
+        // Single-iteration loops still collapse via LetStmt even if count uses the loop var.
+        check(For::make("i", 0, 0, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, i + 1, Evaluate::make(0))),
+              Acquire::make(sema, 1, Evaluate::make(0)));
+
+        // Must not collapse when count is impure.
+        Stmt impure_count = For::make("i", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                                      Acquire::make(sema, impure, Evaluate::make(0)));
+        check(impure_count, impure_count);
+
+        // Pure no-op bodies referencing the loop var must not leak the loop var.
+        check(For::make("i", 0, 3, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Acquire::make(sema, 2, Evaluate::make(i))),
+              Acquire::make(sema, 8, Evaluate::make(0)));
+        check(For::make("i", 0, x, ForType::Serial, Partition::Auto, DeviceAPI::None,
+                        Evaluate::make(i)),
+              Evaluate::make(0));
+    }
+
+    {
         check(concat_bits({x}), x);
     }
 

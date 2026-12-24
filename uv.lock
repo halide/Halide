@@ -479,6 +479,14 @@ dependencies = [
 requires-dist = [{ name = "numpy", specifier = ">=1.26" }]
 
 [[package]]
+name = "halide-v8"
+version = "12.4.254.21"
+source = { registry = "https://pypi.halide-lang.org/simple" }
+wheels = [
+    { url = "https://github.com/halide/pypi/releases/download/halide-v8%4012.4.254.21/halide_v8-12.4.254.21-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:553c2b7efb55d92e077ba4a4a8ea48d76fae29ed4c67151b1e7131d74f85e769" },
+]
+
+[[package]]
 name = "halide-workspace"
 version = "0"
 source = { virtual = "." }
@@ -580,6 +588,9 @@ ci-llvm-main = [
     { name = "scikit-build-core" },
     { name = "setuptools-scm" },
     { name = "tbump" },
+]
+ci-wasm = [
+    { name = "halide-v8", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 dev = [
     { name = "nanobind" },
@@ -714,6 +725,7 @@ ci-llvm-main = [
     { name = "setuptools-scm", specifier = ">=8.3.1" },
     { name = "tbump", specifier = ">=6.11" },
 ]
+ci-wasm = [{ name = "halide-v8", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", specifier = ">=12.4", index = "https://pypi.halide-lang.org/simple" }]
 dev = [
     { name = "nanobind", specifier = ">=2.11" },
     { name = "scikit-build-core", specifier = ">=1.0.3" },

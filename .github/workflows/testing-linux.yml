@@ -1,6 +1,7 @@
 name: Linux
 
 on:
+  workflow_dispatch:
   pull_request:
     types: [ opened, synchronize, reopened ]
     paths-ignore:
@@ -14,6 +15,7 @@ on:
       - ".lldbinit"
       - ".github/**"
       - "!.github/workflows/testing-linux.yml"
+      - "!.github/scripts/**"
       - "packaging/**"
       - "tools/halidoscope/**"
       - "**/Makefile"
@@ -28,23 +30,22 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  UV_HTTP_TIMEOUT: 120
+  CUDA_SDK_VERSION: "12.9.1"
+  EMSDK_VERSION: "7.0.5"
+  HEXAGON_SDK_VERSION: "6.7.0.0"
+  HEXAGON_SDK_SHA256: "00725fc449916d7b9af2c2a3c6b54d61f3c872d5dbc1d3ca3fd2f839b1d5dc70"
+
 jobs:
   linux:
     if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: linux-${{ matrix.bits }} / ${{ matrix.uv_group }}
+    name: linux-32 / ${{ matrix.uv_group }}
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        bits: [ "32" ]  # Intentionally not 64, as we haven't configured self-hosted runners for it yet.
         uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
-        include:
-          - bits: 32
-            arch: i686
-            python: cpython-3.12-linux-x86-gnu
-          # - bits: 64  # Intentionally not 64, as we haven't configured self-hosted runners for it yet.
-          #   arch: x86_64
-          #   python: cpython-3.12-linux-x86_64-gnu
 
     steps:
       - uses: actions/checkout@v7
@@ -53,67 +54,26 @@ jobs:
 
       - name: Install system dependencies
         run: |
-          if [[ "${{ matrix.bits }}" == "32" ]]; then
-            sudo dpkg --add-architecture i386
-          fi
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-
-          if [[ "${{ matrix.bits }}" == "32" ]]; then
-            apt_run sudo apt-get install -y -o Acquire::Retries=5 \
-              gcc-multilib \
-              g++-multilib \
-              libpython3.12-stdlib:i386 \
-              libpython3.12-dev:i386 \
-              libpng-dev:i386 \
-              libjpeg-dev:i386
-            # Unpack the interpreter privately rather than replacing system Python.
-            cd "$RUNNER_TEMP"
-            apt_run apt-get download -o Acquire::Retries=5 python3.12-minimal:i386
-            dpkg-deb --extract python3.12-minimal_*_i386.deb python32
-            echo "${RUNNER_TEMP}/python32/usr/bin" >> "$GITHUB_PATH"
-          else
-            apt_run sudo apt-get install -y -o Acquire::Retries=5 \
-              libpng-dev \
-              libjpeg-dev
-          fi
+          sudo dpkg --add-architecture i386
+          .github/scripts/apt-install.sh \
+            gcc-multilib \
+            g++-multilib \
+            libpython3.12-stdlib:i386 \
+            libpython3.12-dev:i386 \
+            libpng-dev:i386 \
+            libjpeg-dev:i386
+          # Unpack the interpreter privately rather than replacing system Python.
+          cd "$RUNNER_TEMP"
+          "${GITHUB_WORKSPACE}/.github/scripts/retry.sh" \
+            apt-get download -o Acquire::Retries=5 python3.12-minimal:i386
+          dpkg-deb --extract python3.12-minimal_*_i386.deb python32
+          echo "${RUNNER_TEMP}/python32/usr/bin" >> "$GITHUB_PATH"
 
       - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry setarch ${{ matrix.arch }} bash -ec "
-            CC='gcc -m${{ matrix.bits }}' CXX='g++ -m${{ matrix.bits }}' AR=gcc-ar RANLIB=gcc-ranlib \
-            uv sync --frozen --python '${{ matrix.python }}' --group '${{ matrix.uv_group }}' --no-install-workspace
+          .github/scripts/retry.sh setarch i686 bash -ec "
+            CC='gcc -m32' CXX='g++ -m32' AR=gcc-ar RANLIB=gcc-ranlib \
+            uv sync --frozen --python 'cpython-3.12-linux-x86-gnu' --group '${{ matrix.uv_group }}' --no-install-workspace
           "
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
@@ -121,8 +81,14 @@ jobs:
       - name: Configure LLVM
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
       - name: Configure CMake
-        run: cmake --preset ci-linux-x86-${{ matrix.bits }}
+        run: cmake --preset ci-linux-x86-32
 
       - name: Initial build
         run: cmake --build build
@@ -146,6 +112,528 @@ jobs:
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
+  build-linux-64:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    name: build linux-64 / ${{ matrix.uv_group }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev zstd
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group '${{ matrix.uv_group }}' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Configure CMake
+        run: >-
+          cmake --preset ci-linux-x86-64
+          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
+          -DWITH_TESTS=OFF
+          -DWITH_TUTORIALS=OFF
+          -DWITH_UTILS=OFF
+
+      - name: Build and install Halide
+        run: cmake --build build --target install
+
+      - name: Package Halide install
+        run: tar --zstd -cf halide-install.tar.zst -C install .
+
+      - name: Upload Halide install
+        uses: actions/upload-artifact@v7
+        with:
+          name: halide-linux-64-${{ matrix.uv_group }}
+          path: halide-install.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  linux-64-tests:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
+    name: linux-64 tests / ${{ matrix.uv_group }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-${{ matrix.uv_group }}
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Configure and build tests (host)
+        run: |
+          cmake -G Ninja -S test -B build-test \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=host
+          cmake --build build-test
+
+      - name: Test (host)
+        run: |
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "performance|autoschedulers_cpu" --repeat until-pass:5
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
+
+      - name: Test (no SSE4.1)
+        run: |
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-linux
+          cmake --build build-test --target build_correctness
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L correctness -j "$(nproc)"
+
+      - name: Test (SSE4.1)
+        run: |
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-linux-sse41
+          cmake --build build-test --target build_correctness
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L correctness -j "$(nproc)"
+
+  linux-64-apps:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
+    name: linux-64 apps & python / ${{ matrix.uv_group }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-${{ matrix.uv_group }}
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-linux-x64-apps-
+            vcpkg-archives-linux-x64-
+
+      - name: Build and test Python bindings
+        run: |
+          cmake -G Ninja -S python_bindings -B build-python \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DWITH_PYTHON_BINDINGS=OFF \
+            -DWITH_TESTS=ON \
+            -DWITH_TUTORIALS=ON
+          cmake --build build-python
+          ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+
+      - name: Build and test tutorials
+        run: |
+          cmake -G Ninja -S tutorial -B build-tutorial \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer
+          cmake --build build-tutorial
+          ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+
+      - name: Configure and build apps (host)
+        run: |
+          cmake -G Ninja -S apps -B build-apps \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DHalide_TARGET=host \
+            -DENABLE_APPS_HANNK=ON
+          cmake --build build-apps
+
+      - name: Test apps (host)
+        run: >-
+          ctest --test-dir build-apps --build-config RelWithDebInfo
+          --output-on-failure -LE slow_tests --timeout 3600
+
+  linux-64-hexagon:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
+    name: linux-64 / hexagon
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-ci-llvm-main
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-linux-x64-apps-
+            vcpkg-archives-linux-x64-
+
+      - name: Cache Hexagon SDK
+        id: cache-hexagon
+        uses: actions/cache@v5
+        with:
+          path: ~/hexagon-sdk
+          key: hexagon-sdk-${{ env.HEXAGON_SDK_VERSION }}-${{ env.HEXAGON_SDK_SHA256 }}
+
+      - name: Download Hexagon SDK
+        if: steps.cache-hexagon.outputs.cache-hit != 'true'
+        run: |
+          tarball="${RUNNER_TEMP}/hexagon-sdk-v${HEXAGON_SDK_VERSION}-amd64-lnx.tar.xz"
+          curl --fail --location --retry 3 --retry-delay 5 \
+            "https://github.com/snapdragon-toolchain/hexagon-sdk/releases/download/v${HEXAGON_SDK_VERSION}/hexagon-sdk-v${HEXAGON_SDK_VERSION}-amd64-lnx.tar.xz" \
+            -o "${tarball}"
+          echo "${HEXAGON_SDK_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "${HOME}/hexagon-sdk"
+          tar -xJf "${tarball}" --strip-components=1 -C "${HOME}/hexagon-sdk"
+          rm -f "${tarball}"
+
+      - name: Build Hexagon remote runtime (v68)
+        run: |
+          ndk_root="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [[ -z "${ndk_root}" || ! -d "${ndk_root}" ]]; then
+            echo "ERROR: Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          sdk_root="${HOME}/hexagon-sdk"
+          tools_dirs=( "${sdk_root}"/tools/HEXAGON_Tools/*/Tools )
+          tools_root="${tools_dirs[0]}"
+          if [[ ! -d "${tools_root}" ]]; then
+            echo "ERROR: HEXAGON_Tools not found under ${sdk_root}" >&2
+            exit 1
+          fi
+
+          cmake -G Ninja -S src/runtime/hexagon_remote -B build-hexagon-remote \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHEXAGON_SDK_ROOT="${sdk_root}" \
+            -DANDROID_NDK_ROOT="${ndk_root}"
+          cmake --build build-hexagon-remote --target hexagon_remote
+          cmake --install build-hexagon-remote \
+            --component Halide_Hexagon \
+            --prefix "${GITHUB_WORKSPACE}/hexagon-remote-install"
+
+          {
+            echo "HEXAGON_SDK_ROOT=${sdk_root}"
+            echo "ANDROID_NDK_ROOT=${ndk_root}"
+            echo "HL_HEXAGON_TOOLS=${tools_root}"
+            echo "HL_HEXAGON_SIM_REMOTE=${GITHUB_WORKSPACE}/hexagon-remote-install/bin/v68/hexagon_sim_remote"
+            echo "HL_HEXAGON_SIM_CYCLES=1"
+            echo "LD_LIBRARY_PATH=${GITHUB_WORKSPACE}/hexagon-remote-install/bin/host:${tools_root}/lib/iss${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and test (host-hvx)
+        run: |
+          cmake -G Ninja -S test -B build-test-hvx \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=host-hvx \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_PERFORMANCE=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build-test-hvx
+          ctest --test-dir build-test-hvx --build-config RelWithDebInfo --output-on-failure \
+            -L "correctness|generator" -j "$(nproc)"
+
+      - name: Build and test apps (host-hvx)
+        run: |
+          cmake -G Ninja -S apps -B build-apps-hvx \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DHalide_TARGET=host-hvx \
+            -DENABLE_APPS_HANNK=ON
+          cmake --build build-apps-hvx
+          ctest --test-dir build-apps-hvx --build-config RelWithDebInfo \
+            --output-on-failure -LE slow_tests --timeout 3600
+
+  linux-64-wasm-wabt:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
+    name: linux-64 / wasm (wabt)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "25"
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-ci-llvm-main
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Test (wasm_simd128, wabt JIT)
+        run: |
+          cmake -G Ninja -S test -B build-test-wasm \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128 \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_PERFORMANCE=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build-test-wasm
+          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
+            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+
+      - name: Test (wasm_mvponly, wabt JIT)
+        run: |
+          cmake -S test -B build-test-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_mvponly
+          cmake --build build-test-wasm
+          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
+            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+
+      - name: Test (wasm_simd128 + wasm_threads, generator)
+        run: |
+          cmake -S test -B build-test-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128-wasm_threads
+          cmake --build build-test-wasm --target build_generator
+          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
+            -L generator -j "$(nproc)"
+
+      - name: Build and test HelloWasm
+        working-directory: apps/HelloWasm
+        run: |
+          cmake -S . -B build -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+  linux-64-wasm-v8:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    name: linux-64 / wasm (v8)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "25"
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-llvm-main --group ci-wasm --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM and V8
+        run: |
+          echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+          echo "V8_ROOT=$(halide-v8 --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Build and test (wasm_simd128, V8 JIT)
+        run: |
+          cmake --preset ci-linux-x86-64 \
+            -DHalide_WASM_BACKEND=V8 \
+            -DV8_ROOT="${V8_ROOT}" \
+            -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128 \
+            -DWITH_PYTHON_BINDINGS=OFF \
+            -DWITH_TUTORIALS=OFF \
+            -DWITH_UTILS=OFF \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_PERFORMANCE=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
+            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+
+  linux-64-serialization:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    name: linux-64 / serialization
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-llvm-main --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Build and test (serialization JIT roundtrip)
+        run: |
+          cmake --preset ci-linux-x86-64 \
+            -DWITH_SERIALIZATION_JIT_ROUNDTRIP_TESTING=ON \
+            -DHalide_TARGET=host \
+            -DWITH_UTILS=OFF \
+            -DWITH_TEST_GENERATOR=OFF \
+            -DWITH_TEST_PERFORMANCE=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
+            -L "correctness|error|python|tutorial" -j "$(nproc)"
+          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
+            -L "autoschedulers_cpu" --repeat until-pass:5
+
   android-apps:
     # Deliberately its own job on Ubuntu (not folded into `macos`/HelloiOS's
     # job): unlike HelloiOS, cross-compiling for Android has no dependency on
@@ -157,66 +645,26 @@ jobs:
     # CMake configure (see app/src/main/cpp/CMakeLists.txt), so no separate
     # generator pre-build step is needed here.
     if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
     name: HelloAndroid app
     runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-ci-llvm-main
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
-
-      - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
-        run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --group ci-llvm-main --no-install-workspace
-          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
-
-      - name: Configure LLVM
-        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
-
-      - name: Configure CMake
-        run: >-
-          cmake --preset ci-linux-x86-64
-          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
-
-      - name: Build and install Halide
-        run: cmake --build build --target install
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev python3-dev
 
       - uses: actions/setup-java@v6
         with:
@@ -230,8 +678,7 @@ jobs:
       - name: Point Gradle at a CMake >= 3.28
         # AGP's own bundled/SDK-managed CMake package defaults to an older
         # version than Halide's CMake floor; point it at the system CMake
-        # (already >= 3.28, since building Halide itself above requires it)
-        # via the documented `cmake.dir` local.properties key instead.
+        # (already >= 3.28) via the documented `cmake.dir` local.properties key.
         run: |
           cmake_dir="$(dirname "$(dirname "$(command -v cmake)")")"
           echo "cmake.dir=${cmake_dir}" | tee apps/HelloAndroid/local.properties
@@ -286,66 +733,26 @@ jobs:
     # (see apps/HelloBaremetal/README.md) under QEMU with semihosting, rather
     # than only checking that they build for host.
     if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
     name: HelloBaremetal apps
     runs-on: ubuntu-24.04
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-ci-llvm-main
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev gcc-arm-none-eabi qemu-system-arm
-
-      - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
-        run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --group ci-llvm-main --no-install-workspace
-          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
-
-      - name: Configure LLVM
-        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
-
-      - name: Configure CMake
-        run: >-
-          cmake --preset ci-linux-x86-64
-          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
-
-      - name: Build and install Halide
-        run: cmake --build build --target install
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev python3-dev ninja-build gcc-arm-none-eabi qemu-system-arm
 
       - name: Build HelloBaremetal (host target)
         working-directory: apps/HelloBaremetal
@@ -375,3 +782,223 @@ jobs:
             ( cd "$method" && ./build.sh )
             ctest --test-dir "$method/${test_dir[$method]}" --output-on-failure
           done
+
+  build-linux-64-gpu-bundles:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64
+    name: build linux-64 gpu bundles / ${{ matrix.uv_group }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-linux-64-${{ matrix.uv_group }}
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.zst
+
+      - name: Install system dependencies
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev ocl-icd-opencl-dev
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-linux-x86_64-gnu --group ci-base --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache minimal CUDA SDK
+        id: cache-cuda-sdk
+        uses: actions/cache@v5
+        with:
+          path: ~/cuda-sdk
+          key: cuda-sdk-linux-x64-${{ env.CUDA_SDK_VERSION }}-${{ hashFiles('.github/scripts/install-cuda-sdk.sh') }}
+
+      - name: Install minimal CUDA SDK
+        if: steps.cache-cuda-sdk.outputs.cache-hit != 'true'
+        run: .github/scripts/install-cuda-sdk.sh linux "${HOME}/cuda-sdk"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-linux-x64-apps-
+            vcpkg-archives-linux-x64-
+
+      - name: Build and package GPU JIT bundle
+        run: |
+          cmake -G Ninja -S test -B build-gpu-jit \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
+            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
+            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
+            -DVCPKG_MANIFEST_FEATURES=developer \
+            -DHalide_BUILDING_IN_CI=ON \
+            -DHalide_TARGET=cmake \
+            -DWITH_TEST_CORRECTNESS=ON \
+            -DWITH_TEST_PERFORMANCE=ON \
+            -DWITH_TEST_GENERATOR=OFF \
+            -DWITH_TEST_AUTO_SCHEDULE=OFF \
+            -DWITH_TEST_WARNING=OFF \
+            -DWITH_TEST_RUNTIME=OFF \
+            -DWITH_TEST_FUZZ=OFF \
+            -DWITH_TEST_DEBUGGER=OFF
+          cmake --build build-gpu-jit --target build_gpu
+          cmake --install build-gpu-jit --component Halide_GPUTests --prefix "${GITHUB_WORKSPACE}/bundle-jit"
+          driver_libs="$(find bundle-jit \( -iname 'libcuda.so*' -o -iname 'libnvidia-*.so*' -o -iname 'libOpenCL.so*' -o -iname 'libvulkan.so*' \) -print)"
+          if [[ -n "${driver_libs}" ]]; then
+            echo "ERROR: GPU driver libraries must not be bundled in Halide_GPUTests:" >&2
+            echo "${driver_libs}" >&2
+            exit 1
+          fi
+          tar --use-compress-program="xz -T0 -3" -cf gpu-jit.tar.xz -C bundle-jit .
+          ls -lh gpu-jit.tar.xz
+          rm -rf build-gpu-jit bundle-jit
+
+      - name: Upload GPU JIT bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-jit-linux-64-${{ matrix.uv_group }}
+          path: gpu-jit.tar.xz
+          retention-days: 1
+          compression-level: 0
+
+      - name: Build and package GPU AOT bundle (cuda)
+        run: |
+          rm -f gpu-jit.tar.xz
+          CUDA_SDK_DIR="${HOME}/cuda-sdk" \
+            .github/scripts/build-gpu-aot-bundle.sh linux cuda cmake-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
+          tar --use-compress-program="xz -T0 -3" -cf gpu-aot-cuda.tar.xz -C bundle-aot-cuda .
+          ls -lh gpu-aot-cuda.tar.xz
+          rm -rf bundle-aot-cuda
+
+      - name: Upload GPU AOT bundle (cuda)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-linux-64-${{ matrix.uv_group }}-cuda
+          path: gpu-aot-cuda.tar.xz
+          retention-days: 1
+          compression-level: 0
+
+      - name: Build and package GPU AOT bundle (opencl)
+        if: matrix.uv_group == 'ci-llvm-main'
+        run: |
+          rm -f gpu-aot-cuda.tar.xz
+          .github/scripts/build-gpu-aot-bundle.sh linux opencl cmake-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
+          tar --use-compress-program="xz -T0 -3" -cf gpu-aot-opencl.tar.xz -C bundle-aot-opencl .
+          ls -lh gpu-aot-opencl.tar.xz
+          rm -rf bundle-aot-opencl
+
+      - name: Upload GPU AOT bundle (opencl)
+        if: matrix.uv_group == 'ci-llvm-main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-linux-64-ci-llvm-main-opencl
+          path: gpu-aot-opencl.tar.xz
+          retention-days: 1
+          compression-level: 0
+
+  linux-64-gpu:
+    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    needs: build-linux-64-gpu-bundles
+    name: linux-64 gpu / ${{ matrix.backend }} (${{ matrix.uv_group }})
+    runs-on: [ self-hosted, linux, x64, gpu, nvidia ]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - uv_group: ci-llvm-main
+            backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: true
+          - uv_group: ci-llvm-23
+            backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: false
+          - uv_group: ci-llvm-22
+            backend: cuda
+            gpu_target: host-cuda
+            run_multi_gpu: false
+          - uv_group: ci-llvm-main
+            backend: opencl
+            gpu_target: host-opencl
+            run_multi_gpu: false
+
+    steps:
+      - name: Download GPU JIT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-jit-linux-64-${{ matrix.uv_group }}
+
+      - name: Download GPU AOT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-aot-linux-64-${{ matrix.uv_group }}-${{ matrix.backend }}
+
+      - name: Extract bundles and log GPU info
+        run: |
+          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+          mkdir -p gpu-jit gpu-aot
+          tar -xJf gpu-jit.tar.xz -C gpu-jit
+          tar -xJf "gpu-aot-${{ matrix.backend }}.tar.xz" -C gpu-aot
+          rm -f gpu-jit.tar.xz "gpu-aot-${{ matrix.backend }}.tar.xz"
+
+      - name: Run GPU JIT correctness tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure
+          -LE "performance|correctness_multi_gpu"
+          -E "interpolate|lens_blur|unsharp"
+          -j "$(nproc)"
+
+      - name: Run multi-GPU test
+        if: matrix.run_multi_gpu
+        env:
+          HL_JIT_TARGET: host-cuda-opencl
+        run: ctest --test-dir gpu-jit --output-on-failure -L "correctness_multi_gpu"
+
+      - name: Run GPU JIT performance tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure
+          -L "performance" --repeat until-pass:5
+
+      - name: Run GPU AOT generator tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure
+          -LE "autoschedulers_cuda"
+          -E "interpolate|lens_blur|unsharp"
+          -j "$(nproc)"
+
+      - name: Run GPU AOT CUDA autoscheduler demos
+        if: matrix.backend == 'cuda'
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure
+          -L "autoschedulers_cuda" --repeat until-pass:5
+
+      - name: Run GPU AOT apps
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/apps --output-on-failure
+          -LE "slow_tests" --timeout 3600
