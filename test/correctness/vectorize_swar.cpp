@@ -136,6 +136,7 @@ class FindNarrowVectorOps : public IRVisitor {
 
     const std::string &func;
     const int lane_bits, word_bits;
+    const int allow_predicated_tail_lanes;
     int in_producer = 0;
 
     void check(const Expr &e) {
@@ -188,6 +189,21 @@ class FindNarrowVectorOps : public IRVisitor {
         IRVisitor::visit(op);
     }
 
+    void visit(const Store *op) override {
+        // When an inner GuardWithIf SWAR loop scalarizes its partial-word tail
+        // into a serial loop over individual lanes, an enclosing SIMD loop can
+        // predicate and vectorize that scalarized tail across the outer SIMD
+        // lanes (producing a predicated store of `simd_lanes` narrow elements,
+        // whereas full SWAR words store `swar_lanes * simd_lanes` elements).
+        if (in_producer && allow_predicated_tail_lanes > 0 &&
+            !is_const_one(op->predicate) &&
+            op->value.type().bits() == lane_bits &&
+            op->value.type().lanes() == allow_predicated_tail_lanes) {
+            return;
+        }
+        IRVisitor::visit(op);
+    }
+
     // A narrowing cast of a per-word scalar (e.g. the base of a ramp, to be
     // splatted across the word) is legitimate, so casts only count as words.
     void visit(const Cast *op) override {
@@ -201,8 +217,10 @@ public:
     std::vector<Expr> narrow_ops;
     bool found_producer = false, found_word_vectors = false;
 
-    FindNarrowVectorOps(const std::string &func, int lane_bits, int word_bits)
-        : func(func), lane_bits(lane_bits), word_bits(word_bits) {
+    FindNarrowVectorOps(const std::string &func, int lane_bits, int word_bits,
+                        int allow_predicated_tail_lanes = 0)
+        : func(func), lane_bits(lane_bits), word_bits(word_bits),
+          allow_predicated_tail_lanes(allow_predicated_tail_lanes) {
     }
 };
 
@@ -210,11 +228,12 @@ class FindNarrowVectorOpsPass : public IRMutator {
 public:
     std::string func;
     int lane_bits, word_bits;
+    int allow_predicated_tail_lanes;
     bool ok = false;
 
     using IRMutator::mutate;
     Stmt mutate(const Stmt &s) override {
-        FindNarrowVectorOps finder(func, lane_bits, word_bits);
+        FindNarrowVectorOps finder(func, lane_bits, word_bits, allow_predicated_tail_lanes);
         s.accept(&finder);
         ok = finder.found_producer && finder.narrow_ops.empty() && finder.found_word_vectors;
         if (!finder.found_producer) {
@@ -225,16 +244,19 @@ public:
         return s;
     }
 
-    FindNarrowVectorOpsPass(const std::string &func, int lane_bits, int word_bits)
-        : func(func), lane_bits(lane_bits), word_bits(word_bits) {
+    FindNarrowVectorOpsPass(const std::string &func, int lane_bits, int word_bits,
+                            int allow_predicated_tail_lanes = 0)
+        : func(func), lane_bits(lane_bits), word_bits(word_bits),
+          allow_predicated_tail_lanes(allow_predicated_tail_lanes) {
     }
 };
 
 // Compile the pipeline, checking that the producer of swar_func, vectorized
 // with Vector::SWAR inside a SIMD loop, computes on SIMD vectors of
 // words of packed lanes rather than on SIMD vectors of the lanes.
-bool check_words_in_simd(Pipeline p, const Func &swar_func, int lane_bits, int word_bits) {
-    FindNarrowVectorOpsPass checker(swar_func.name(), lane_bits, word_bits);
+bool check_words_in_simd(Pipeline p, const Func &swar_func, int lane_bits, int word_bits,
+                         int allow_predicated_tail_lanes = 0) {
+    FindNarrowVectorOpsPass checker(swar_func.name(), lane_bits, word_bits, allow_predicated_tail_lanes);
     p.add_custom_lowering_pass(&checker, nullptr);
     p.compile_jit();
     p.clear_custom_lowering_passes();
@@ -642,7 +664,9 @@ bool test_elementwise(const char *name, int lanes,
             .split(xw, xo, y, simd_lanes, TailStrategy::GuardWithIf)
             .vectorize(xi, Vector::SWAR)
             .vectorize(y);
-        if (!check_words_in_simd(Pipeline(f), f, sizeof(T) * 8, sizeof(T) * 8 * lanes)) {
+        const int allow_predicated_tail_lanes = (tail == TailStrategy::GuardWithIf) ? simd_lanes : 0;
+        if (!check_words_in_simd(Pipeline(f), f, sizeof(T) * 8, sizeof(T) * 8 * lanes,
+                                 allow_predicated_tail_lanes)) {
             printf("  in test %s with %d lanes in %d SIMD lanes\n", name, lanes, simd_lanes);
             return false;
         }

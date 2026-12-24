@@ -312,12 +312,22 @@ protected:
 
     Expr add_pending_predicate(const Expr &predicate) {
         Expr p = vectorized_pending_predicate();
-        const int lanes = std::max(predicate.type().lanes(), p.type().lanes());
-        if (lanes % predicate.type().lanes() != 0 || lanes % p.type().lanes() != 0) {
+        const int pred_lanes = predicate.type().lanes();
+        const int p_lanes = p.type().lanes();
+        if (pred_lanes % p_lanes != 0) {
             pending_predicate_failed = true;
             return predicate;
         }
-        return simplify(widen(predicate, lanes) && widen(p, lanes));
+        // pending_predicate is a scalar expression mutated at the current loop
+        // level, so its lanes correspond to loop iterations. When the Load or
+        // Store was already a K-lane vector before this loop (e.g. from an
+        // inner SWAR loop), VectorSubs lays out its K*M lanes as K
+        // concatenated M-lane vectors, so repeat p as a whole vector via
+        // Broadcast rather than repeating each lane in place.
+        if (p_lanes < pred_lanes) {
+            p = Broadcast::make(p, pred_lanes / p_lanes);
+        }
+        return simplify(predicate && p);
     }
 
     // Widen an expression to the given number of lanes.
@@ -488,7 +498,12 @@ protected:
             // Widen the true and false values, but we don't have to widen the condition
             true_value = widen(true_value, lanes);
             false_value = widen(false_value, lanes);
-            condition = widen(condition, lanes);
+            if (op->condition.type().is_scalar() && condition.type().lanes() < lanes) {
+                internal_assert(lanes % condition.type().lanes() == 0);
+                condition = Broadcast::make(condition, lanes / condition.type().lanes());
+            } else {
+                condition = widen(condition, lanes);
+            }
             return Select::make(condition, true_value, false_value);
         }
     }
