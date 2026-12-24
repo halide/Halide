@@ -19,10 +19,12 @@ if (CMAKE_SYSTEM_NAME MATCHES "Windows" AND VCPKG_APPLOCAL_DEPS)
     set(X_VCPKG_APPLOCAL_DEPS_SERIALIZED ON)
 endif ()
 
+option(ENABLE_APPS_DEFAULT "Default value of each ENABLE_APPS_<app> option" ON)
+
 if (WIN32)
     option(ENABLE_APPS_HANNK "Build apps/hannk" OFF)
 else ()
-    option(ENABLE_APPS_HANNK "Build apps/hannk" ON)
+    option(ENABLE_APPS_HANNK "Build apps/hannk" ${ENABLE_APPS_DEFAULT})
 endif ()
 
 function(_Halide_collect_subdirs dir out_var)
@@ -43,7 +45,7 @@ function(add_app app_name)
     cmake_parse_arguments(ARG "${options}" "" "" ${ARGN})
 
     string(TOUPPER "ENABLE_APPS_${app_name}" opt)
-    option(${opt} "Build apps/${app_name}" ON)
+    option(${opt} "Build apps/${app_name}" ${ENABLE_APPS_DEFAULT})
     if (NOT ${opt})
         return()
     endif ()

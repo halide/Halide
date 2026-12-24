@@ -369,10 +369,10 @@ DECLARE_NO_INITMOD(wasm_thread_id)
 #endif  // WITH_WEBASSEMBLY
 
 #ifdef WITH_RISCV
-// DECLARE_LL_INITMOD(riscv)
+DECLARE_LL_INITMOD(riscv)
 DECLARE_CPP_INITMOD(riscv_cpu_features)
 #else
-// DECLARE_NO_INITMOD(riscv)
+DECLARE_NO_INITMOD(riscv)
 DECLARE_NO_INITMOD(riscv_cpu_features)
 #endif  // WITH_RISCV
 
@@ -1341,6 +1341,9 @@ std::unique_ptr<llvm::Module> get_initial_module_for_target(Target t, llvm::LLVM
             }
             if (t.arch == Target::POWERPC) {
                 modules.push_back(get_initmod_powerpc_ll(c));
+            }
+            if (t.arch == Target::RISCV) {
+                modules.push_back(get_initmod_riscv_ll(c));
             }
             if (t.arch == Target::Hexagon) {
                 modules.push_back(get_initmod_qurt_hvx(c, bits_64, debug));
