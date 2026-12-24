@@ -110,6 +110,16 @@ function(_Halide_finalize_gpu_test_bundle)
     if (DEFINED CUDAToolkit_BIN_DIR)
         list(APPEND _search_dirs "${CUDAToolkit_BIN_DIR}")
     endif ()
+    # find_package(CUDAToolkit) is often called inside a subdirectory (such as
+    # apps/cuda_mat_mul), where non-cache CUDAToolkit_LIBRARY_DIR is not visible
+    # at top-level scope. Fall back to the cache library paths it records.
+    foreach (_cuda_cache_var IN ITEMS CUDA_CUDART CUDA_cublas_LIBRARY CUDA_cublasLt_LIBRARY)
+        if (DEFINED ${_cuda_cache_var} AND EXISTS "${${_cuda_cache_var}}")
+            cmake_path(GET ${_cuda_cache_var} PARENT_PATH _cuda_lib_dir)
+            list(APPEND _search_dirs "${_cuda_lib_dir}")
+        endif ()
+    endforeach ()
+    list(REMOVE_DUPLICATES _search_dirs)
 
     if (WIN32)
         install(
@@ -128,6 +138,29 @@ function(_Halide_finalize_gpu_test_bundle)
             RUNTIME DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
             LIBRARY DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
+
+        # cublas64_*.dll can load cublasLt64_*.dll dynamically at runtime, so
+        # install it explicitly whenever building a CUDA bundle with cuBLAS.
+        if (
+            Halide_TARGET MATCHES "cuda"
+            AND DEFINED CUDA_cublasLt_LIBRARY
+            AND DEFINED CUDAToolkit_BIN_DIR
+        )
+            find_file(
+                _halide_cublas_lt_dll
+                NAMES cublasLt64_13.dll cublasLt64_12.dll cublasLt64_11.dll
+                HINTS "${CUDAToolkit_BIN_DIR}"
+                NO_DEFAULT_PATH
+            )
+            if (_halide_cublas_lt_dll)
+                install(
+                    FILES "${_halide_cublas_lt_dll}"
+                    DESTINATION bin
+                    COMPONENT Halide_GPUTests
+                    EXCLUDE_FROM_ALL
+                )
+            endif ()
+        endif ()
 
         # D3D12Compute SM 6.5 dynamically loads dxcompiler.dll (and dxil.dll)
         # via LoadLibrary at runtime, so runtime dependency scanning cannot
