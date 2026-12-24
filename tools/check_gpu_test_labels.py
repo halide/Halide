@@ -42,6 +42,7 @@ CORRECTNESS_ALLOWLIST: frozenset[str] = frozenset(
         "device_target_mismatch.cpp",
         "extern_device_function_with_no_target_support.cpp",
         "gpu_async_copy_errors.cpp",
+        "gpu_global_vector_load_codegen.cpp",
         "gpu_lanes_reduction_codegen.cpp",
         "gpu_shared_vector_codegen.cpp",
         "gpu_thread_extent_under_outer_split.cpp",
