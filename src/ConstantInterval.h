@@ -107,12 +107,19 @@ struct ConstantInterval {
     ConstantInterval operator-() const;
 
     /** Track what happens if a constant integer interval is forced to fit into
-     * a concrete integer type. */
+     * a concrete type. For floating-point types, each defined endpoint is
+     * rounded outward to the nearest representable integer in `t` (or dropped
+     * if it overflows `t` or `int64_t`). */
     void cast_to(const Type &t);
 
     /** Get constant integer bounds on a type. */
     static ConstantInterval bounds_of_type(Type);
 };
+
+/** Return [-2^p, 2^p], the largest contiguous range of integers that
+ * floating-point type `t` represents without rounding (where `p` is the
+ * significand precision including the implicit leading bit). */
+ConstantInterval float_exact_integer_bounds(Type t);
 
 /** Convert a symbolic Interval to a ConstantInterval, keeping only endpoints that
  * are already constant integers. A symbolic or infinite bound becomes unbounded.
