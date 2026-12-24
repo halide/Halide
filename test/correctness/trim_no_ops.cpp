@@ -177,6 +177,33 @@ int main(int argc, char **argv) {
         }
     }
 
+    printf("Running select on a limit of a type test\n");
+    {
+        // An update that selects on a parameter being equal to a limit of its
+        // type must not be trimmed away.
+        for (int value : {0, 5, 255}) {
+            Param<uint8_t> p;
+            p.set(value);
+
+            Func f, g;
+            Var x;
+            RDom r(0, 4);
+            g(x) = select(p == cast<uint8_t>(value), x + 10.0f, 0.0f);
+            f(x) = 0.0f;
+            f(r) += g(r);
+
+            Buffer<float> im = f.realize({4});
+            for (int x = 0; x < im.width(); x++) {
+                float correct = x + 10.0f;
+                if (im(x) != correct) {
+                    printf("im(%d) = %f instead of %f when p == %d\n",
+                           x, im(x), correct, value);
+                    return 1;
+                }
+            }
+        }
+    }
+
     // Test tiled iteration on the gpu if there is support for GPU.
     // The gpu loop variable should not depend on outer gpu loop var.
     if (!get_jit_target_from_environment().has_gpu_feature()) {
