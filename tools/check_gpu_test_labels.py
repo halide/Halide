@@ -52,6 +52,8 @@ CORRECTNESS_ALLOWLIST: frozenset[str] = frozenset(
         "target.cpp",
         "target_query.cpp",
         "thread_id_outside_block_id.cpp",
+        "vectorize_swar.cpp",
+        "vectorize_swar_errors.cpp",
         "vulkan_bool_minmax.cpp",
         "vulkan_bool_scalar_abi.cpp",
     }
