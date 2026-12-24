@@ -17,6 +17,7 @@
 #include "IROperator.h"
 #include "IRPrinter.h"
 #include "LLVM_Headers.h"
+#include "MatchMatmul.h"
 #include "OptimizeShuffles.h"
 #include "Simplify.h"
 #include "Substitute.h"
@@ -217,6 +218,7 @@ protected:
     Value *codegen_shuffle_indices(int bits, const std::vector<int> &indices);
     Value *codegen_whilelt(int total_lanes, int start, int end);
     void codegen_vector_reduce(const VectorReduce *, const Expr &) override;
+    bool codegen_matmul_vector_reduce(const VectorReduce *, const Expr &);
     bool codegen_dot_product_vector_reduce(const VectorReduce *, const Expr &);
     bool codegen_pairwise_vector_reduce(const VectorReduce *, const Expr &);
     bool codegen_across_vector_reduce(const VectorReduce *, const Expr &);
@@ -860,6 +862,15 @@ const ArmIntrinsic intrinsic_defs[] = {
     {nullptr, "sdot.v4i32.v16i8", Int(32, 4), "dot_product", {Int(32, 4), Int(8, 16), Int(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
     {nullptr, "udot.v4i32.v16i8", Int(32, 4), "dot_product", {Int(32, 4), UInt(8, 16), UInt(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
     {nullptr, "udot.v4i32.v16i8", UInt(32, 4), "dot_product", {UInt(32, 4), UInt(8, 16), UInt(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
+    // USDOT - Mixed-sign dot products (FEAT_I8MM). The unsigned operand comes first.
+    {nullptr, "usdot.v2i32.v8i8", Int(32, 2), "dot_product", {Int(32, 2), UInt(8, 8), Int(8, 8)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
+    {nullptr, "usdot.v4i32.v16i8", Int(32, 4), "dot_product", {Int(32, 4), UInt(8, 16), Int(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
+
+    // 2x2x8 8-bit matrix multiply-accumulate (FEAT_I8MM).
+    {nullptr, "smmla.v4i32.v16i8", Int(32, 4), "matmul_2x2x8", {Int(32, 4), Int(8, 16), Int(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
+    {nullptr, "ummla.v4i32.v16i8", Int(32, 4), "matmul_2x2x8", {Int(32, 4), UInt(8, 16), UInt(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
+    {nullptr, "ummla.v4i32.v16i8", UInt(32, 4), "matmul_2x2x8", {UInt(32, 4), UInt(8, 16), UInt(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
+    {nullptr, "usmmla.v4i32.v16i8", Int(32, 4), "matmul_2x2x8", {Int(32, 4), UInt(8, 16), Int(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveUnavailable},
     // SVE versions.
     {nullptr, "sdot.nxv4i32", Int(32, 4), "dot_product", {Int(32, 4), Int(8, 16), Int(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveNoPredicate | ArmIntrinsic::SveRequired},
     {nullptr, "udot.nxv4i32", Int(32, 4), "dot_product", {Int(32, 4), UInt(8, 16), UInt(8, 16)}, ArmIntrinsic::NoMangle | ArmIntrinsic::SveNoPredicate | ArmIntrinsic::SveRequired},
@@ -2815,6 +2826,9 @@ void CodeGen_ARM::codegen_vector_reduce(const VectorReduce *op, const Expr &init
         return;
     }
 
+    if (codegen_matmul_vector_reduce(op, init)) {
+        return;
+    }
     if (codegen_dot_product_vector_reduce(op, init)) {
         return;
     }
@@ -2825,6 +2839,61 @@ void CodeGen_ARM::codegen_vector_reduce(const VectorReduce *op, const Expr &init
         return;
     }
     CodeGen_CPU::codegen_vector_reduce(op, init);
+}
+
+bool CodeGen_ARM::codegen_matmul_vector_reduce(const VectorReduce *op, const Expr &init) {
+    // smmla, ummla and usmmla compute a 2x2 tile of 32-bit dot products of
+    // 8-bit values:
+    //   acc[2 * i + j] += sum_{k < 8} a[8 * i + k] * b[8 * j + k]
+    // where a and b each hold two rows of eight values.
+    if (!target.has_feature(Target::ARMI8MM) ||
+        target.bits != 64 ||
+        target_vscale() != 0 ||
+        !(op->type == Int(32, 4) || op->type == UInt(32, 4))) {
+        return false;
+    }
+
+    MatmulMatch match = match_matmul_vector_reduce(op, /*M=*/2, /*N=*/2);
+    if (!match || match.K != 8) {
+        return false;
+    }
+
+    Expr a = match.a.expr;
+    Expr b = match.b.expr;
+    Type ta = a.type().element_of();
+    Type tb = b.type().element_of();
+    if (!ta.is_int_or_uint() || ta.bits() != 8 ||
+        !tb.is_int_or_uint() || tb.bits() != 8) {
+        return false;
+    }
+    if (op->type.is_uint() && !(ta.is_uint() && tb.is_uint())) {
+        return false;
+    }
+
+    Expr acc = init.defined() ? init : make_zero(op->type);
+
+    // usmmla needs the unsigned operand first. Swapping the operands
+    // computes the transpose of the tile, so transpose the accumulator on
+    // the way in and the result on the way out.
+    const vector<int> transpose = {0, 2, 1, 3};
+    bool transposed = ta.is_int() && tb.is_uint();
+    if (transposed) {
+        std::swap(a, b);
+        acc = Shuffle::make({acc}, transpose);
+    }
+
+    Value *v = call_overloaded_intrin(op->type, "matmul_2x2x8", {acc, a, b});
+    if (!v) {
+        return false;
+    }
+    if (transposed) {
+        string n = unique_name('t');
+        sym_push(n, v);
+        v = codegen(Shuffle::make({Variable::make(op->type, n)}, transpose));
+        sym_pop(n);
+    }
+    value = v;
+    return true;
 }
 
 bool CodeGen_ARM::codegen_dot_product_vector_reduce(const VectorReduce *op, const Expr &init) {
@@ -2851,6 +2920,9 @@ bool CodeGen_ARM::codegen_dot_product_vector_reduce(const VectorReduce *op, cons
         {VectorReduce::Add, 4, i64(widening_mul(wild_i16x_, wild_i16x_)), "dot_product", Target::SVE2},
         {VectorReduce::Add, 4, i64(widening_mul(wild_u16x_, wild_u16x_)), "dot_product", Target::SVE2},
         {VectorReduce::Add, 4, u64(widening_mul(wild_u16x_, wild_u16x_)), "dot_product", Target::SVE2},
+        // Mixed-sign dot products.
+        {VectorReduce::Add, 4, i32(widening_mul(wild_u8x_, wild_i8x_)), "dot_product", Target::ARMI8MM},
+        {VectorReduce::Add, 4, i32(widening_mul(wild_i8x_, wild_u8x_)), "dot_product", Target::ARMI8MM},
         // A sum is the same as a dot product with a vector of ones, and this appears to
         // be a bit faster.
         {VectorReduce::Add, 4, i32(wild_i8x_), "dot_product", Target::ARMDotProd, {1}},
@@ -2891,7 +2963,14 @@ bool CodeGen_ARM::codegen_dot_product_vector_reduce(const VectorReduce *op, cons
                 i = make_zero(op->type);
             }
 
-            if (const Shuffle *s = matches[0].as<Shuffle>()) {
+            if (matches[0].type() != matches[1].type()) {
+                // The mixed-sign dot product (usdot) takes its unsigned
+                // operand first, so we can't move a broadcast as below. LLVM
+                // matches a broadcast unsigned operand to the indexed sudot.
+                if (matches[0].type().is_int()) {
+                    std::swap(matches[0], matches[1]);
+                }
+            } else if (const Shuffle *s = matches[0].as<Shuffle>()) {
                 if (s->is_broadcast()) {
                     // LLVM wants the broadcast as the second operand for the broadcasting
                     // variant of udot/sdot.
@@ -3166,6 +3245,9 @@ string CodeGen_ARM::mattrs() const {
     }
     if (target.has_feature(Target::ARMDotProd)) {
         attrs.emplace_back("+dotprod");
+    }
+    if (target.has_feature(Target::ARMI8MM)) {
+        attrs.emplace_back("+i8mm");
     }
     if (target.bits == 32) {
         if (target.has_feature(Target::ARMv7s)) {

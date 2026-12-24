@@ -243,6 +243,7 @@ tests(
     input_larger_than_two_gigs.cpp
     input_param_func_name_collision.cpp
     inspect_loop_level.cpp
+    int8_tile_matmul.cpp
     integer_powers.cpp
     interleave.cpp
     internal_linkage.cpp
@@ -276,6 +277,7 @@ tests(
     many_inlined_selects.cpp
     many_small_extern_stages.cpp
     many_updates.cpp
+    match_matmul.cpp
     memoize_cloned.cpp
     memoize_different_compute_store.cpp
     memoize_output_invalid.cpp
@@ -286,6 +288,7 @@ tests(
     mismatch_runtime_streaming_vscale.cpp
     mismatch_runtime_vscale.cpp
     missing_args.cpp
+    mixed_sign_dot_product.cpp
     mod.cpp
     modulus_remainder.cpp
     multi_output_pipeline_with_bad_sizes.cpp
