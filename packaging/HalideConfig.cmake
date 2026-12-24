@@ -56,6 +56,9 @@ endif ()
 ##
 
 set(Halide_HOST_TARGET @Halide_HOST_TARGET@)
+# Stash the sibling HalideAutoschedulers package location so add_halide_library()
+# can lazily load autoscheduler plugins even when Halide was located via Halide_DIR.
+set(_Halide_AUTOSCHEDULERS_DIR "@PACKAGE_Halide_INSTALL_AUTOSCHEDULERSDIR@")
 
 include(${CMAKE_CURRENT_LIST_DIR}/Halide-targets.cmake)
 include(${CMAKE_CURRENT_LIST_DIR}/HalideTargetHelpers.cmake)

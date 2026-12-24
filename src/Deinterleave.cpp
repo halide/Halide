@@ -279,11 +279,20 @@ private:
     }
 
     Expr visit(const Call *op) override {
-        // Vector calls are always parallel across the lanes, so we
-        // can just deinterleave the args.
-
-        // Beware of intrinsics for which this is not true!
         Type t = op->type.with_lanes(new_lanes);
+        if (op->is_intrinsic(Call::dynamic_shuffle) && new_lanes > 1) {
+            // The lookup table is not lane-parallel with the result; only
+            // the indices are (and dynamic_shuffle requires a vector result).
+            std::vector<Expr> args = op->args;
+            args[1] = mutate(args[1]);
+            return Call::make(t, op->name, args, op->call_type,
+                              op->func, op->value_index, op->image, op->param);
+        }
+        if (!op->is_lanewise()) {
+            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
+        }
+        // Vector calls are otherwise parallel across the lanes, so we
+        // can just deinterleave the args.
         auto args = mutate(op->args);
         return Call::make(t, op->name, args, op->call_type,
                           op->func, op->value_index, op->image, op->param);

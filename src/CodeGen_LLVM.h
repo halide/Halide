@@ -200,6 +200,11 @@ protected:
      * nor in the Halide::Runtime::Internal namespace. */
     std::set<std::string> runtime_symbols;
 
+    /** Embedded lookup-table buffer data laid out in a page-aligned region
+     * by place_lookup_tables(), keyed by buffer name. */
+    std::map<std::string, llvm::Constant *> placed_lookup_tables;
+    void place_lookup_tables(const Module &input);
+
     llvm::Function *function = nullptr;
     llvm::LLVMContext *context = nullptr;
     std::unique_ptr<llvm::IRBuilder<llvm::ConstantFolder, llvm::IRBuilderDefaultInserter>> builder;
@@ -583,6 +588,14 @@ protected:
                              llvm::Function *intrin, std::vector<llvm::Value *>,
                              bool is_reduction = false);
     // @}
+
+    /** Lower dynamic_shuffle using a table-lookup intrinsic. The table
+     * registers are already codegened and padded to the intrinsic's input
+     * widths. Replicate them alongside the uint8 indices so call_intrin can
+     * slice the arguments into calls returning intrin_lanes elements. */
+    llvm::Value *codegen_dynamic_shuffle(const Call *op, int intrin_lanes,
+                                         const std::string &intrin,
+                                         const std::vector<llvm::Value *> &tables);
 
     /** Take a slice of lanes out of an llvm vector. Pads with undefs
      * if you ask for more lanes than the vector has. */

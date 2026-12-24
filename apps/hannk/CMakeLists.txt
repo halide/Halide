@@ -254,6 +254,4 @@ foreach (t IN LISTS TEST_FILES)
     # Emscripten sets CMAKE_CROSSCOMPILING_TOOLCHAIN to NODE_JS_EXECUTABLE,
     # which ensures these tests will run in Node.
     add_test(NAME ${test_name} COMMAND compare_vs_tflite ${t} --benchmark 0)
-
-    set_tests_properties(${test_name} PROPERTIES LABELS hannk_tests)
 endforeach ()

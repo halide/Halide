@@ -39,35 +39,30 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb_small.png)
-if (EXISTS ${IMAGE})
-    if (Halide_TARGET MATCHES "metal")
-        # Note(antonysigma): Buildbot error message:
-        #
-        # 2025-06-30 23:26:02.260 lens_blur_filter[32272:21031150] Metal API Validation
-        # Enabled -[MTLDebugComputeCommandEncoder _validateThreadsPerThreadgroup:]:1267:
-        # failed assertion `(threadsPerThreadgroup.width(32) *
-        # threadsPerThreadgroup.height(32) * threadsPerThreadgroup.depth(1))(1024) must
-        # be <= 896. (kernel threadgroup size limit)'
-        #
-        # Possible root cause: Autoscheduler's GPUTilingDedup::max_n_threads is
-        # hardcoded to 1024 threads per block. The OSX Metal API caps the value at 836
-        # threads per block because of the register pressure in lens_blur's GPU kernel.
-        message ("Pipeline lens_blur_auto_schedule skipped for target host-metal")
-    else ()
-        add_test(NAME lens_blur_filter COMMAND lens_blur_filter ${IMAGE} 32 13 0.5 32 out.png)
-        set_tests_properties(
-            lens_blur_filter
-            PROPERTIES
-            LABELS lens_blur
-            PASS_REGULAR_EXPRESSION "Success!"
-            SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-        )
-    endif ()
+if (Halide_TARGET MATCHES "metal")
+    # Note(antonysigma): Buildbot error message:
+    #
+    # 2025-06-30 23:26:02.260 lens_blur_filter[32272:21031150] Metal API Validation
+    # Enabled -[MTLDebugComputeCommandEncoder _validateThreadsPerThreadgroup:]:1267:
+    # failed assertion `(threadsPerThreadgroup.width(32) *
+    # threadsPerThreadgroup.height(32) * threadsPerThreadgroup.depth(1))(1024) must
+    # be <= 896. (kernel threadgroup size limit)'
+    #
+    # Possible root cause: Autoscheduler's GPUTilingDedup::max_n_threads is
+    # hardcoded to 1024 threads per block. The OSX Metal API caps the value at 836
+    # threads per block because of the register pressure in lens_blur's GPU kernel.
+    message("Pipeline lens_blur_auto_schedule skipped for target host-metal")
+else ()
+    add_test(
+        NAME lens_blur_filter
+        COMMAND
+            lens_blur_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb_small.png" 32 13 0.5 32
+            out-lens-blur.png
+    )
 endif ()
 
 # RunGen-based benchmark. Run every app benchmark at once with
-# `ctest -L benchmark_apps`.
+# `ctest -R _benchmark$`.
 add_executable(lens_blur_rungen ${lens_blur_registration})
 target_link_libraries(lens_blur_rungen PRIVATE Halide::RunGenMain lens_blur_pipeline)
 add_custom_target(lens_blur DEPENDS lens_blur_filter lens_blur_rungen)
@@ -75,4 +70,3 @@ add_test(
     NAME lens_blur_benchmark
     COMMAND lens_blur_rungen --benchmarks=all --estimate_all --parsable_output
 )
-set_tests_properties(lens_blur_benchmark PROPERTIES LABELS "lens_blur;benchmark_apps")

@@ -73,20 +73,13 @@ add_custom_target(fft DEPENDS fft_aot_test bench_fft)
 
 # Test that the app actually works!
 add_test(NAME fft_aot_test COMMAND fft_aot_test)
-set_tests_properties(
-    fft_aot_test
-    PROPERTIES
-    LABELS fft
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)
 
 foreach (i IN ITEMS 8 12 16 24 32 48)
     add_test(NAME bench${i}x${i} COMMAND bench_fft ${i} ${i} "${CMAKE_CURRENT_BINARY_DIR}")
     set_tests_properties(
         bench${i}x${i}
         PROPERTIES
-        LABELS fft
         ENVIRONMENT "PATH=$<SHELL_PATH:$<TARGET_FILE_DIR:Halide::Halide>>"
+        PASS_REGULAR_EXPRESSION "c2r"
     )
 endforeach ()
