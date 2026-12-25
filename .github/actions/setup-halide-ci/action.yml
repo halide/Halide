@@ -37,6 +37,8 @@ runs:
   steps:
     - uses: astral-sh/setup-uv@v7
       if: inputs.python != ''
+      with:
+        enable-cache: false
 
     - name: Download Halide install (Linux)
       if: inputs.halide_artifact != '' && runner.os == 'Linux'

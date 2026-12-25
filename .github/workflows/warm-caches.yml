@@ -28,6 +28,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  EMSDK_VERSION: "7.0.5"
 
 jobs:
   warm-vcpkg:
@@ -130,6 +131,8 @@ jobs:
           steps.cache-base.outputs.cache-hit != 'true'
           && steps.cache-apps.outputs.cache-hit != 'true'
           && steps.cache-webgpu.outputs.cache-hit != 'true'
+        with:
+          enable-cache: false
 
       - uses: ./.github/actions/setup-msvc
         if: >-
@@ -267,3 +270,13 @@ jobs:
             echo "=== Warming apps vcpkg manifest ==="
             cmake "${apps_args[@]}"
           fi
+
+  warm-emsdk:
+    name: warm emsdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache

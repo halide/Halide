@@ -44,6 +44,8 @@ jobs:
           fetch-tags: true
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - uses: ./.github/actions/setup-msvc
       - uses: lukka/get-cmake@v4.5.2
         with:
@@ -351,6 +353,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - uses: ./.github/actions/setup-msvc
       - uses: actions/download-artifact@v8
         with:
@@ -423,6 +427,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - uses: actions/download-artifact@v8
         with:
           name: wheels-bin-${{ matrix.platform_tag }}
