@@ -983,45 +983,11 @@ WEAK int unwrap_buffer(struct halide_buffer_t *buf) {
 }
 
 extern "C" {
-void *__stdcall GetModuleHandleA(const char *lpModuleName);
-}
-
-WEAK int stdio_flush_registered = 0;
-
-WEAK void register_ucrt_stdio_flush() {
-    if (__atomic_exchange_n(&stdio_flush_registered, 1, __ATOMIC_ACQ_REL) != 0) {
-        return;
-    }
-
-    // D3DSCache.dll (loaded by D3D12Core.dll during pipeline state creation)
-    // can abort LdrShutdownProcess with STATUS_THREAD_IS_TERMINATING during
-    // DLL_PROCESS_DETACH if its background shader-cache thread is terminated
-    // while holding a lock during ExitProcess. Because dynamic UCRT flushes
-    // stdio streams in ucrtbase(d).dll's DLL_PROCESS_DETACH, buffered stdout
-    // is lost while the process still exits with code 0. Register _flushall
-    // via _crt_atexit so buffered streams are flushed before ExitProcess
-    // begins detaching DLLs. _flushall resides in ucrtbase(d).dll itself, so
-    // the callback remains valid even if this module or Halide.dll unloads.
-    const char *crt_dlls[] = {"ucrtbase.dll", "ucrtbased.dll"};
-    for (const char *dll : crt_dlls) {
-        void *ucrt = GetModuleHandleA(dll);
-        if (!ucrt) {
-            continue;
-        }
-        using atexit_fn_t = int (*)(void (*)());
-        using flush_fn_t = void (*)();
-        auto crt_atexit = (atexit_fn_t)halide_get_library_symbol(ucrt, "_crt_atexit");
-        auto flushall = (flush_fn_t)halide_get_library_symbol(ucrt, "_flushall");
-        if (crt_atexit && flushall) {
-            crt_atexit(flushall);
-        }
-    }
+WEAK void halide_internal_register_ucrt_stdio_flush();
 }
 
 WEAK void D3D12LoadDependencies(void *user_context) {
     TRACELOG;
-
-    register_ucrt_stdio_flush();
 
     const char *lib_names[] = {
         "d3d12.dll",
@@ -3454,7 +3420,7 @@ WEAK int halide_d3d12compute_device_free(void *user_context, halide_buffer_t *bu
 WEAK int halide_d3d12compute_initialize_kernels(void *user_context, void **state_ptr, const char *source, int source_size) {
     TRACELOG;
 
-    register_ucrt_stdio_flush();
+    halide_internal_register_ucrt_stdio_flush();
 
     D3D12ContextHolder d3d12_context(user_context, true);
 

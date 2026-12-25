@@ -18,6 +18,7 @@ int WIN32API MultiByteToWideChar(
     WCHAR *lpWideCharStr,
     int cchWideChar);
 WIN32API void *LoadLibraryW(const WCHAR *);
+WIN32API void *GetModuleHandleA(const char *);
 WIN32API void *GetProcAddress(void *, const char *);
 WIN32API unsigned SetErrorMode(unsigned);
 #define SEM_FAILCRITICALERRORS 0x0001
@@ -58,12 +59,43 @@ namespace Internal {
 WEAK halide_get_symbol_t custom_get_symbol = halide_default_get_symbol;
 WEAK halide_load_library_t custom_load_library = halide_default_load_library;
 WEAK halide_get_library_symbol_t custom_get_library_symbol = halide_default_get_library_symbol;
+WEAK int ucrt_stdio_flush_registered = 0;
 
 }  // namespace Internal
 }  // namespace Runtime
 }  // namespace Halide
 
 extern "C" {
+
+WEAK void halide_internal_register_ucrt_stdio_flush() {
+    if (__atomic_exchange_n(&ucrt_stdio_flush_registered, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+
+    // GPU driver DLLs on Windows (e.g., D3DSCache.dll, NvMessageBus.dll) can
+    // abort LdrShutdownProcess with STATUS_THREAD_IS_TERMINATING during
+    // DLL_PROCESS_DETACH if a background driver thread is terminated while
+    // holding a lock during ExitProcess. Because dynamic UCRT flushes stdio
+    // streams in ucrtbase(d).dll's DLL_PROCESS_DETACH, buffered stdout is lost
+    // while the process still exits with code 0. Register _flushall via
+    // _crt_atexit so buffered streams are flushed before ExitProcess begins
+    // detaching DLLs. _flushall resides in ucrtbase(d).dll itself, so the
+    // callback remains valid even if this module or Halide.dll unloads.
+    const char *crt_dlls[] = {"ucrtbase.dll", "ucrtbased.dll"};
+    for (const char *dll : crt_dlls) {
+        void *ucrt = GetModuleHandleA(dll);
+        if (!ucrt) {
+            continue;
+        }
+        using atexit_fn_t = int (*)(void (*)());
+        using flush_fn_t = void (*)();
+        auto crt_atexit = (atexit_fn_t)GetProcAddress(ucrt, "_crt_atexit");
+        auto flushall = (flush_fn_t)GetProcAddress(ucrt, "_flushall");
+        if (crt_atexit && flushall) {
+            crt_atexit(flushall);
+        }
+    }
+}
 
 WEAK halide_get_symbol_t halide_set_custom_get_symbol(halide_get_symbol_t f) {
     halide_get_symbol_t result = custom_get_symbol;
@@ -88,6 +120,7 @@ WEAK void *halide_get_symbol(const char *name) {
 }
 
 WEAK void *halide_load_library(const char *name) {
+    halide_internal_register_ucrt_stdio_flush();
     return custom_load_library(name);
 }
 
