@@ -166,7 +166,7 @@ jobs:
         with:
           name: halide-windows-64-${{ matrix.uv_group }}
           path: install
-          retention-days: 1
+          retention-days: 3
 
   windows-64-tests:
     if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
@@ -419,7 +419,7 @@ jobs:
         with:
           name: gpu-jit-windows-64-ci-llvm-main
           path: bundle-jit
-          retention-days: 1
+          retention-days: 3
 
       - name: Build GPU AOT bundle (cuda)
         run: |
@@ -432,7 +432,7 @@ jobs:
         with:
           name: gpu-aot-windows-64-ci-llvm-main-cuda
           path: bundle-aot-cuda
-          retention-days: 1
+          retention-days: 3
 
       - name: Build GPU AOT bundle (opencl)
         run: |
@@ -444,7 +444,7 @@ jobs:
         with:
           name: gpu-aot-windows-64-ci-llvm-main-opencl
           path: bundle-aot-opencl
-          retention-days: 1
+          retention-days: 3
 
       - name: Build GPU AOT bundle (d3d12)
         run: |
@@ -456,7 +456,7 @@ jobs:
         with:
           name: gpu-aot-windows-64-ci-llvm-main-d3d12
           path: bundle-aot-d3d12
-          retention-days: 1
+          retention-days: 3
 
       - name: Build GPU AOT bundle (d3d12-sm65)
         run: |
@@ -468,7 +468,7 @@ jobs:
         with:
           name: gpu-aot-windows-64-ci-llvm-main-d3d12-sm65
           path: bundle-aot-d3d12-sm65
-          retention-days: 1
+          retention-days: 3
 
       - name: Build GPU AOT bundle (vulkan)
         run: |
@@ -480,13 +480,13 @@ jobs:
         with:
           name: gpu-aot-windows-64-ci-llvm-main-vulkan
           path: bundle-aot-vulkan
-          retention-days: 1
+          retention-days: 3
 
   windows-64-gpu:
     if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     needs: build-windows-64-gpu-bundles
     name: windows-64 gpu / ${{ matrix.backend }} (ci-llvm-main)
-    runs-on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]
+    runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     defaults:
       run:
@@ -498,18 +498,23 @@ jobs:
           - backend: cuda
             gpu_target: host-cuda
             run_multi_gpu: true
+            runs_on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan, sm80 ]
           - backend: opencl
             gpu_target: host-opencl
             run_multi_gpu: false
+            runs_on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]
           - backend: d3d12
             gpu_target: host-d3d12compute
             run_multi_gpu: false
+            runs_on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]
           - backend: d3d12-sm65
             gpu_target: host-d3d12compute-hlsl_sm65
             run_multi_gpu: false
+            runs_on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]
           - backend: vulkan
             gpu_target: host-vulkan-vk_int8-vk_int16-vk_int64-vk_float16-vk_float64-vk_v13
             run_multi_gpu: false
+            runs_on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]
 
     steps:
       - name: Download GPU JIT bundle

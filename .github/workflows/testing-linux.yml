@@ -160,7 +160,7 @@ jobs:
         with:
           name: halide-linux-64-${{ matrix.uv_group }}
           path: halide-install.tar.zst
-          retention-days: 1
+          retention-days: 3
           compression-level: 0
 
   linux-64-tests:
@@ -810,7 +810,7 @@ jobs:
           rm -f halide-install.tar.zst
 
       - name: Install system dependencies
-        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev ocl-icd-opencl-dev
+        run: .github/scripts/apt-install.sh libpng-dev libjpeg-dev ocl-icd-opencl-dev zstd
 
       - name: Sync CI environment
         run: |
@@ -853,42 +853,42 @@ jobs:
             echo "${driver_libs}" >&2
             exit 1
           fi
-          tar --use-compress-program="xz -T0 -3" -cf gpu-jit.tar.xz -C bundle-jit .
-          ls -lh gpu-jit.tar.xz
+          tar --zstd -cf gpu-jit.tar.zst -C bundle-jit .
+          ls -lh gpu-jit.tar.zst
           rm -rf build-gpu-jit bundle-jit
 
       - name: Upload GPU JIT bundle
         uses: actions/upload-artifact@v7
         with:
           name: gpu-jit-linux-64-${{ matrix.uv_group }}
-          path: gpu-jit.tar.xz
-          retention-days: 1
+          path: gpu-jit.tar.zst
+          retention-days: 3
           compression-level: 0
 
       - name: Build and package GPU AOT bundle (cuda)
         run: |
-          rm -f gpu-jit.tar.xz
+          rm -f gpu-jit.tar.zst
           CUDA_SDK_DIR="${HOME}/cuda-sdk" \
             .github/scripts/build-gpu-aot-bundle.sh linux cuda cmake-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
-          tar --use-compress-program="xz -T0 -3" -cf gpu-aot-cuda.tar.xz -C bundle-aot-cuda .
-          ls -lh gpu-aot-cuda.tar.xz
+          tar --zstd -cf gpu-aot-cuda.tar.zst -C bundle-aot-cuda .
+          ls -lh gpu-aot-cuda.tar.zst
           rm -rf bundle-aot-cuda
 
       - name: Upload GPU AOT bundle (cuda)
         uses: actions/upload-artifact@v7
         with:
           name: gpu-aot-linux-64-${{ matrix.uv_group }}-cuda
-          path: gpu-aot-cuda.tar.xz
-          retention-days: 1
+          path: gpu-aot-cuda.tar.zst
+          retention-days: 3
           compression-level: 0
 
       - name: Build and package GPU AOT bundle (opencl)
         if: matrix.uv_group == 'ci-llvm-main'
         run: |
-          rm -f gpu-aot-cuda.tar.xz
+          rm -f gpu-aot-cuda.tar.zst
           .github/scripts/build-gpu-aot-bundle.sh linux opencl cmake-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
-          tar --use-compress-program="xz -T0 -3" -cf gpu-aot-opencl.tar.xz -C bundle-aot-opencl .
-          ls -lh gpu-aot-opencl.tar.xz
+          tar --zstd -cf gpu-aot-opencl.tar.zst -C bundle-aot-opencl .
+          ls -lh gpu-aot-opencl.tar.zst
           rm -rf bundle-aot-opencl
 
       - name: Upload GPU AOT bundle (opencl)
@@ -896,8 +896,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: gpu-aot-linux-64-ci-llvm-main-opencl
-          path: gpu-aot-opencl.tar.xz
-          retention-days: 1
+          path: gpu-aot-opencl.tar.zst
+          retention-days: 3
           compression-level: 0
 
   linux-64-gpu:
@@ -942,9 +942,9 @@ jobs:
         run: |
           nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
           mkdir -p gpu-jit gpu-aot
-          tar -xJf gpu-jit.tar.xz -C gpu-jit
-          tar -xJf "gpu-aot-${{ matrix.backend }}.tar.xz" -C gpu-aot
-          rm -f gpu-jit.tar.xz "gpu-aot-${{ matrix.backend }}.tar.xz"
+          tar --zstd -xf gpu-jit.tar.zst -C gpu-jit
+          tar --zstd -xf "gpu-aot-${{ matrix.backend }}.tar.zst" -C gpu-aot
+          rm -f gpu-jit.tar.zst "gpu-aot-${{ matrix.backend }}.tar.zst"
 
       - name: Run GPU JIT correctness tests
         env:
