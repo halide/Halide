@@ -996,9 +996,13 @@ jobs:
           ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error \
             --output-junit anderson2021-junit.xml \
             -L "autoschedulers_cuda" --repeat until-pass:5
-          if grep -Eq 'skipped="[1-9]|<skipped[[:space:]/>]' anderson2021-junit.xml; then
+          if [[ ! -f gpu-aot/test/anderson2021-junit.xml ]]; then
+            echo "::error::Expected JUnit report gpu-aot/test/anderson2021-junit.xml was not generated"
+            exit 1
+          fi
+          if grep -Eq 'skipped="[1-9]|<skipped[[:space:]/>]' gpu-aot/test/anderson2021-junit.xml; then
             echo "::error::Anderson2021 CUDA execution test(s) were skipped on a CUDA runner"
-            cat anderson2021-junit.xml
+            cat gpu-aot/test/anderson2021-junit.xml
             exit 1
           fi
 

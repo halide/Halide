@@ -571,11 +571,11 @@ jobs:
             --output-junit anderson2021-junit.xml `
             -L "autoschedulers_cuda" --repeat until-pass:5
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          [xml]$junit = Get-Content -Raw anderson2021-junit.xml
+          [xml]$junit = Get-Content -Raw gpu-aot/test/anderson2021-junit.xml
           $skipped = [int]$junit.testsuite.skipped
           if ($skipped -gt 0) {
             Write-Host "::error::$skipped Anderson2021 CUDA execution test(s) were skipped on a CUDA runner"
-            Get-Content -Raw anderson2021-junit.xml
+            Get-Content -Raw gpu-aot/test/anderson2021-junit.xml
             exit 1
           }
 
