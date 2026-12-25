@@ -1,0 +1,141 @@
+name: Setup Halide CI environment
+description: >-
+  Shared CI setup for Halide jobs: optional Stage 1 Halide artifact download
+  and extraction, apt dependencies, uv environment sync, LLVM path export,
+  and vcpkg binary archive caching.
+
+inputs:
+  halide_artifact:
+    description: Optional Stage 1 Halide install artifact name to download and unpack into install/.
+    required: false
+    default: ""
+  apt_packages:
+    description: Optional space-separated apt packages to install via .github/scripts/apt-install.sh (Linux only).
+    required: false
+    default: ""
+  python:
+    description: Python interpreter specifier for uv sync (empty skips uv sync).
+    required: false
+    default: ""
+  uv_groups:
+    description: Space-separated uv dependency groups to sync (e.g. "ci-base" or "ci-llvm-main").
+    required: false
+    default: ""
+  set_llvm_root:
+    description: Set Halide_LLVM_ROOT from `halide-llvm --prefix` ("true" or "false").
+    required: false
+    default: "false"
+  vcpkg_cache:
+    description: >-
+      vcpkg binary cache profile: none, linux-x64, linux-x64-apps,
+      windows-x64, windows-x64-apps, or windows-x86.
+    required: false
+    default: "none"
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v7
+      if: inputs.python != ''
+
+    - name: Download Halide install (Linux)
+      if: inputs.halide_artifact != '' && runner.os == 'Linux'
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.halide_artifact }}
+
+    - name: Extract Halide install (Linux)
+      if: inputs.halide_artifact != '' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        mkdir -p "${GITHUB_WORKSPACE}/install"
+        tar --zstd -xf halide-install.tar.zst -C "${GITHUB_WORKSPACE}/install"
+        rm -f halide-install.tar.zst
+
+    - name: Download Halide install (Windows)
+      if: inputs.halide_artifact != '' && runner.os == 'Windows'
+      uses: actions/download-artifact@v8
+      with:
+        name: ${{ inputs.halide_artifact }}
+        path: install
+
+    - name: Install system dependencies
+      if: inputs.apt_packages != '' && runner.os == 'Linux'
+      shell: bash
+      env:
+        APT_PACKAGES: ${{ inputs.apt_packages }}
+      run: |
+        read -r -a pkgs <<< "${APT_PACKAGES}"
+        .github/scripts/apt-install.sh "${pkgs[@]}"
+
+    - name: Sync CI environment
+      if: inputs.python != ''
+      shell: bash
+      env:
+        SYNC_PYTHON: ${{ inputs.python }}
+        SYNC_GROUPS: ${{ inputs.uv_groups }}
+      run: |
+        group_args=()
+        for grp in ${SYNC_GROUPS}; do
+          group_args+=(--group "${grp}")
+        done
+        .github/scripts/retry.sh uv sync --frozen --python "${SYNC_PYTHON}" "${group_args[@]}" --no-install-workspace
+        if [[ "${RUNNER_OS}" == "Windows" ]]; then
+          echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+        else
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+        fi
+        echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+    - name: Configure LLVM
+      if: inputs.set_llvm_root == 'true'
+      shell: bash
+      run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+    - name: Cache vcpkg binary archives (Linux x64)
+      if: inputs.vcpkg_cache == 'linux-x64'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/vcpkg/archives
+        key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+    - name: Cache vcpkg binary archives (Linux x64 apps)
+      if: inputs.vcpkg_cache == 'linux-x64-apps'
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/vcpkg/archives
+        key: vcpkg-archives-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        restore-keys: |
+          vcpkg-archives-linux-x64-apps-
+          vcpkg-archives-linux-x64-
+
+    - name: Cache vcpkg binary archives (Windows x64)
+      if: inputs.vcpkg_cache == 'windows-x64'
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/vcpkg-archives
+        key: vcpkg-archives-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+    - name: Cache vcpkg binary archives (Windows x64 apps)
+      if: inputs.vcpkg_cache == 'windows-x64-apps'
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/vcpkg-archives
+        key: vcpkg-archives-windows-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        restore-keys: |
+          vcpkg-archives-windows-x64-apps-
+          vcpkg-archives-windows-x64-
+
+    - name: Cache vcpkg binary archives (Windows x86)
+      if: inputs.vcpkg_cache == 'windows-x86'
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/vcpkg-archives
+        key: vcpkg-archives-windows-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+    - name: Configure Windows vcpkg binary cache
+      if: startsWith(inputs.vcpkg_cache, 'windows-')
+      shell: bash
+      run: |
+        mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+        printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"

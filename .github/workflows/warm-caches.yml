@@ -131,7 +131,7 @@ jobs:
           && steps.cache-apps.outputs.cache-hit != 'true'
           && steps.cache-webgpu.outputs.cache-hit != 'true'
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ./.github/actions/setup-msvc
         if: >-
           runner.os == 'Windows'
           && steps.cache-base.outputs.cache-hit != 'true'
