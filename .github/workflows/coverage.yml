@@ -1,0 +1,73 @@
+name: Coverage
+
+on:
+  # Codecov needs a coverage run on main itself (not just PR branches) to
+  # compute diffs correctly under our squash-and-merge strategy -- otherwise
+  # it has no base-commit report to diff a PR's coverage against. On PRs,
+  # coverage is opt-in via the `run_coverage` label so it does not compete
+  # with the scarce macOS hosted runner quota on every push.
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+  pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review, labeled ]
+    paths-ignore:
+      - "doc/**"
+      - "README.md"
+      - "CODE_OF_CONDUCT.md"
+      - "LICENSE.txt"
+      - ".gitignore"
+      - ".gitattributes"
+      - ".gitmodules"
+      - ".lldbinit"
+      - ".github/**"
+      - "!.github/workflows/coverage.yml"
+      - "packaging/**"
+      - "tools/halidoscope/**"
+      - "**/Makefile"
+      - "apps/support/Makefile.inc"
+      - 'run-clang-tidy.sh'
+      - '**.clang-tidy'
+
+concurrency:
+  # Route unrelated `labeled` events into a separate group so adding another
+  # label (e.g. `bug`) never cancels an in-progress coverage run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    github.event.action == 'labeled' && github.event.label.name != 'run_coverage' && '-ignored-label' || '' }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    if: >-
+      github.event_name == 'push'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request'
+          && (github.event.action != 'labeled' || github.event.label.name == 'run_coverage')
+          && !github.event.pull_request.draft
+          && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')
+          && contains(github.event.pull_request.labels.*.name, 'run_coverage')
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.actor != 'dependabot[bot]')
+    name: arm-64 / coverage
+    runs-on: macos-26
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install coverage dependencies
+        run: brew install llvm@22 lld@22 emscripten flatbuffers wabt
+
+      - name: Run coverage suite
+        run: tools/run-coverage.sh
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: build/macOS-coverage/coverage.info
+          fail_ci_if_error: true
+          token: ${{ secrets.CODECOV_TOKEN }}

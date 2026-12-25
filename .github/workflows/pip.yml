@@ -112,6 +112,7 @@ jobs:
         with:
           name: wheels-bin-${{ matrix.platform_tag }}
           path: ./wheelhouse/*.whl
+          retention-days: 7
 
   build-wheels:
     name: Build Halide wheels for ${{ matrix.platform_tag }}
@@ -237,6 +238,7 @@ jobs:
         with:
           name: wheels-${{ matrix.platform_tag }}
           path: ./wheelhouse/*.whl
+          retention-days: 7
 
   build-runtime-wheels:
     name: Build halide-runtime wheels for ${{ matrix.platform_tag }}
@@ -323,6 +325,7 @@ jobs:
         with:
           name: wheels-runtime-${{ matrix.platform_tag }}
           path: ./wheelhouse/*.whl
+          retention-days: 7
 
   build-abi3-consumers:
     name: Build abi3 consumers on 3.12 (${{ matrix.platform_tag }})
@@ -380,6 +383,7 @@ jobs:
         with:
           name: abi3-consumers-${{ matrix.platform_tag }}
           path: abi3-modules/
+          retention-days: 7
 
   test-abi3:
     name: Test unchanged abi3 artifacts on ${{ matrix.python }} (${{ matrix.platform_tag }})

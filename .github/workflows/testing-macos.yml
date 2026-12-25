@@ -1,14 +1,9 @@
 name: macOS
 
 on:
-  # Codecov needs a coverage run on main itself (not just PR branches) to
-  # compute diffs correctly under our squash-and-merge strategy -- otherwise
-  # it has no base-commit report to diff a PR's coverage against. Only the
-  # `coverage` job runs on push; `macos` stays pull_request-only.
-  push:
-    branches: [ main ]
+  workflow_dispatch:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
       - "doc/**"
       - "README.md"
@@ -35,35 +30,8 @@ permissions:
   contents: read
 
 jobs:
-  coverage:
-    if: >-
-      !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')
-      && (github.event_name == 'push'
-          || (github.event_name == 'pull_request'
-              && github.event.pull_request.head.repo.full_name == github.repository
-              && github.actor != 'dependabot[bot]'))
-    name: arm-64 / coverage
-    runs-on: macos-26
-    timeout-minutes: 240
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install coverage dependencies
-        run: brew install llvm@22 lld@22 emscripten flatbuffers wabt
-
-      - name: Run coverage suite
-        run: tools/run-coverage.sh
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          files: build/macOS-coverage/coverage.info
-          fail_ci_if_error: true
-          token: ${{ secrets.CODECOV_TOKEN }}
-
   macos:
-    if: "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     name: ${{ matrix.arch }} / ${{ matrix.uv_group }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
@@ -89,10 +57,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v7
-
-      - name: Install wasm toolchain
-        if: matrix.arch == 'arm-64'
-        run: brew install emscripten
 
       # AppleClang on Intel unconditionally injects /usr/local/include and
       # /usr/local/lib into every compile/link, below CMake's control.
@@ -126,6 +90,14 @@ jobs:
 
       - name: Configure LLVM paths
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-macos-${{ matrix.arch }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-macos-${{ matrix.arch }}-
 
       - name: Configure CMake
         run: >-
@@ -269,49 +241,11 @@ jobs:
           ctest --test-dir apps-build --build-config RelWithDebInfo
           --output-on-failure -LE slow_tests --timeout 3600
 
-      # --- wasm (wabt JIT), Apple Silicon only ---
-
-      - name: Test (wasm_simd128, wabt JIT)
-        if: matrix.arch == 'arm-64'
-        run: |
-          cmake -S . -B build -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(sysctl -n hw.logicalcpu)"
-
-      - name: Test (wasm_mvponly, wabt JIT)
-        if: matrix.arch == 'arm-64'
-        run: |
-          cmake -S . -B build -DHalide_TARGET=wasm-32-wasmrt-wasm_mvponly
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(sysctl -n hw.logicalcpu)"
-
-      - name: Build (wasm_simd128 + wasm_threads, generator only)
-        if: matrix.arch == 'arm-64'
-        run: |
-          cmake -S . -B build -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128-wasm_threads
-          cmake --build build --target build_generator
-
-      # HelloWasm is a super-build (not add_subdirectory()'d from apps/), so
-      # it needs its own configure/build/test rather than riding along with
-      # the "Configure/Build/Test apps" steps above.
-      - name: Configure HelloWasm
-        if: matrix.arch == 'arm-64'
-        run: cmake -S . -B build -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
-        working-directory: apps/HelloWasm
-
-      - name: Build and test HelloWasm
-        if: matrix.arch == 'arm-64'
-        run: |
-          cmake --build build
-          ctest --test-dir build --output-on-failure
-        working-directory: apps/HelloWasm
-
   webgpu:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     name: arm-64 / host-webgpu
     runs-on: macos-26
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@v7
@@ -328,7 +262,7 @@ jobs:
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
       - name: Cache vcpkg binary archives
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-archives-macos-arm64-webgpu-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-ports/**') }}
