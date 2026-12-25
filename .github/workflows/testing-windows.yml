@@ -535,7 +535,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
           -LE "performance|correctness_multi_gpu"
           -E "interpolate|lens_blur|unsharp"
           -j $env:NUMBER_OF_PROCESSORS
@@ -544,20 +544,20 @@ jobs:
         if: matrix.run_multi_gpu
         env:
           HL_JIT_TARGET: host-cuda-opencl
-        run: ctest --test-dir gpu-jit --output-on-failure -L "correctness_multi_gpu"
+        run: ctest --test-dir gpu-jit --output-on-failure --no-tests=error -L "correctness_multi_gpu"
 
       - name: Run GPU JIT performance tests
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
           -L "performance" --repeat until-pass:5
 
       - name: Run GPU AOT generator tests
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-aot/test --output-on-failure
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error
           -LE "autoschedulers_cuda"
           -E "interpolate|lens_blur|unsharp"
           -j $env:NUMBER_OF_PROCESSORS
@@ -566,13 +566,22 @@ jobs:
         if: matrix.backend == 'cuda'
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
-        run: >-
-          ctest --test-dir gpu-aot/test --output-on-failure
-          -L "autoschedulers_cuda" --repeat until-pass:5
+        run: |
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error `
+            --output-junit anderson2021-junit.xml `
+            -L "autoschedulers_cuda" --repeat until-pass:5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          [xml]$junit = Get-Content -Raw anderson2021-junit.xml
+          $skipped = [int]$junit.testsuite.skipped
+          if ($skipped -gt 0) {
+            Write-Host "::error::$skipped Anderson2021 CUDA execution test(s) were skipped on a CUDA runner"
+            Get-Content -Raw anderson2021-junit.xml
+            exit 1
+          }
 
       - name: Run GPU AOT apps
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-aot/apps --output-on-failure
+          ctest --test-dir gpu-aot/apps --output-on-failure --no-tests=error
           -E "lens_blur_filter" -LE "slow_tests" --timeout 3600
