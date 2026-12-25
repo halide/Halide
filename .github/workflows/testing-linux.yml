@@ -227,6 +227,7 @@ jobs:
             -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
 
       - name: Test (no SSE4.1)
+        if: matrix.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-linux
           cmake --build build-test --target build_correctness
@@ -234,6 +235,7 @@ jobs:
             -L correctness -j "$(nproc)"
 
       - name: Test (SSE4.1)
+        if: matrix.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-linux-sse41
           cmake --build build-test --target build_correctness
