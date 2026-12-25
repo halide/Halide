@@ -1,0 +1,269 @@
+name: Warm vcpkg Caches
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Refresh caches weekly on main so GitHub's 7-day unused cache eviction
+    # never drops base-branch vcpkg archives during quiet weeks.
+    - cron: "0 4 * * 0"
+  push:
+    branches: [ main ]
+    paths:
+      - "vcpkg.json"
+      - "vcpkg-configuration.json"
+      - "apps/vcpkg.json"
+      - "apps/vcpkg-configuration.json"
+      - "apps/vcpkg/**"
+      - "cmake/vcpkg-ports/**"
+      - "cmake/vcpkg-triplets/**"
+      - "cmake/toolchain.ci-*.cmake"
+      - ".github/workflows/warm-caches.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  UV_HTTP_TIMEOUT: 120
+
+jobs:
+  warm-vcpkg:
+    name: warm ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            python: cpython-3.12-linux-x86_64-gnu
+            cache_scope: base
+            chainload: cmake/toolchain.ci-linux-x86-64.cmake
+            warm_no_chainload: true
+          - name: linux-x64-apps
+            os: ubuntu-24.04
+            python: cpython-3.12-linux-x86_64-gnu
+            cache_scope: apps
+          - name: linux-x86
+            os: ubuntu-24.04
+            python: cpython-3.12-linux-x86_64-gnu
+            cache_scope: base
+            chainload: cmake/toolchain.ci-linux-x86-32.cmake
+            linux_32: true
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            python: linux-aarch64-gnu
+            cache_scope: base
+            chainload: cmake/toolchain.ci-linux-arm-64.cmake
+          - name: windows-x64
+            os: windows-2025
+            python: cpython-3.12-windows-x86_64-none
+            cache_scope: base
+            chainload: cmake/toolchain.ci-windows-x86-64.cmake
+            warm_no_chainload: true
+            msvc_arch: x64
+          - name: windows-x64-apps
+            os: windows-2025
+            python: cpython-3.12-windows-x86_64-none
+            cache_scope: apps
+            msvc_arch: x64
+          - name: windows-x86
+            os: windows-2025
+            python: cpython-3.12-windows-x86_64-none
+            cache_scope: base
+            chainload: cmake/toolchain.ci-windows-x86-32.cmake
+            msvc_arch: amd64_x86
+          - name: macos-arm-64
+            os: macos-26
+            python: cpython-3.12-macos-aarch64-none
+            cache_scope: apps
+            chainload: cmake/toolchain.ci-macos-arm-64.cmake
+          - name: macos-x86-64
+            os: macos-26-intel
+            python: "3.12"
+            cache_scope: apps
+            chainload: cmake/toolchain.ci-macos-x86-64.cmake
+            remove_brew_jpeg: true
+          - name: macos-arm64-webgpu
+            os: macos-26
+            python: cpython-3.12-macos-aarch64-none
+            cache_scope: webgpu
+            chainload: cmake/toolchain.ci-macos-arm-64.cmake
+            triplet: arm64-osx-halide
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache vcpkg binary archives (base)
+        id: cache-base
+        if: matrix.cache_scope == 'base'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
+          key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Cache vcpkg binary archives (apps)
+        id: cache-apps
+        if: matrix.cache_scope == 'apps'
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
+          key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+
+      - name: Cache vcpkg binary archives (webgpu)
+        id: cache-webgpu
+        if: matrix.cache_scope == 'webgpu'
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-ports/**') }}
+
+      - uses: astral-sh/setup-uv@v7
+        if: >-
+          steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: >-
+          runner.os == 'Windows'
+          && steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Install Linux 32-bit multilib toolchain
+        if: >-
+          matrix.linux_32
+          && steps.cache-base.outputs.cache-hit != 'true'
+        run: |
+          sudo dpkg --add-architecture i386
+          .github/scripts/apt-install.sh gcc-multilib g++-multilib
+
+      - name: Remove Homebrew libjpeg-turbo
+        if: >-
+          matrix.remove_brew_jpeg
+          && steps.cache-apps.outputs.cache-hit != 'true'
+        run: |
+          brew uninstall --ignore-dependencies --force jpeg-turbo || true
+          brew uninstall --ignore-dependencies --force jpeg || true
+
+      - name: Sync build tools
+        if: >-
+          steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python '${{ matrix.python }}' --group tools --no-install-workspace
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+          else
+            echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          fi
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure Windows vcpkg binary cache
+        if: >-
+          runner.os == 'Windows'
+          && steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Populate vcpkg binary archives
+        if: >-
+          steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        env:
+          CACHE_SCOPE: ${{ matrix.cache_scope }}
+          CHAINLOAD: ${{ matrix.chainload }}
+          TRIPLET: ${{ matrix.triplet }}
+          WARM_NO_CHAINLOAD: ${{ matrix.warm_no_chainload }}
+        run: |
+          to_cmake_path() {
+            if command -v cygpath >/dev/null 2>&1; then
+              cygpath -m "$1"
+            else
+              printf '%s\n' "$1"
+            fi
+          }
+
+          workspace="$(to_cmake_path "${GITHUB_WORKSPACE}")"
+          vcpkg_root="$(to_cmake_path "${VCPKG_INSTALLATION_ROOT}")"
+          stub_src="${RUNNER_TEMP}/vcpkg-warmup-src"
+          mkdir -p "${stub_src}"
+          cat >"${stub_src}/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(vcpkg_cache_warmup LANGUAGES C CXX)
+          EOF
+
+          stub_cmake="$(to_cmake_path "${stub_src}")"
+          root_features="developer"
+          if [[ "${CACHE_SCOPE}" == "webgpu" ]]; then
+            root_features="developer;webgpu-native"
+          fi
+
+          root_args=(
+            -G Ninja
+            -S "${stub_cmake}"
+            -B "$(to_cmake_path "${RUNNER_TEMP}/build-vcpkg-root")"
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+            "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+            "-DVCPKG_MANIFEST_DIR=${workspace}"
+            "-DVCPKG_MANIFEST_FEATURES=${root_features}"
+          )
+          if [[ -n "${CHAINLOAD}" ]]; then
+            root_args+=("-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${workspace}/${CHAINLOAD}")
+          fi
+          if [[ -n "${TRIPLET}" ]]; then
+            root_args+=("-DVCPKG_TARGET_TRIPLET=${TRIPLET}")
+          fi
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            root_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
+          fi
+
+          echo "=== Warming root vcpkg manifest (${root_features}) ==="
+          cmake "${root_args[@]}"
+
+          if [[ "${WARM_NO_CHAINLOAD}" == "true" ]]; then
+            no_chainload_args=(
+              -G Ninja
+              -S "${stub_cmake}"
+              -B "$(to_cmake_path "${RUNNER_TEMP}/build-vcpkg-root-plain")"
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+              "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+              "-DVCPKG_MANIFEST_DIR=${workspace}"
+              "-DVCPKG_MANIFEST_FEATURES=${root_features}"
+            )
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              no_chainload_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
+            fi
+            echo "=== Warming root vcpkg manifest (without chainload toolchain) ==="
+            cmake "${no_chainload_args[@]}"
+          fi
+
+          if [[ "${CACHE_SCOPE}" == "apps" ]]; then
+            apps_args=(
+              -G Ninja
+              -S "${stub_cmake}"
+              -B "$(to_cmake_path "${RUNNER_TEMP}/build-vcpkg-apps")"
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+              "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+              "-DVCPKG_MANIFEST_DIR=${workspace}/apps"
+            )
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              apps_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
+            fi
+            echo "=== Warming apps vcpkg manifest ==="
+            cmake "${apps_args[@]}"
+          fi

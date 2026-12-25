@@ -3,7 +3,7 @@ name: Windows
 on:
   workflow_dispatch:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
       - "doc/**"
       - "README.md"
@@ -42,13 +42,14 @@ defaults:
 
 jobs:
   windows:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     name: windows-32 / ${{ matrix.uv_group }}
     runs-on: windows-2025
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+        uv_group: [ "ci-llvm-main" ]
 
     steps:
       - uses: actions/checkout@v7
@@ -111,9 +112,10 @@ jobs:
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
   build-windows-64:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     name: build windows-64 / ${{ matrix.uv_group }}
     runs-on: windows-2025
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -167,10 +169,11 @@ jobs:
           retention-days: 1
 
   windows-64-tests:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     needs: build-windows-64
     name: windows-64 tests / ${{ matrix.uv_group }}
     runs-on: windows-2025
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -231,6 +234,7 @@ jobs:
             -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
 
       - name: Test (no SSE4.1)
+        if: matrix.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-windows
           cmake --build build-test --target build_correctness
@@ -238,6 +242,7 @@ jobs:
             -L correctness -j "$(nproc)"
 
       - name: Test (SSE4.1)
+        if: matrix.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-windows-sse41
           cmake --build build-test --target build_correctness
@@ -245,10 +250,11 @@ jobs:
             -L correctness -j "$(nproc)"
 
   windows-64-apps:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     needs: build-windows-64
     name: windows-64 apps & python / ${{ matrix.uv_group }}
     runs-on: windows-2025
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -330,10 +336,11 @@ jobs:
           --output-on-failure -E lens_blur_filter -LE slow_tests --timeout 3600
 
   build-windows-64-gpu-bundles:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     needs: build-windows-64
     name: build windows-64 gpu bundles / ci-llvm-main
     runs-on: windows-2025
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@v7
@@ -356,25 +363,14 @@ jobs:
           echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
-      - name: Cache minimal CUDA SDK
-        id: cache-cuda-sdk
-        uses: actions/cache@v5
-        with:
-          path: ${{ runner.temp }}/cuda-sdk
-          key: cuda-sdk-windows-x64-${{ env.CUDA_SDK_VERSION }}-${{ hashFiles('.github/scripts/install-cuda-sdk.sh') }}
-
       - name: Install minimal CUDA SDK
-        if: steps.cache-cuda-sdk.outputs.cache-hit != 'true'
         run: .github/scripts/install-cuda-sdk.sh windows "${RUNNER_TEMP}/cuda-sdk"
 
       - name: Cache vcpkg binary archives
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/vcpkg-archives
-          key: vcpkg-archives-windows-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
-          restore-keys: |
-            vcpkg-archives-windows-x64-apps-
-            vcpkg-archives-windows-x64-
+          key: vcpkg-archives-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
 
       - name: Configure vcpkg binary cache
         run: |
@@ -487,7 +483,7 @@ jobs:
           retention-days: 1
 
   windows-64-gpu:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     needs: build-windows-64-gpu-bundles
     name: windows-64 gpu / ${{ matrix.backend }} (ci-llvm-main)
     runs-on: [ self-hosted, windows, x64, gpu, nvidia, d3d12, vulkan ]

@@ -17,6 +17,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
 env:
   TARGET_REPO_OWNER: halide
   TARGET_REPO_NAME: halide.github.com
@@ -28,6 +32,7 @@ jobs:
   deploy:
     name: Build and deploy to halide.github.com
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v7

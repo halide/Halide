@@ -2,7 +2,7 @@ name: ARM Linux
 
 on:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
       - "doc/**"
       - "README.md"
@@ -30,9 +30,10 @@ permissions:
 
 jobs:
   arm-linux:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     name: arm / ${{ matrix.uv_group }}
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
@@ -107,6 +108,12 @@ jobs:
 
       - name: Configure LLVM
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-linux-arm64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
 
       - name: Configure CMake
         run: cmake --preset ci-linux-arm-64
