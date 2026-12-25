@@ -178,7 +178,7 @@ Flags:
         (This is mainly useful for use with Halide's testing infrastructure,
         which relies on this for successful tests.)
 
-    --skip_bad_environement:
+    --skip_bad_environment:
         If the Generator is built for a runtime environment we don't have available
         (e.g. Cuda on a system without Cuda installed), emit a [SKIP] warning to
         stdout and return an exit code of zero; this allows for quiet "failures"
@@ -306,6 +306,106 @@ void do_log_fail(const std::string &s) {
     do_log_cerr(s);
     abort();
 }
+
+#if defined(_WIN32) && !defined(_WIN64)
+#define HALIDE_RUNGEN_CUDAAPI __stdcall
+#else
+#define HALIDE_RUNGEN_CUDAAPI
+#endif
+
+// Query the CUDA driver directly via halide_load_library / halide_get_library_symbol
+// so preflighting works in AOT binaries where runtime symbols are statically linked
+// and not dynamically exported.
+bool query_cuda_compute_capability(int *major, int *minor) {
+    using cuInitFn = int(HALIDE_RUNGEN_CUDAAPI *)(unsigned int);
+    using cuDeviceGetCountFn = int(HALIDE_RUNGEN_CUDAAPI *)(int *);
+    using cuDeviceGetFn = int(HALIDE_RUNGEN_CUDAAPI *)(int *, int);
+    using cuDeviceGetAttributeFn = int(HALIDE_RUNGEN_CUDAAPI *)(int *, int, int);
+
+    void *lib_cuda = nullptr;
+    auto *cu_init = reinterpret_cast<cuInitFn>(halide_get_symbol("cuInit"));
+    if (cu_init == nullptr) {
+        const char *lib_names[] = {
+#ifdef _WIN32
+            "nvcuda.dll",
+#else
+            "libcuda.so.1",
+            "libcuda.so",
+            "libcuda.dylib",
+            "/Library/Frameworks/CUDA.framework/CUDA",
+#endif
+        };
+        for (const char *lib_name : lib_names) {
+            lib_cuda = halide_load_library(lib_name);
+            if (lib_cuda != nullptr) {
+                cu_init = reinterpret_cast<cuInitFn>(halide_get_library_symbol(lib_cuda, "cuInit"));
+                if (cu_init != nullptr) {
+                    break;
+                }
+            }
+        }
+    }
+    if (cu_init == nullptr) {
+        return false;
+    }
+
+    auto get_sym = [lib_cuda](const char *name) -> void * {
+        return lib_cuda != nullptr ? halide_get_library_symbol(lib_cuda, name) : halide_get_symbol(name);
+    };
+
+    auto *cu_device_get_count = reinterpret_cast<cuDeviceGetCountFn>(get_sym("cuDeviceGetCount"));
+    auto *cu_device_get = reinterpret_cast<cuDeviceGetFn>(get_sym("cuDeviceGet"));
+    auto *cu_device_get_attribute = reinterpret_cast<cuDeviceGetAttributeFn>(get_sym("cuDeviceGetAttribute"));
+    if (!cu_device_get_count || !cu_device_get || !cu_device_get_attribute) {
+        return false;
+    }
+
+    if (cu_init(0) != 0) {
+        return false;
+    }
+
+    int device_count = 0;
+    if (cu_device_get_count(&device_count) != 0 || device_count <= 0) {
+        return false;
+    }
+
+    // Match Halide's CUDA runtime device selection (HL_GPU_DEVICE, or the
+    // device with the most multiprocessors when multiple devices exist).
+    constexpr int CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = 16;
+    constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75;
+    constexpr int CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = 76;
+
+    int device = halide_get_gpu_device(nullptr);
+    if (device == -1 && device_count == 1) {
+        device = 0;
+    } else if (device == -1) {
+        int best_core_count = -1;
+        for (int i = 0; i < device_count; i++) {
+            int dev = 0;
+            int core_count = 0;
+            if (cu_device_get(&dev, i) == 0 &&
+                cu_device_get_attribute(&core_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) == 0 &&
+                core_count >= best_core_count) {
+                device = i;
+                best_core_count = core_count;
+            }
+        }
+    }
+    if (device < 0 || device >= device_count) {
+        return false;
+    }
+
+    int dev = 0;
+    if (cu_device_get(&dev, device) != 0 ||
+        cu_device_get_attribute(major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) != 0 ||
+        cu_device_get_attribute(minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) != 0) {
+        return false;
+    }
+
+    return true;
+}
+
+#undef HALIDE_RUNGEN_CUDAAPI
 
 }  // namespace
 
@@ -531,38 +631,22 @@ int main(int argc, char **argv) {
             }
         }
         if (tokens.count("cuda")) {
-            void *cuda_intf = halide_get_symbol("halide_cuda_device_interface");
-            if (cuda_intf == nullptr) {
-                std::cout << "[SKIP] This system requires Cuda, but the Halide Cuda runtime is not available.\n";
-                return 0;
-            }
-            typedef halide_device_interface_t *halide_device_interface_t_ptr;
-            typedef halide_device_interface_t_ptr (*GetDeviceInterfaceFn)();
-            GetDeviceInterfaceFn fn = reinterpret_cast<GetDeviceInterfaceFn>(cuda_intf);
-            halide_device_interface_t_ptr intf = fn();
-            int major, minor;
-            int err = intf->compute_capability(nullptr, &major, &minor);
-            if (err != 0) {
+            int major = 0;
+            int minor = 0;
+            if (!query_cuda_compute_capability(&major, &minor)) {
                 std::cout << "[SKIP] This system requires Cuda, which is not available.\n";
                 return 0;
             }
             const int version_available = major * 10 + minor;
 
             int version_required = 20;  // Minimum for any Halide-generated Cuda output
-            static const std::pair<const char *, int> capabilities[] = {
-                {"cuda_capability30", 30},
-                {"cuda_capability32", 32},
-                {"cuda_capability35", 35},
-                {"cuda_capability50", 50},
-                {"cuda_capability61", 61},
-                {"cuda_capability70", 70},
-                {"cuda_capability75", 75},
-                {"cuda_capability80", 80},
-                {"cuda_capability86", 86},
-            };
-            for (const auto &it : capabilities) {
-                if (tokens.count(it.first)) {
-                    version_required = std::max(version_required, it.second);
+            const std::string cap_prefix = "cuda_capability_";
+            for (const std::string &tok : tokens) {
+                if (tok.rfind(cap_prefix, 0) == 0 && tok.size() > cap_prefix.size()) {
+                    int cap = 0;
+                    if (parse_scalar(tok.substr(cap_prefix.size()), &cap) && cap > 0) {
+                        version_required = std::max(version_required, cap);
+                    }
                 }
             }
 
