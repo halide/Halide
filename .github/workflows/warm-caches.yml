@@ -104,7 +104,7 @@ jobs:
       - name: Cache vcpkg binary archives (base)
         id: cache-base
         if: matrix.cache_scope == 'base'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
           key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
@@ -112,7 +112,7 @@ jobs:
       - name: Cache vcpkg binary archives (apps)
         id: cache-apps
         if: matrix.cache_scope == 'apps'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
           key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
@@ -120,7 +120,7 @@ jobs:
       - name: Cache vcpkg binary archives (webgpu)
         id: cache-webgpu
         if: matrix.cache_scope == 'webgpu'
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
           key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-ports/**') }}
