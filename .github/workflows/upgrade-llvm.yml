@@ -5,12 +5,20 @@ on:
     - cron: "0 6 * * *"  # Daily at 1am EST / 2am EDT
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
 env:
   BRANCH: automated/upgrade-halide-llvm
 
 jobs:
   upgrade:
     runs-on: ubuntu-slim
+    timeout-minutes: 15
     steps:
       - uses: actions/create-github-app-token@v3
         id: app-token

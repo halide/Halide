@@ -62,8 +62,22 @@ common_apps_args=(
     -DCMAKE_BUILD_TYPE=RelWithDebInfo
     "-DCMAKE_PREFIX_PATH=${workspace}/install"
     "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+    "-DVCPKG_MANIFEST_DIR=${workspace}"
+    -DVCPKG_MANIFEST_FEATURES=developer
     "-DHalide_TARGET=${halide_target}"
+    -DENABLE_APPS_C_BACKEND=OFF
+    -DENABLE_APPS_FFT=OFF
     -DENABLE_APPS_HANNK=OFF
+    -DENABLE_APPS_HELLOPYTORCH=OFF
+    -DENABLE_APPS_HEXAGON_BENCHMARKS=OFF
+    -DENABLE_APPS_HEXAGON_DMA=OFF
+    -DENABLE_APPS_LINEAR_ALGEBRA=OFF
+    -DENABLE_APPS_LINEAR_BLUR=OFF
+    -DENABLE_APPS_ONNX=OFF
+    -DENABLE_APPS_RESIZE=OFF
+    -DENABLE_APPS_RESNET_50=OFF
+    -DENABLE_APPS_SIMPLIFIER_RULE_VERIFIER=OFF
+    -DENABLE_APPS_WAVELET=OFF
 )
 
 if [[ ${backend} == "cuda" ]]; then
@@ -76,7 +90,7 @@ fi
 
 if [[ ${platform} == "windows" ]]; then
     common_test_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
-    common_apps_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON -DENABLE_APPS_C_BACKEND=OFF)
+    common_apps_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
     if [[ ${halide_target} == *d3d12compute* ]]; then
         common_test_args+=(-DHalide_BUNDLE_DXCOMPILER=ON)
         common_apps_args+=(-DHalide_BUNDLE_DXCOMPILER=ON)

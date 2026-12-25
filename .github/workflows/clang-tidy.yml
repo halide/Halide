@@ -1,7 +1,7 @@
 name: Clang-Tidy
 on:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths:
       - '**.h'
       - '**.c'
@@ -24,9 +24,10 @@ env:
 
 jobs:
   check_clang_tidy:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
     name: Check clang-tidy
     runs-on: ubuntu-26.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 

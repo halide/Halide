@@ -8,6 +8,7 @@ on:
         type: boolean
         default: false
   pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths:
       - 'tools/halidoscope/**'
       - '.github/workflows/pip-halidoscope.yml'
@@ -42,6 +43,7 @@ permissions:
 # rather than failing.
 jobs:
   build:
+    if: "!github.event.pull_request.draft"
     name: Build wheel for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}
@@ -139,6 +141,7 @@ jobs:
         with:
           name: wheels-halidoscope-${{ matrix.platform_tag }}
           path: tools/halidoscope/wheelhouse/*.whl
+          retention-days: 7
 
   publish:
     name: Publish wheels
