@@ -125,14 +125,26 @@ fi
 
 if [[ ${backend} == "cuda" ]]; then
     if [[ ${platform} == "linux" ]]; then
-        for req in apps/bin/cuda_mat_mul apps/lib/libcudart.so.12 apps/lib/libcublas.so.12 apps/lib/libcublasLt.so.12; do
+        for req in \
+            test/bin/anderson2021_demo_apps_autoscheduler \
+            test/bin/anderson2021_demo_included_schedule_file \
+            apps/bin/cuda_mat_mul \
+            apps/lib/libcudart.so.12 \
+            apps/lib/libcublas.so.12 \
+            apps/lib/libcublasLt.so.12; do
             if [[ ! -e "${bundle_dir}/${req}" ]]; then
                 echo "ERROR: expected '${req}' in CUDA AOT bundle ${bundle_dir}" >&2
                 exit 1
             fi
         done
     else
-        for req in apps/bin/cuda_mat_mul.exe apps/bin/cudart64_12.dll apps/bin/cublas64_12.dll apps/bin/cublasLt64_12.dll; do
+        for req in \
+            test/bin/anderson2021_demo_apps_autoscheduler.exe \
+            test/bin/anderson2021_demo_included_schedule_file.exe \
+            apps/bin/cuda_mat_mul.exe \
+            apps/bin/cudart64_12.dll \
+            apps/bin/cublas64_12.dll \
+            apps/bin/cublasLt64_12.dll; do
             if [[ ! -e "${bundle_dir}/${req}" ]]; then
                 echo "ERROR: expected '${req}' in CUDA AOT bundle ${bundle_dir}" >&2
                 exit 1
