@@ -149,17 +149,7 @@ jobs:
 
       - name: Build and test (wasm_simd128, V8 JIT)
         run: |
-          cmake --preset ci-linux-x86-64 \
-            -DHalide_WASM_BACKEND=V8 \
-            -DV8_ROOT="${V8_ROOT}" \
-            -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128 \
-            -DWITH_PYTHON_BINDINGS=OFF \
-            -DWITH_TUTORIALS=OFF \
-            -DWITH_UTILS=OFF \
-            -DWITH_TEST_AUTO_SCHEDULE=OFF \
-            -DWITH_TEST_PERFORMANCE=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF
+          cmake --preset ci-linux-x86-64-wasm-v8
           cmake --build build
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
             -L "internal|correctness|generator|error|warning" -j "$(nproc)"
@@ -183,16 +173,7 @@ jobs:
 
       - name: Build and test (serialization JIT roundtrip)
         run: |
-          cmake --preset ci-linux-x86-64 \
-            -DWITH_SERIALIZATION_JIT_ROUNDTRIP_TESTING=ON \
-            -DHalide_TARGET=host \
-            -DWITH_UTILS=OFF \
-            -DWITH_TEST_GENERATOR=OFF \
-            -DWITH_TEST_PERFORMANCE=OFF \
-            -DWITH_TEST_WARNING=OFF \
-            -DWITH_TEST_RUNTIME=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF
+          cmake --preset ci-linux-x86-64-serialization
           cmake --build build
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
             -L "correctness|error|python|tutorial" -j "$(nproc)"

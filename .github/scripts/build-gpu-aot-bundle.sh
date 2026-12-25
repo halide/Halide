@@ -6,9 +6,8 @@
 #
 # Usage: build-gpu-aot-bundle.sh <linux|windows> <backend> <halide-target> <bundle-dir>
 #
-# Expected environment:
-#   GITHUB_WORKSPACE         Halide source checkout root (with install/ extracted)
-#   VCPKG_INSTALLATION_ROOT  vcpkg root directory
+# Expected environment (invoked from the Halide source checkout root with install/ extracted):
+#   VCPKG_INSTALLATION_ROOT  vcpkg root directory (used by test/apps ci-gpu-aot presets)
 #   CUDA_SDK_DIR             Minimal CUDA SDK root (required when backend=cuda)
 
 set -euo pipefail
@@ -31,53 +30,18 @@ to_cmake_path() {
     fi
 }
 
-workspace="$(to_cmake_path "${GITHUB_WORKSPACE}")"
-vcpkg_root="$(to_cmake_path "${VCPKG_INSTALLATION_ROOT}")"
 bundle_cmake="$(to_cmake_path "${bundle_dir}")"
 
 common_test_args=(
-    -G Ninja
     -S test
-    -B build-gpu-aot-test
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
-    "-DCMAKE_PREFIX_PATH=${workspace}/install"
-    "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
-    "-DVCPKG_MANIFEST_DIR=${workspace}"
-    -DVCPKG_MANIFEST_FEATURES=developer
-    -DHalide_BUILDING_IN_CI=ON
+    --preset ci-gpu-aot
     "-DHalide_TARGET=${halide_target}"
-    -DWITH_TEST_GENERATOR=ON
-    -DWITH_TEST_CORRECTNESS=OFF
-    -DWITH_TEST_PERFORMANCE=OFF
-    -DWITH_TEST_WARNING=OFF
-    -DWITH_TEST_RUNTIME=OFF
-    -DWITH_TEST_FUZZ=OFF
-    -DWITH_TEST_DEBUGGER=OFF
 )
 
 common_apps_args=(
-    -G Ninja
     -S apps
-    -B build-gpu-aot-apps
-    -DCMAKE_BUILD_TYPE=RelWithDebInfo
-    "-DCMAKE_PREFIX_PATH=${workspace}/install"
-    "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
-    "-DVCPKG_MANIFEST_DIR=${workspace}"
-    -DVCPKG_MANIFEST_FEATURES=developer
+    --preset ci-gpu-aot
     "-DHalide_TARGET=${halide_target}"
-    -DENABLE_APPS_C_BACKEND=OFF
-    -DENABLE_APPS_FFT=OFF
-    -DENABLE_APPS_HANNK=OFF
-    -DENABLE_APPS_HELLOPYTORCH=OFF
-    -DENABLE_APPS_HEXAGON_BENCHMARKS=OFF
-    -DENABLE_APPS_HEXAGON_DMA=OFF
-    -DENABLE_APPS_LINEAR_ALGEBRA=OFF
-    -DENABLE_APPS_LINEAR_BLUR=OFF
-    -DENABLE_APPS_ONNX=OFF
-    -DENABLE_APPS_RESIZE=OFF
-    -DENABLE_APPS_RESNET_50=OFF
-    -DENABLE_APPS_SIMPLIFIER_RULE_VERIFIER=OFF
-    -DENABLE_APPS_WAVELET=OFF
 )
 
 if [[ ${backend} == "cuda" ]]; then
@@ -89,8 +53,6 @@ else
 fi
 
 if [[ ${platform} == "windows" ]]; then
-    common_test_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
-    common_apps_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
     if [[ ${halide_target} == *d3d12compute* ]]; then
         common_test_args+=(-DHalide_BUNDLE_DXCOMPILER=ON)
         common_apps_args+=(-DHalide_BUNDLE_DXCOMPILER=ON)

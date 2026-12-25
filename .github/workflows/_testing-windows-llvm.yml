@@ -44,12 +44,7 @@ jobs:
           vcpkg_cache: windows-x64
 
       - name: Configure CMake
-        run: >-
-          cmake --preset ci-windows-x86-64
-          -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/install"
-          -DWITH_TESTS=OFF
-          -DWITH_TUTORIALS=OFF
-          -DWITH_UTILS=OFF
+        run: cmake --preset ci-windows-x86-64-install
 
       - name: Build and install Halide
         run: cmake --build build --target install
@@ -83,15 +78,7 @@ jobs:
 
       - name: Configure and build tests (host)
         run: |
-          cmake -G Ninja -S test -B build-test \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DVCPKG_USE_LEGACY_APPLOCAL=ON \
-            -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=host
+          cmake -S test --preset ci-host
           cmake --build build-test
 
       - name: Test (host)
@@ -141,37 +128,19 @@ jobs:
 
       - name: Build and test Python bindings
         run: |
-          cmake -G Ninja -S python_bindings -B build-python \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DWITH_PYTHON_BINDINGS=OFF \
-            -DWITH_TESTS=ON \
-            -DWITH_TUTORIALS=ON
+          cmake -S python_bindings --preset ci
           cmake --build build-python
           ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
 
       - name: Build and test tutorials
         run: |
-          cmake -G Ninja -S tutorial -B build-tutorial \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DVCPKG_USE_LEGACY_APPLOCAL=ON
+          cmake -S tutorial --preset ci
           cmake --build build-tutorial
           ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
 
       - name: Configure and build apps (host)
         run: |
-          cmake -G Ninja -S apps -B build-apps \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_USE_LEGACY_APPLOCAL=ON \
-            -DHalide_TARGET=host \
-            -DENABLE_APPS_HANNK=OFF \
-            -DENABLE_APPS_C_BACKEND=OFF
+          cmake -S apps --preset ci-host-windows
           cmake --build build-apps
 
       - name: Test apps (host)
@@ -205,24 +174,7 @@ jobs:
 
       - name: Build GPU JIT bundle
         run: |
-          cmake -G Ninja -S test -B build-gpu-jit \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DVCPKG_USE_LEGACY_APPLOCAL=ON \
-            -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=cmake \
-            -DHalide_BUNDLE_DXCOMPILER=ON \
-            -DWITH_TEST_CORRECTNESS=ON \
-            -DWITH_TEST_PERFORMANCE=ON \
-            -DWITH_TEST_GENERATOR=OFF \
-            -DWITH_TEST_AUTO_SCHEDULE=OFF \
-            -DWITH_TEST_WARNING=OFF \
-            -DWITH_TEST_RUNTIME=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF
+          cmake -S test --preset ci-gpu-jit-windows
           cmake --build build-gpu-jit --target build_gpu
           cmake --install build-gpu-jit --component Halide_GPUTests --prefix "${GITHUB_WORKSPACE}/bundle-jit"
           driver_libs="$(find bundle-jit \( -iname 'nvcuda.dll' -o -iname 'opencl.dll' -o -iname 'vulkan-1.dll' -o -iname 'd3d12.dll' -o -iname 'dxgi.dll' \) -print)"

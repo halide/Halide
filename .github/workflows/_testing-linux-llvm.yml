@@ -40,12 +40,7 @@ jobs:
           vcpkg_cache: linux-x64
 
       - name: Configure CMake
-        run: >-
-          cmake --preset ci-linux-x86-64
-          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
-          -DWITH_TESTS=OFF
-          -DWITH_TUTORIALS=OFF
-          -DWITH_UTILS=OFF
+        run: cmake --preset ci-linux-x86-64-install
 
       - name: Build and install Halide
         run: cmake --build build --target install
@@ -80,14 +75,7 @@ jobs:
 
       - name: Configure and build tests (host)
         run: |
-          cmake -G Ninja -S test -B build-test \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=host
+          cmake -S test --preset ci-host
           cmake --build build-test
 
       - name: Test (host)
@@ -134,34 +122,19 @@ jobs:
 
       - name: Build and test Python bindings
         run: |
-          cmake -G Ninja -S python_bindings -B build-python \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DWITH_PYTHON_BINDINGS=OFF \
-            -DWITH_TESTS=ON \
-            -DWITH_TUTORIALS=ON
+          cmake -S python_bindings --preset ci
           cmake --build build-python
           ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
 
       - name: Build and test tutorials
         run: |
-          cmake -G Ninja -S tutorial -B build-tutorial \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer
+          cmake -S tutorial --preset ci
           cmake --build build-tutorial
           ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
 
       - name: Configure and build apps (host)
         run: |
-          cmake -G Ninja -S apps -B build-apps \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DHalide_TARGET=host \
-            -DENABLE_APPS_HANNK=ON
+          cmake -S apps --preset ci-host
           cmake --build build-apps
 
       - name: Test apps (host)
@@ -233,32 +206,14 @@ jobs:
 
       - name: Build and test (host-hvx)
         run: |
-          cmake -G Ninja -S test -B build-test-hvx \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=host-hvx \
-            -DWITH_TEST_AUTO_SCHEDULE=OFF \
-            -DWITH_TEST_PERFORMANCE=OFF \
-            -DWITH_TEST_WARNING=OFF \
-            -DWITH_TEST_RUNTIME=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF
+          cmake -S test --preset ci-hvx
           cmake --build build-test-hvx
           ctest --test-dir build-test-hvx --build-config RelWithDebInfo --output-on-failure \
             -L "correctness|generator" -j "$(nproc)"
 
       - name: Build and test apps (host-hvx)
         run: |
-          cmake -G Ninja -S apps -B build-apps-hvx \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DHalide_TARGET=host-hvx \
-            -DENABLE_APPS_HANNK=ON
+          cmake -S apps --preset ci-hvx
           cmake --build build-apps-hvx
           ctest --test-dir build-apps-hvx --build-config RelWithDebInfo \
             --output-on-failure -LE slow_tests --timeout 3600
@@ -292,18 +247,7 @@ jobs:
 
       - name: Test (wasm_simd128, wabt JIT)
         run: |
-          cmake -G Ninja -S test -B build-test-wasm \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128 \
-            -DWITH_TEST_AUTO_SCHEDULE=OFF \
-            -DWITH_TEST_PERFORMANCE=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF
+          cmake -S test --preset ci-wasm
           cmake --build build-test-wasm
           ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
             -L "internal|correctness|generator|error|warning" -j "$(nproc)"
@@ -455,22 +399,7 @@ jobs:
 
       - name: Build and package GPU JIT bundle
         run: |
-          cmake -G Ninja -S test -B build-gpu-jit \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install" \
-            -DCMAKE_TOOLCHAIN_FILE="${VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-            -DVCPKG_MANIFEST_DIR="${GITHUB_WORKSPACE}" \
-            -DVCPKG_MANIFEST_FEATURES=developer \
-            -DHalide_BUILDING_IN_CI=ON \
-            -DHalide_TARGET=cmake \
-            -DWITH_TEST_CORRECTNESS=ON \
-            -DWITH_TEST_PERFORMANCE=ON \
-            -DWITH_TEST_GENERATOR=OFF \
-            -DWITH_TEST_AUTO_SCHEDULE=OFF \
-            -DWITH_TEST_WARNING=OFF \
-            -DWITH_TEST_RUNTIME=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF
+          cmake -S test --preset ci-gpu-jit
           cmake --build build-gpu-jit --target build_gpu
           cmake --install build-gpu-jit --component Halide_GPUTests --prefix "${GITHUB_WORKSPACE}/bundle-jit"
           driver_libs="$(find bundle-jit \( -iname 'libcuda.so*' -o -iname 'libnvidia-*.so*' -o -iname 'libOpenCL.so*' -o -iname 'libvulkan.so*' \) -print)"

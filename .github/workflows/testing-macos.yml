@@ -122,12 +122,7 @@ jobs:
 
       - name: Configure apps (host)
         run: >-
-          cmake -S apps -B apps-build
-          -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
-          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DHalide_TARGET=host
+          cmake -S apps --preset ci-host-macos
           -DENABLE_APPS_HANNK=${{ matrix.arch == 'arm-64' && 'ON' || 'OFF' }}
 
       - name: Build apps (host)
@@ -223,11 +218,7 @@ jobs:
       - name: Configure apps (host-metal)
         if: matrix.arch == 'arm-64'
         run: >-
-          cmake -S apps -B apps-build
-          -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
-          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
+          cmake -S apps --preset ci-host-macos
           -DHalide_TARGET=host-metal
           -DENABLE_APPS_HANNK=ON
 
