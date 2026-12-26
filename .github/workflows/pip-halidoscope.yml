@@ -21,11 +21,11 @@ on:
       - '.github/workflows/pip-halidoscope.yml'
 
 concurrency:
-  # Route skipped draft runs into a separate group so a delayed fork-approval
-  # draft run can never cancel a ready_for_review run.
+  # Route skipped runs (draft or ci:skip) into a separate group so a delayed
+  # fork-approval draft run can never cancel a ready_for_review run.
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.head.label || github.head_ref || github.ref }}${{
-    (github.event_name == 'pull_request' && github.event.pull_request.draft) && '-skipped' || '' }}
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -47,7 +47,7 @@ permissions:
 # rather than failing.
 jobs:
   build:
-    if: "!github.event.pull_request.draft"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: Build wheel for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}

@@ -37,11 +37,11 @@ on:
       - "**.py"
 
 concurrency:
-  # Route skipped runs (draft or skip_buildbots) into a separate group so a
+  # Route skipped runs (draft or ci:skip) into a separate group so a
   # delayed fork-approval draft run can never cancel a ready_for_review run.
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
-    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'skip_buildbots'))) && '-skipped' || '' }}
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -49,7 +49,7 @@ permissions:
 
 jobs:
   build_make:
-    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: build on ${{ matrix.os }}
     timeout-minutes: 120
 
