@@ -30,7 +30,9 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel an in-progress cache warm-up: cancelling mid-upload leaves
+  # a stale cache reservation for ~60 minutes and discards warm-up progress.
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -288,9 +290,10 @@ jobs:
       - uses: emscripten-core/setup-emsdk@v16
         with:
           version: ${{ env.EMSDK_VERSION }}
-          actions-cache-folder: emsdk-cache
+          # setup-emsdk ignores `no-cache` when `actions-cache-folder` is set,
+          # so clear the folder path on force dry runs.
+          actions-cache-folder: ${{ inputs.force && '' || 'emsdk-cache' }}
           cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
-          no-cache: ${{ inputs.force == true }}
 
   warm-gradle:
     name: warm gradle
