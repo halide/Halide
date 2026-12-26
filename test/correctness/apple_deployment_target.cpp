@@ -209,7 +209,8 @@ bool check_target_case(Func &f, const ImageParam &in,
                        const std::string &expected_triple,
                        uint32_t expected_platform,
                        Target::OSVersion expected_version,
-                       bool expect_clamping_warning) {
+                       bool expect_clamping_warning,
+                       const char *expected_cpu = nullptr) {
     Target target(target_str);
     if (!target.supported()) {
         printf("[SKIP] Target %s is not supported in this build of Halide.\n", target_str.c_str());
@@ -233,6 +234,13 @@ bool check_target_case(Func &f, const ImageParam &in,
     if (ll_text.find(needle) == std::string::npos) {
         fprintf(stderr, "[%s] Expected LLVM IR to contain '%s'\n", tag.c_str(), needle.c_str());
         return false;
+    }
+    if (expected_cpu != nullptr) {
+        const std::string cpu_needle = std::string("\"target-cpu\"=\"") + expected_cpu + "\"";
+        if (ll_text.find(cpu_needle) == std::string::npos) {
+            fprintf(stderr, "[%s] Expected LLVM IR to contain '%s'\n", tag.c_str(), cpu_needle.c_str());
+            return false;
+        }
     }
 
     const std::vector<char> obj_bytes = Internal::read_entire_file(obj_path);
@@ -271,13 +279,25 @@ int main(int argc, char **argv) {
 
     // 1. Defaults, explicit OS version suffixes, and architecture floor clamping.
     if (!check_target_case(f, in, "default_ios", "arm-64-ios",
-                           "aarch64-apple-ios15.0.0", kPlatformIOS, {15, 0, 0}, false) ||
+                           "aarch64-apple-ios15.0.0", kPlatformIOS, {15, 0, 0}, false, "apple-a7") ||
+        !check_target_case(f, in, "ios17_cpu", "arm-64-ios17.0",
+                           "aarch64-apple-ios17.0.0", kPlatformIOS, {17, 0, 0}, false, "apple-a7") ||
+        !check_target_case(f, in, "ios18_cpu", "arm-64-ios18.0",
+                           "aarch64-apple-ios18.0.0", kPlatformIOS, {18, 0, 0}, false, "apple-a10") ||
+        !check_target_case(f, in, "ios26_cpu", "arm-64-ios26.0",
+                           "aarch64-apple-ios26.0.0", kPlatformIOS, {26, 0, 0}, false, "apple-a12") ||
+        !check_target_case(f, in, "ios18_arm64e_cpu", "arm-64-ios18.0-arm64e",
+                           "arm64e-apple-ios18.0.0", kPlatformIOS, {18, 0, 0}, false, "apple-a12") ||
+        !check_target_case(f, in, "ios26_arm64e_cpu", "arm-64-ios26.0-arm64e",
+                           "arm64e-apple-ios26.0.0", kPlatformIOS, {26, 0, 0}, false, "apple-a12") ||
         !check_target_case(f, in, "default_macos", "arm-64-macos",
-                           "arm64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, false) ||
+                           "arm64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, false, "apple-m1") ||
         !check_target_case(f, in, "explicit_ios_patch", "arm-64-ios13.2.1",
                            "aarch64-apple-ios13.2.1", kPlatformIOS, {13, 2, 1}, false) ||
         !check_target_case(f, in, "explicit_ios_sim", "arm-64-ios14.0-simulator",
-                           "aarch64-apple-ios14.0.0-simulator", kPlatformIOSSimulator, {14, 0, 0}, false) ||
+                           "aarch64-apple-ios14.0.0-simulator", kPlatformIOSSimulator, {14, 0, 0}, false, "apple-m1") ||
+        !check_target_case(f, in, "ios18_sim_cpu", "arm-64-ios18.0-simulator",
+                           "aarch64-apple-ios18.0.0-simulator", kPlatformIOSSimulator, {18, 0, 0}, false, "apple-m1") ||
         !check_target_case(f, in, "explicit_macos_arm64", "arm-64-macos13.5",
                            "arm64-apple-macosx13.5.0", kPlatformMacOS, {13, 5, 0}, false) ||
         !check_target_case(f, in, "explicit_macos_x86", "x86-64-macos10.15",
@@ -296,6 +316,13 @@ int main(int argc, char **argv) {
                                "arm64-apple-macosx11.0.0", kPlatformMacOS, {11, 0, 0}, false) ||
             !check_target_case(f, in, "env_ios_override", "arm-64-ios16.0",
                                "aarch64-apple-ios16.0.0", kPlatformIOS, {16, 0, 0}, false)) {
+            return 1;
+        }
+    }
+    {
+        ScopedEnv ios_env("IPHONEOS_DEPLOYMENT_TARGET", "18.0");
+        if (!check_target_case(f, in, "env_ios18_cpu", "arm-64-ios",
+                               "aarch64-apple-ios18.0.0", kPlatformIOS, {18, 0, 0}, false, "apple-a10")) {
             return 1;
         }
     }

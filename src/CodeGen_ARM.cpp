@@ -20,6 +20,7 @@
 #include "OptimizeShuffles.h"
 #include "Simplify.h"
 #include "Substitute.h"
+#include "Target.h"
 #include "Util.h"
 
 namespace Halide {
@@ -3106,9 +3107,26 @@ string CodeGen_ARM::mcpu_target() const {
                 // add +pauth-lr and +cpa explicitly in mattrs().
                 return "apple-m5";
 #endif
-            } else if (target.os == Target::IOS) {
-                return target.has_feature(Target::ARM64e) ? "apple-a12" : "apple-a7";
+            } else if (target.os == Target::IOS && !target.has_feature(Target::Simulator)) {
+                if (target.has_feature(Target::ARM64e)) {
+                    return "apple-a12";
+                }
+                // Match Clang's getAArch64TargetCPUByTriple() floor for arm64
+                // iOS deployment targets (iOS 26+: A12+, iOS 18+: A10+,
+                // earlier: A7).
+                const Target::OSVersion requested_os = resolve_requested_min_os_version(target);
+                const Target::OSVersion effective_os =
+                    requested_os.empty() ? default_min_os_version(Target::IOS) : requested_os;
+                if (effective_os >= Target::OSVersion(26)) {
+                    return "apple-a12";
+                }
+                if (effective_os >= Target::OSVersion(18)) {
+                    return "apple-a10";
+                }
+                return "apple-a7";
             } else {
+                // macOS and arm64 iOS Simulator both run on Apple Silicon (M1+),
+                // matching Clang's getAArch64TargetCPUByTriple().
                 return "apple-m1";
             }
         } else if (target.has_feature(Target::SVE2)) {
