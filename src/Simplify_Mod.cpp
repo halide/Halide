@@ -59,6 +59,16 @@ Expr Simplify::visit(const Mod *op, ExprInfo *info) {
            rewrite((x * c0 - y) % c1, (-y) % c1, c0 % c1 == 0) ||
            rewrite((y - x * c0) % c1, y % c1, c0 % c1 == 0) ||
            rewrite((x - y) % 2, (x + y) % 2) ||  // Addition and subtraction are the same modulo 2, because -1 == 1
+           // An inner modulo by a multiple of the outer one changes nothing.
+           rewrite((x % c0 + y) % c1, (x + y) % c1, c0 > 0 && c0 % c1 == 0) ||
+           rewrite((y + x % c0) % c1, (y + x) % c1, c0 > 0 && c0 % c1 == 0) ||
+           rewrite((x % c0 - y) % c1, (x - y) % c1, c0 > 0 && c0 % c1 == 0) ||
+           rewrite((y - x % c0) % c1, (y - x) % c1, c0 > 0 && c0 % c1 == 0) ||
+           // (x - y) % 2 -> (x + y) % 2 hides the cancellation in x % c0 - x
+           // that Simplify_Sub looks for, so modulo 2 it has to happen here.
+           rewrite(((x % c0 + x) + y) % 2, y % 2, c0 > 0 && c0 % 2 == 0) ||
+           rewrite(((x % c0 + y) + x) % 2, y % 2, c0 > 0 && c0 % 2 == 0) ||
+           rewrite(((y + x % c0) + x) % 2, y % 2, c0 > 0 && c0 % 2 == 0) ||
            rewrite((((x * c0) + y) - z) % c1, (y - z) % c1, c0 % c1 == 0) ||
            rewrite((((x * c0) + y) + z) % c1, (y + z) % c1, c0 % c1 == 0) ||
            rewrite((((x * c0) - y) - z) % c1, (-y - z) % c1, c0 % c1 == 0) ||
