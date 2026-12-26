@@ -384,8 +384,8 @@ void Simplify::ScopedFact::learn_false(const Expr &fact) {
         }
     } else if (const LT *lt = fact.as<LT>()) {
         const Variable *v = lt->a.as<Variable>();
-        Simplify::ExprInfo i;
         if (v) {
+            Simplify::ExprInfo i;
             simplify->mutate(lt->b, &i);
             if (i.bounds.min_defined) {
                 // !(v < i)
@@ -394,6 +394,7 @@ void Simplify::ScopedFact::learn_false(const Expr &fact) {
         }
         v = lt->b.as<Variable>();
         if (v) {
+            Simplify::ExprInfo i;
             simplify->mutate(lt->a, &i);
             if (i.bounds.max_defined) {
                 // !(i < v)
@@ -402,8 +403,8 @@ void Simplify::ScopedFact::learn_false(const Expr &fact) {
         }
     } else if (const LE *le = fact.as<LE>()) {
         const Variable *v = le->a.as<Variable>();
-        Simplify::ExprInfo i;
         if (v && v->type.is_int() && v->type.bits() >= 32) {
+            Simplify::ExprInfo i;
             simplify->mutate(le->b, &i);
             if (i.bounds.min_defined) {
                 // !(v <= i)
@@ -412,6 +413,7 @@ void Simplify::ScopedFact::learn_false(const Expr &fact) {
         }
         v = le->b.as<Variable>();
         if (v && v->type.is_int() && v->type.bits() >= 32) {
+            Simplify::ExprInfo i;
             simplify->mutate(le->a, &i);
             if (i.bounds.max_defined) {
                 // !(i <= v)
@@ -565,8 +567,8 @@ void Simplify::ScopedFact::learn_true(const Expr &fact) {
         }
     } else if (const LT *lt = fact.as<LT>()) {
         const Variable *v = lt->a.as<Variable>();
-        Simplify::ExprInfo i;
         if (v && v->type.is_int() && v->type.bits() >= 32) {
+            Simplify::ExprInfo i;
             simplify->mutate(lt->b, &i);
             if (i.bounds.max_defined) {
                 // v < i
@@ -575,6 +577,7 @@ void Simplify::ScopedFact::learn_true(const Expr &fact) {
         }
         v = lt->b.as<Variable>();
         if (v && v->type.is_int() && v->type.bits() >= 32) {
+            Simplify::ExprInfo i;
             simplify->mutate(lt->a, &i);
             if (i.bounds.min_defined) {
                 // i < v
@@ -601,8 +604,8 @@ void Simplify::ScopedFact::learn_true(const Expr &fact) {
         }
     } else if (const LE *le = fact.as<LE>()) {
         const Variable *v = le->a.as<Variable>();
-        Simplify::ExprInfo i;
         if (v) {
+            Simplify::ExprInfo i;
             simplify->mutate(le->b, &i);
             if (i.bounds.max_defined) {
                 // v <= i
@@ -611,6 +614,7 @@ void Simplify::ScopedFact::learn_true(const Expr &fact) {
         }
         v = le->b.as<Variable>();
         if (v) {
+            Simplify::ExprInfo i;
             simplify->mutate(le->a, &i);
             if (i.bounds.min_defined) {
                 // i <= v
