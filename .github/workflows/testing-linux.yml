@@ -26,11 +26,11 @@ on:
       - '**.clang-tidy'
 
 concurrency:
-  # Route skipped runs (draft or skip_buildbots) into a separate group so a
+  # Route skipped runs (draft or ci:skip) into a separate group so a
   # delayed fork-approval draft run can never cancel a ready_for_review run.
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
-    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'skip_buildbots'))) && '-skipped' || '' }}
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -42,7 +42,7 @@ env:
 
 jobs:
   linux:
-    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: linux-32 / ${{ matrix.uv_group }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
@@ -114,7 +114,7 @@ jobs:
           ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
 
   llvm:
-    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: ${{ matrix.uv_group }}
     strategy:
       fail-fast: false
@@ -125,7 +125,7 @@ jobs:
       uv_group: ${{ matrix.uv_group }}
 
   linux-64-wasm-v8:
-    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: linux-64 / wasm (v8)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -162,7 +162,7 @@ jobs:
             -L "internal|correctness|generator|error|warning" -j "$(nproc)"
 
   linux-64-serialization:
-    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: linux-64 / serialization
     runs-on: ubuntu-24.04
     timeout-minutes: 120
