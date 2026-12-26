@@ -39,21 +39,12 @@ jobs:
       matrix:
         uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
 
-    env:
-      # These apps need JIT compilation, Python, or libraries unavailable for armhf.
-      APPS_CMAKE_ARGS: >-
-        -DENABLE_APPS_FFT=OFF
-        -DENABLE_APPS_HANNK=OFF
-        -DENABLE_APPS_HELLOPYTORCH=OFF
-        -DENABLE_APPS_LINEAR_ALGEBRA=OFF
-        -DENABLE_APPS_ONNX=OFF
-        -DENABLE_APPS_SIMPLIFIER_RULE_VERIFIER=OFF
-        -DENABLE_APPS_WAVELET=OFF
-
     steps:
       - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Install system dependencies
         run: |
@@ -157,24 +148,10 @@ jobs:
 
       - name: Build generators (host)
         run: |
-          read -r -a app_args <<< "$APPS_CMAKE_ARGS"
-          cmake -G Ninja -S test -B build-generator-host \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
-            -DWITH_TEST_AUTO_SCHEDULE=OFF \
-            -DWITH_TEST_CORRECTNESS=OFF \
-            -DWITH_TEST_WARNING=OFF \
-            -DWITH_TEST_PERFORMANCE=OFF \
-            -DWITH_TEST_RUNTIME=OFF \
-            -DWITH_TEST_FUZZ=OFF \
-            -DWITH_TEST_DEBUGGER=OFF \
-            -DWITH_TEST_GENERATOR=ON
+          cmake -S test --preset ci-arm-32-host-generators
           cmake --build build-generator-host --target Halide_tests-halide_generators
 
-          cmake -G Ninja -S apps -B build-apps-host \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local" \
-            "${app_args[@]}"
+          cmake -S apps --preset ci-arm-32-host-generators
           # Each app is its own project, so it exports its own generator package.
           mapfile -t configs < <(find build-apps-host -name '*-halide_generatorsConfig.cmake')
           mapfile -t targets < <(basename -a -s Config.cmake "${configs[@]}")
@@ -185,21 +162,13 @@ jobs:
 
       - name: Build and test generator tests (arm-32, qemu)
         run: |
-          cmake -G Ninja -S test -B build-generator-arm-32 \
-            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${GITHUB_WORKSPACE}/build-generator-host" \
-            -DWITH_TEST_GENERATOR=ON
+          cmake -S test --preset ci-arm-32-cross
           cmake --build build-generator-arm-32
           ctest --test-dir build-generator-arm-32 --output-on-failure -j "$(nproc)"
 
       - name: Build and test apps (arm-32, qemu)
         run: |
-          read -r -a app_args <<< "$APPS_CMAKE_ARGS"
-          cmake -G Ninja -S apps -B build-apps-arm-32 \
-            --toolchain "${GITHUB_WORKSPACE}/cmake/toolchain.ci-linux-arm-32.cmake" \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${APPS_GENERATOR_PREFIXES}" \
-            "${app_args[@]}"
+          cmake -S apps --preset ci-arm-32-cross \
+            -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/local;${APPS_GENERATOR_PREFIXES}"
           cmake --build build-apps-arm-32
           ctest --test-dir build-apps-arm-32 --output-on-failure -j "$(nproc)"

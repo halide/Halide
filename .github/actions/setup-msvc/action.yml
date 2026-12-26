@@ -1,0 +1,64 @@
+name: Setup MSVC developer environment
+description: >-
+  Locate Visual Studio via vswhere, invoke vcvarsall.bat for the requested
+  architecture, and export the resulting environment to GITHUB_ENV. No-op on
+  non-Windows runners.
+
+inputs:
+  arch:
+    description: Target architecture passed to vcvarsall.bat (e.g. x64, amd64_x86).
+    required: false
+    default: x64
+
+runs:
+  using: composite
+  steps:
+    - name: Configure MSVC environment (${{ inputs.arch }})
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        MSVC_ARCH: ${{ inputs.arch }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
+          throw "vswhere.exe not found at $vswhere"
+        }
+
+        $vsPath = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+        if (-not $vsPath) {
+          throw 'No Visual Studio installation with C++ x86/x64 build tools found.'
+        }
+
+        $vcvars = Join-Path $vsPath 'VC\Auxiliary\Build\vcvarsall.bat'
+        if (-not (Test-Path -LiteralPath $vcvars -PathType Leaf)) {
+          throw "vcvarsall.bat not found at $vcvars"
+        }
+
+        $before = @{}
+        Get-ChildItem Env: | ForEach-Object { $before[$_.Name.ToUpperInvariant()] = $_.Value }
+
+        $afterLines = & cmd.exe /d /s /c "`"$vcvars`" $env:MSVC_ARCH >nul && set"
+        if ($LASTEXITCODE -ne 0) {
+          throw "vcvarsall.bat ($env:MSVC_ARCH) failed with exit code $LASTEXITCODE"
+        }
+
+        foreach ($line in $afterLines) {
+          $idx = $line.IndexOf('=')
+          if ($idx -le 0) { continue }
+          $name = $line.Substring(0, $idx)
+          $value = $line.Substring($idx + 1)
+          $upper = $name.ToUpperInvariant()
+
+          if ($upper -eq 'PROMPT') { continue }
+
+          # Export Path via GITHUB_ENV (matching ilammy/msvc-dev-cmd) instead of
+          # GITHUB_PATH: vcvarsall.bat prepends MSVC\...\bin\Hostx64\* to the
+          # front and appends VC\Tools\Llvm\*\bin to the back. Writing all new
+          # entries to GITHUB_PATH prepends them in reverse order and puts
+          # clang.exe ahead of cl.exe.
+          if (-not $before.ContainsKey($upper) -or $before[$upper] -ne $value) {
+            "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+        }
+        Write-Host "Configured MSVC ($env:MSVC_ARCH) from $vsPath"
