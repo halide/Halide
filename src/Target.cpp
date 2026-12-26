@@ -704,6 +704,7 @@ const std::map<std::string, Target::Feature> feature_name_map = {
     {"arm64e_x1", Target::ARM64eX1},
     {"debug_symbols", Target::DebugSymbols},
     {"debug_symbols_conceptual", Target::DebugSymbolsConceptual},
+    {"async", Target::Async},
     // NOTE: When adding features to this map, be sure to update PyEnums.cpp as well.
 };
 
@@ -1932,6 +1933,7 @@ bool Target::get_runtime_compatible_target(const Target &other, Target &result) 
 
     const std::vector<Feature> union_features = {{
         // These are true union features.
+        Async,
         CUDA,
         D3D12Compute,
         Metal,

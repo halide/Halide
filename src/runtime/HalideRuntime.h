@@ -1095,6 +1095,145 @@ extern int halide_device_detach_native(void *user_context, struct halide_buffer_
 extern int halide_device_check_alignment(void *user_context, struct halide_buffer_t *buf,
                                          const char *func_name, int alignment);
 
+/** Unsigned 64-bit asynchronous timeline ticket:
+ *  - 0 (halide_async_id_ready): Synchronously completed / no pending dependency.
+ *  - Non-zero: bits [63:48] = 16-bit timeline_slot (1 .. 65535),
+ *              bits [47:0]  = 48-bit strictly increasing sequence number (1 .. 2^48 - 1).
+ *
+ * Value handle: requires no explicit release call if discarded.
+ */
+typedef uint64_t halide_async_id_t;
+
+enum {
+    halide_async_id_ready = 0
+};
+
+/** Flags controlling queue selection, memory properties, and wait behavior
+ * for Halide's asynchronous runtime interface. */
+typedef enum halide_async_flags_t {
+    halide_async_flag_none = 0,
+    halide_async_queue_compute = (1u << 0),         ///< Dispatch to compute queue; bits [15:8] encode lane index 0..255
+    halide_async_queue_transfer = (1u << 1),        ///< Dispatch to transfer/copy queue; bits [15:8] encode lane index 0..255
+    halide_async_malloc_host_visible = (1u << 16),  ///< Allocate host-visible / unified memory where supported
+    halide_async_malloc_zero_init = (1u << 17),     ///< Zero-initialize allocation ordered on the timeline
+    halide_async_cpu_serial = (1u << 18),           ///< Execute CPU loop iterations serially in order
+    halide_async_flag_manual_signal = (1u << 19),   ///< Create an unsignaled ticket to be completed via halide_signal_async
+    halide_async_wait_all = 0,                      ///< Wait until all specified async_ids complete
+    halide_async_wait_any = (1u << 24)              ///< Return as soon as at least one non-ready async_id completes
+} halide_async_flags_t;
+
+#define HALIDE_ASYNC_QUEUE_LANE(lane) (((uint32_t)(lane) & 0xFFu) << 8)
+#define HALIDE_ASYNC_QUEUE_LANE_GET(flags) (((uint32_t)(flags) >> 8) & 0xFFu)
+#define HALIDE_ASYNC_WAIT_INFINITE (~(uint64_t)0)
+
+/** An opaque struct containing per-backend implementations of the
+ * asynchronous runtime functions. */
+struct halide_async_interface_impl_t;
+
+/** Unified asynchronous execution, memory, and synchronization interface
+ * implemented by CPU (halide_host_interface_async) and device backends.
+ *
+ * Every method returns a standard Halide error code (0 on success, or a
+ * negative halide_error_code_t on failure). Prerequisite dependencies are
+ * passed via (count, async_ids): any non-zero entry is waited on before the
+ * operation runs, and all `count` entries in `async_ids` are overwritten
+ * ("clobbered") in-place with the newly generated halide_async_id_t.
+ */
+struct halide_async_interface_t {
+    int (*malloc_async)(void *user_context, size_t size, void **out_ptr,
+                        const struct halide_async_interface_t *async_interface,
+                        uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*free_async)(void *user_context, void *ptr,
+                      const struct halide_async_interface_t *async_interface,
+                      uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*buffer_malloc_async)(void *user_context, struct halide_buffer_t *buf,
+                               const struct halide_async_interface_t *async_interface,
+                               uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*buffer_free_async)(void *user_context, struct halide_buffer_t *buf,
+                             uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*buffer_copy_async)(void *user_context, struct halide_buffer_t *src,
+                             const struct halide_async_interface_t *dst_async_interface,
+                             struct halide_buffer_t *dst,
+                             uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*buffer_crop_async)(void *user_context, const struct halide_buffer_t *src,
+                             int slice_dim, int slice_pos, struct halide_buffer_t *dst,
+                             int count, halide_async_id_t *async_ids);
+    int (*buffer_wrap_native_async)(void *user_context, struct halide_buffer_t *buf, uint64_t handle,
+                                    const struct halide_async_interface_t *async_interface,
+                                    int count, halide_async_id_t *async_ids);
+    int (*buffer_detach_native_async)(void *user_context, struct halide_buffer_t *buf,
+                                      int count, halide_async_id_t *async_ids);
+    int (*initialize_kernels_async)(void *user_context, void **state_ptr, const char *src, int size,
+                                    const struct halide_async_interface_t *async_interface,
+                                    int count, halide_async_id_t *async_ids);
+    int (*finalize_kernels_async)(void *user_context, void *state_ptr,
+                                  const struct halide_async_interface_t *async_interface,
+                                  int count, halide_async_id_t *async_ids);
+    int (*run_async)(void *user_context, void *state_ptr, const char *entry_name,
+                     int blocksX, int blocksY, int blocksZ,
+                     int threadsX, int threadsY, int threadsZ,
+                     int shared_mem_bytes, const struct halide_type_t arg_types[],
+                     void *args[], const int8_t arg_is_buffer[],
+                     const struct halide_async_interface_t *async_interface,
+                     uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*fence_async)(void *user_context, const struct halide_async_interface_t *async_interface,
+                       uint32_t flags, int count, halide_async_id_t *async_ids);
+    int (*release_async)(void *user_context, const struct halide_async_interface_t *async_interface,
+                         int count, halide_async_id_t *async_ids);
+    const struct halide_async_interface_impl_t *impl;
+};
+
+/** Return the asynchronous execution interface for the host CPU. */
+extern const struct halide_async_interface_t *halide_host_interface_async(void);
+
+/** Global entry points for Halide's unified asynchronous runtime interface. */
+// @{
+extern int halide_malloc_async(void *user_context, size_t size, void **out_ptr,
+                               const struct halide_async_interface_t *async_interface,
+                               uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_free_async(void *user_context, void *ptr,
+                             const struct halide_async_interface_t *async_interface,
+                             uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_buffer_malloc_async(void *user_context, struct halide_buffer_t *buf,
+                                      const struct halide_async_interface_t *async_interface,
+                                      uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_buffer_free_async(void *user_context, struct halide_buffer_t *buf,
+                                    uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_buffer_copy_async(void *user_context, struct halide_buffer_t *src,
+                                    const struct halide_async_interface_t *dst_async_interface,
+                                    struct halide_buffer_t *dst,
+                                    uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_buffer_crop_async(void *user_context, const struct halide_buffer_t *src,
+                                    int slice_dim, int slice_pos, struct halide_buffer_t *dst,
+                                    int count, halide_async_id_t *async_ids);
+extern int halide_buffer_wrap_native_async(void *user_context, struct halide_buffer_t *buf, uint64_t handle,
+                                           const struct halide_async_interface_t *async_interface,
+                                           int count, halide_async_id_t *async_ids);
+extern int halide_buffer_detach_native_async(void *user_context, struct halide_buffer_t *buf,
+                                             int count, halide_async_id_t *async_ids);
+extern int halide_initialize_kernels_async(void *user_context, void **state_ptr, const char *src, int size,
+                                           const struct halide_async_interface_t *async_interface,
+                                           int count, halide_async_id_t *async_ids);
+extern int halide_finalize_kernels_async(void *user_context, void *state_ptr,
+                                         const struct halide_async_interface_t *async_interface,
+                                         int count, halide_async_id_t *async_ids);
+extern int halide_run_async(void *user_context, void *state_ptr, const char *entry_name,
+                            int blocksX, int blocksY, int blocksZ,
+                            int threadsX, int threadsY, int threadsZ,
+                            int shared_mem_bytes, const struct halide_type_t arg_types[],
+                            void *args[], const int8_t arg_is_buffer[],
+                            const struct halide_async_interface_t *async_interface,
+                            uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_fence_async(void *user_context, const struct halide_async_interface_t *async_interface,
+                              uint32_t flags, int count, halide_async_id_t *async_ids);
+extern int halide_release_async(void *user_context, const struct halide_async_interface_t *async_interface,
+                                int count, halide_async_id_t *async_ids);
+extern int halide_signal_async(void *user_context, int count, halide_async_id_t *async_ids);
+extern int halide_query_async(void *user_context, halide_async_id_t async_id, bool *out_done);
+extern int halide_wait_async(void *user_context, int count, halide_async_id_t *async_ids,
+                             uint32_t flags, uint64_t timeout_ns);
+// @}
+
 /** Selects which gpu device to use. 0 is usually the display
  * device. If never called, Halide uses the environment variable
  * HL_GPU_DEVICE. If that variable is unset, Halide uses the last
@@ -1441,6 +1580,12 @@ enum halide_error_code_t {
     /** A pointer to a buffer's device memory was not aligned as required
      * by set_device_alignment, or its device API can't tell. */
     halide_error_code_unaligned_device_ptr = -50,
+
+    /** Waiting for one or more asynchronous operations timed out before completion. */
+    halide_error_code_async_timeout = -51,
+
+    /** An invalid or corrupted halide_async_id_t was passed to an async runtime routine. */
+    halide_error_code_invalid_async_id = -52,
 };
 
 /** Halide calls the functions below on various error conditions. The
@@ -1670,7 +1815,8 @@ typedef enum halide_target_feature_t {
     halide_target_feature_debug_symbols,          ///< Emit debug info that maps the generated code to the lines of the .stmt output, so debuggers and profilers can step through and annotate the lowered IR.
     /// Like debug_symbols, but map the generated code to the lines of the .conceptual.stmt output instead.
     halide_target_feature_debug_symbols_conceptual,
-    halide_target_feature_end  ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
+    halide_target_feature_async,  ///< Enable unified asynchronous execution and _async pipeline entry points across CPU and GPU targets.
+    halide_target_feature_end     ///< A sentinel. Every target is considered to have this feature, and setting this feature does nothing.
 } halide_target_feature_t;
 
 /** The specific processor a compilation Target can be tuned for.
@@ -1794,7 +1940,9 @@ typedef struct halide_dimension_t {
 #endif
 typedef enum BUFFER_FLAGS_UNDERLYING_TYPE {
     halide_buffer_flag_host_dirty = 1,
-    halide_buffer_flag_device_dirty = 2
+    halide_buffer_flag_device_dirty = 2,
+    halide_buffer_flag_is_crop = 4,
+    halide_buffer_flag_host_wrapped = 8
 } halide_buffer_flags;
 #undef BUFFER_FLAGS_UNDERLYING_TYPE
 

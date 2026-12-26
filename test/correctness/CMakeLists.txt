@@ -708,6 +708,7 @@ tests(
     # keep-sorted start
     assertion_failure_in_parallel_for.cpp
     async.cpp
+    async_cpu_runtime.cpp
     async_deadlock.cpp
     async_order.cpp
     atomic_tuples.cpp
@@ -755,6 +756,8 @@ tests(
     vulkan_bool_minmax.cpp
     # keep-sorted end
 )
+
+target_include_directories(correctness_async_cpu_runtime PRIVATE ${Halide_SOURCE_DIR}/src/runtime)
 
 tests(
     GROUPS correctness multithreaded gpu
