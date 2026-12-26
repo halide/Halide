@@ -642,6 +642,10 @@ protected:
 
     virtual bool supports_atomic_add(const Type &t) const;
 
+    /** Return the LLVM synchronization scope name for atomic memory
+     * operations, or an empty string for the default system scope. */
+    virtual std::string atomic_sync_scope() const;
+
     /** Compile a horizontal reduction that starts with an explicit
      * initial value. There are lots of complex ways to peephole
      * optimize this pattern, especially with the proliferation of
