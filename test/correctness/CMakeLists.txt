@@ -121,6 +121,7 @@ tests(
     cse.cpp
     cse_name_collision.cpp
     cse_nan.cpp
+    cuda_atomic_scope.cpp
     custom_allocator.cpp
     custom_auto_scheduler.cpp
     custom_error_reporter.cpp

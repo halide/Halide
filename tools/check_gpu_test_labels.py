@@ -39,6 +39,7 @@ CORRECTNESS_ALLOWLIST: frozenset[str] = frozenset(
     {
         "bad_eager_inline_schedule.cpp",
         "constant_blob_placement.cpp",
+        "cuda_atomic_scope.cpp",
         "device_target_mismatch.cpp",
         "extern_device_function_with_no_target_support.cpp",
         "gpu_async_copy_errors.cpp",

@@ -278,7 +278,7 @@ std::string ptx_opcode(const std::string &line) {
 
 bool is_ptx_global_cas(const std::string &opcode) {
     // SM < 70 emits `atom.global.cas.<type>`; SM >= 70 includes memory-ordering
-    // and scope qualifiers, e.g. `atom.relaxed.sys.global.cas.<type>`.
+    // and scope qualifiers, e.g. `atom.relaxed.gpu.global.cas.<type>`.
     return opcode.compare(0, 5, "atom.") == 0 &&
            opcode.find(".global.cas.") != std::string::npos;
 }
