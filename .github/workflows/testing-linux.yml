@@ -26,7 +26,11 @@ on:
       - '**.clang-tidy'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Route skipped runs (draft or skip_buildbots) into a separate group so a
+  # delayed fork-approval draft run can never cancel a ready_for_review run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'skip_buildbots'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -133,6 +137,7 @@ jobs:
         with:
           version: ${{ env.EMSDK_VERSION }}
           actions-cache-folder: emsdk-cache
+          cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
 
       - uses: actions/setup-node@v6
         with:

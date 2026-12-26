@@ -30,11 +30,17 @@ on:
       - '**.clang-tidy'
 
 concurrency:
-  # Route unrelated `labeled` events into a separate group so adding another
-  # label (e.g. `bug`) never cancels an in-progress coverage run.
+  # Route skipped runs (draft, skip_buildbots, missing run_coverage, or
+  # unrelated labeled events) into a separate group so they can never cancel
+  # a real coverage run.
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
-    github.event.action == 'labeled' && github.event.label.name != 'run_coverage' && '-ignored-label' || '' }}
+    (github.event_name == 'pull_request' && (
+      github.event.pull_request.draft
+      || contains(github.event.pull_request.labels.*.name, 'skip_buildbots')
+      || !contains(github.event.pull_request.labels.*.name, 'run_coverage')
+      || (github.event.action == 'labeled' && github.event.label.name != 'run_coverage')
+    )) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:

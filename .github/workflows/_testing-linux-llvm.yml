@@ -232,6 +232,7 @@ jobs:
         with:
           version: ${{ env.EMSDK_VERSION }}
           actions-cache-folder: emsdk-cache
+          cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
 
       - uses: actions/setup-node@v6
         with:
