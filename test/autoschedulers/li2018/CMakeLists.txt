@@ -26,9 +26,10 @@ add_halide_test(
 )
 
 tests(
-    GROUPS li2018 autoschedulers_cpu autoschedulers_gpu
+    GROUPS li2018 autoschedulers_cpu autoschedulers_gpu gpu multithreaded target_from_environment
     SOURCES test.cpp
     ARGS $<TARGET_FILE:Halide::Li2018>
+    NO_GPU_BUNDLE
 )
 add_dependencies(li2018_test Halide::Li2018)
 
