@@ -436,6 +436,44 @@ void test_interval_solutions() {
     check_outer_interval(max(x < 5, x < 9), Interval::neg_inf(), 8);
 }
 
+void test_strict_comparison_of_other_types() {
+    // Conditions that don't depend on x. An interval of everything means the
+    // condition is always true, and an empty one means it is always false.
+    auto check_always = [](const Expr &c) {
+        check_inner_interval(c, Interval::neg_inf(), Interval::pos_inf());
+        check_outer_interval(c, Interval::neg_inf(), Interval::pos_inf());
+    };
+    auto check_never = [](const Expr &c) {
+        check_inner_interval(c, Interval::pos_inf(), Interval::neg_inf());
+        check_outer_interval(c, Interval::pos_inf(), Interval::neg_inf());
+    };
+    auto check_unknown = [](const Expr &c) {
+        check_inner_interval(c, Interval::pos_inf(), Interval::neg_inf());
+        check_outer_interval(c, Interval::neg_inf(), Interval::pos_inf());
+    };
+
+    // Subtracting one from the least value or adding one to the greatest value
+    // of these types wraps.
+    for (Type t : {UInt(8), UInt(16), UInt(32), UInt(64), Int(8), Int(16)}) {
+        Expr m = Variable::make(t, "m");
+        check_never(m < t.min());
+        check_never(m > t.max());
+        check_always(!(m < t.min()));
+        check_always(!(m > t.max()));
+        check_unknown(m != t.min());
+        check_unknown(m != t.max());
+        check_unknown(m < 5);
+        check_unknown(m > 5);
+    }
+
+    // There are floats between 0.5f and 1.5f.
+    Expr f = clamp(Variable::make(Float(32), "f"), 0.0f, 1.0f);
+    check_unknown(f > 0.5f);
+    check_unknown(f < 0.5f);
+    check_unknown(!(f > 0.5f));
+    check_unknown(!(f < 0.5f));
+}
+
 void test_and_condition_over_domain() {
     // Test anding a condition over a domain
     check_and_condition(x > 0, const_true(), Interval(1, y));
@@ -682,6 +720,7 @@ int main(int argc, char **argv) {
     test_regression_combinatorial_explosion();
     test_unsolvable_cases_are_unsolvable();
     test_interval_solutions();
+    test_strict_comparison_of_other_types();
     test_and_condition_over_domain();
     test_regression_signed_integer_overflow_pow();
     test_regression_infinite_recursion_min_max();

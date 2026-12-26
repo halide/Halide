@@ -1042,15 +1042,18 @@ class SolveForInterval : public IRVisitor {
         }
     }
 
+    // a < b is only the same as a <= b - 1 for integers that can't wrap. For
+    // other integer types b - 1 wraps if b is the least value, and for floats
+    // there are values between b - 1 and b.
     void visit(const LT *lt) override {
-        // Normalize to le
-        Expr cond = lt->a <= (lt->b - 1);
+        // Normalize to le or ge
+        Expr cond = no_overflow_int(lt->b.type()) ? lt->a <= (lt->b - 1) : !(lt->a >= lt->b);
         cond.accept(this);
     }
 
     void visit(const GT *gt) override {
-        // Normalize to ge
-        Expr cond = gt->a >= (gt->b + 1);
+        // Normalize to ge or le
+        Expr cond = no_overflow_int(gt->b.type()) ? gt->a >= (gt->b + 1) : !(gt->a <= gt->b);
         cond.accept(this);
     }
 
