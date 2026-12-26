@@ -1,0 +1,155 @@
+name: Warm macOS ccache
+
+# Maintains a single up-to-date ccache archive per macOS architecture on main
+# so macOS PR jobs restore read-only without bloating GitHub's 10 GiB cache cap.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * 0"
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - "doc/**"
+      - "README.md"
+      - "CODE_OF_CONDUCT.md"
+      - "LICENSE.txt"
+      - ".gitignore"
+      - ".gitattributes"
+      - ".gitmodules"
+      - ".lldbinit"
+      - ".github/**"
+      - "!.github/workflows/warm-macos-ccache.yml"
+      - "packaging/**"
+      - "tools/halidoscope/**"
+      - "**/Makefile"
+      - "apps/support/Makefile.inc"
+      - 'run-clang-tidy.sh'
+      - '**.clang-tidy'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  UV_HTTP_TIMEOUT: 120
+  CCACHE_COMPRESS: "true"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_MAXSIZE: "1G"
+
+jobs:
+  warm-ccache:
+    name: warm ccache / macos-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm-64
+            runner: macos-26
+            python: cpython-3.12-macos-aarch64-none
+          - arch: x86-64
+            runner: macos-26-intel
+            python: "3.12"
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+
+      - name: Remove Homebrew libjpeg-turbo
+        if: matrix.arch == 'x86-64'
+        run: |
+          brew uninstall --ignore-dependencies --force jpeg-turbo || true
+          brew uninstall --ignore-dependencies --force jpeg || true
+
+      - name: Set up ccache
+        run: |
+          command -v ccache >/dev/null || brew install ccache
+          mkdir -p "${HOME}/.cache/ccache"
+          echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore previous ccache
+        id: restore-ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+          restore-keys: |
+            ccache-macos-${{ matrix.arch }}-
+
+      - name: Sync CI environment
+        if: steps.restore-ccache.outputs.cache-hit != 'true'
+        run: |
+          retry() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if (( attempt == 3 )); then return 1; fi
+              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
+              sleep 10
+            done
+          }
+          retry uv sync --frozen --python '${{ matrix.python }}' --group 'ci-llvm-main' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM paths
+        if: steps.restore-ccache.outputs.cache-hit != 'true'
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        if: steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-macos-${{ matrix.arch }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          restore-keys: |
+            vcpkg-archives-macos-${{ matrix.arch }}-
+
+      - name: Warm ccache (arm-64)
+        if: matrix.arch == 'arm-64' && steps.restore-ccache.outputs.cache-hit != 'true'
+        run: |
+          cmake --preset ci-macos-arm-64 \
+            -DCMAKE_INSTALL_PREFIX="${GITHUB_WORKSPACE}/install" \
+            -DHalide_CCACHE_BUILD=ON
+          cmake --build build --target install
+          ccache --show-stats
+
+      - name: Warm ccache (x86-64)
+        if: matrix.arch == 'x86-64' && steps.restore-ccache.outputs.cache-hit != 'true'
+        run: |
+          cmake --preset ci-macos-x86-64-install -DHalide_CCACHE_BUILD=ON
+          cmake --build build --target install
+          cmake -S test --preset ci-host \
+            -DHalide_CCACHE_BUILD=ON \
+            "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${GITHUB_WORKSPACE}/cmake/toolchain.ci-macos-x86-64.cmake"
+          cmake --build build-test
+          ccache --show-stats
+
+      - name: Save ccache
+        if: steps.restore-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+
+      - name: Prune older macOS ccache entries on main
+        if: steps.restore-ccache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_PREFIX: ccache-macos-${{ matrix.arch }}-
+          KEEP_KEY: ccache-macos-${{ matrix.arch }}-${{ github.sha }}
+        run: |
+          ids="$(gh cache list --repo "${GITHUB_REPOSITORY}" --ref refs/heads/main --key "${CACHE_PREFIX}" --limit 50 --json id,key --jq ".[] | select(.key != \"${KEEP_KEY}\") | .id")"
+          for id in ${ids}; do
+            echo "Deleting superseded cache ${id}"
+            gh cache delete "${id}" --repo "${GITHUB_REPOSITORY}" || true
+          done
