@@ -296,7 +296,9 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
         with:
-          cache-read-only: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+          # Only main (and warm-caches.yml) writes Gradle caches; PRs restore
+          # read-only to avoid writing ~350 MiB of Gradle caches per PR.
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Point Gradle at a CMake >= 3.28
         run: |

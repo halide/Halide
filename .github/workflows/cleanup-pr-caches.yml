@@ -1,0 +1,40 @@
+name: Cleanup PR Caches
+
+on:
+  # Use pull_request_target so GITHUB_TOKEN retains `actions: write` when a
+  # fork PR is closed or merged. This workflow never checks out PR code and
+  # only passes the integer PR number via env to the Actions cache API.
+  pull_request_target:
+    types: [ closed ]
+
+permissions:
+  actions: write
+
+jobs:
+  cleanup:
+    name: Delete PR Actions caches
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
+    steps:
+      - name: Delete caches for closed PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_REF: refs/pull/${{ github.event.pull_request.number }}/merge
+        run: |
+          set -euo pipefail
+          ids=$(gh api --paginate "repos/${GH_REPO}/actions/caches?ref=${PR_REF}&per_page=100" \
+            --jq '.actions_caches[].id')
+          if [[ -z "${ids}" ]]; then
+            echo "No caches found for ${PR_REF}."
+            exit 0
+          fi
+          count=0
+          for id in ${ids}; do
+            if gh api --method DELETE "repos/${GH_REPO}/actions/caches/${id}"; then
+              count=$((count + 1))
+            else
+              echo "Warning: failed to delete cache ${id} (may already be evicted)"
+            fi
+          done
+          echo "Deleted ${count} cache(s) for ${PR_REF}."
