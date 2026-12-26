@@ -543,6 +543,7 @@ tests(
     atomics_gpu_mutex.cpp
     bool_compute_root_vectorize.cpp
     bool_predicate_cast.cpp
+    bool_vector_cast.cpp
     boundary_conditions.cpp
     bounds.cpp
     bounds_inference.cpp
