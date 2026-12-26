@@ -12,6 +12,7 @@ tests(
     arm_bit_field_shift.cpp
     arm_cpu_detect.cpp
     arm_dot_product_by_element.cpp
+    assertion_failure_before_unreachable_code.cpp
     associativity.cpp
     async_require_fail.cpp
     atomics_self_reference.cpp

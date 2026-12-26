@@ -177,12 +177,19 @@ Stmt Simplify::visit(const IfThenElse *op) {
 
 Stmt Simplify::visit(const AssertStmt *op) {
     Expr cond = mutate(op->condition, nullptr);
+    bool cond_unreachable = in_unreachable;
 
     // The message is only evaluated when the condition is false
     Expr message;
     {
         auto f = scoped_falsehood(cond);
         message = mutate(op->message, nullptr);
+    }
+    if (in_unreachable) {
+        // Either the assertion is unreachable, or only its message is, because
+        // the facts in scope rule out a failure.
+        in_unreachable = cond_unreachable;
+        return Evaluate::make(0);
     }
 
     if (is_const_zero(cond)) {
@@ -556,6 +563,12 @@ Stmt Simplify::visit(const Block *op) {
         Stmt learned_new_rest = knowledge.substitute_facts(new_rest);
         if (!learned_new_rest.same_as(new_rest)) {
             new_rest = mutate(learned_new_rest);
+        }
+        if (in_unreachable) {
+            // Unreachable code after the assertions only means that an
+            // assertion fails first, so keep them and drop the code.
+            in_unreachable = false;
+            return Block::make(result);
         }
         unchanged &= new_rest.same_as(rest);
 
