@@ -6,3 +6,4 @@ self-hosted-runner:
     - nvidia
     - d3d12
     - vulkan
+    - sm80

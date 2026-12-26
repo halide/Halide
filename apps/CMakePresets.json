@@ -1,5 +1,5 @@
 {
-  "version": 3,
+  "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
     "minor": 28,
@@ -66,6 +66,98 @@
       ],
       "displayName": "Release (vcpkg)",
       "description": "Release build for a single-config generator, vcpkg dependencies"
+    },
+    {
+      "name": "ci-vcpkg",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-apps",
+      "toolchainFile": "$env{VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
+        "VCPKG_USE_LEGACY_APPLOCAL": "ON"
+      }
+    },
+    {
+      "name": "ci-host",
+      "inherits": "ci-vcpkg",
+      "cacheVariables": {
+        "Halide_TARGET": "host"
+      }
+    },
+    {
+      "name": "ci-host-windows",
+      "inherits": "ci-host",
+      "cacheVariables": {
+        "ENABLE_APPS_HANNK": "OFF",
+        "ENABLE_APPS_C_BACKEND": "OFF"
+      }
+    },
+    {
+      "name": "ci-host-macos",
+      "inherits": "ci-host",
+      "binaryDir": "${sourceDir}/../apps-build"
+    },
+    {
+      "name": "ci-hvx",
+      "inherits": "ci-vcpkg",
+      "binaryDir": "${sourceDir}/../build-apps-hvx",
+      "cacheVariables": {
+        "Halide_TARGET": "host-hvx",
+        "ENABLE_APPS_HANNK": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-aot",
+      "inherits": "ci-vcpkg",
+      "binaryDir": "${sourceDir}/../build-gpu-aot-apps",
+      "cacheVariables": {
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
+        "VCPKG_MANIFEST_FEATURES": "developer",
+        "ENABLE_APPS_C_BACKEND": "OFF",
+        "ENABLE_APPS_FFT": "OFF",
+        "ENABLE_APPS_HANNK": "OFF",
+        "ENABLE_APPS_HELLOPYTORCH": "OFF",
+        "ENABLE_APPS_HEXAGON_BENCHMARKS": "OFF",
+        "ENABLE_APPS_HEXAGON_DMA": "OFF",
+        "ENABLE_APPS_LINEAR_ALGEBRA": "OFF",
+        "ENABLE_APPS_LINEAR_BLUR": "OFF",
+        "ENABLE_APPS_ONNX": "OFF",
+        "ENABLE_APPS_RESIZE": "OFF",
+        "ENABLE_APPS_RESNET_50": "OFF",
+        "ENABLE_APPS_SIMPLIFIER_RULE_VERIFIER": "OFF",
+        "ENABLE_APPS_WAVELET": "OFF"
+      }
+    },
+    {
+      "name": "ci-arm-32-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "ENABLE_APPS_FFT": "OFF",
+        "ENABLE_APPS_HANNK": "OFF",
+        "ENABLE_APPS_HELLOPYTORCH": "OFF",
+        "ENABLE_APPS_LINEAR_ALGEBRA": "OFF",
+        "ENABLE_APPS_ONNX": "OFF",
+        "ENABLE_APPS_SIMPLIFIER_RULE_VERIFIER": "OFF",
+        "ENABLE_APPS_WAVELET": "OFF"
+      }
+    },
+    {
+      "name": "ci-arm-32-host-generators",
+      "inherits": "ci-arm-32-base",
+      "binaryDir": "${sourceDir}/../build-apps-host",
+      "cacheVariables": {
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../local"
+      }
+    },
+    {
+      "name": "ci-arm-32-cross",
+      "inherits": "ci-arm-32-base",
+      "binaryDir": "${sourceDir}/../build-apps-arm-32",
+      "toolchainFile": "${sourceDir}/../cmake/toolchain.ci-linux-arm-32.cmake"
     },
     {
       "name": "linux-x64-asan",

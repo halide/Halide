@@ -1,0 +1,128 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "ci-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "toolchainFile": "$env{VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
+        "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_USE_LEGACY_APPLOCAL": "ON",
+        "Halide_BUILDING_IN_CI": "ON"
+      }
+    },
+    {
+      "name": "ci-minimal",
+      "hidden": true,
+      "cacheVariables": {
+        "WITH_TEST_AUTO_SCHEDULE": "OFF",
+        "WITH_TEST_CORRECTNESS": "OFF",
+        "WITH_TEST_WARNING": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_GENERATOR": "OFF",
+        "WITH_TEST_RUNTIME": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
+    },
+    {
+      "name": "ci-host",
+      "inherits": "ci-base",
+      "binaryDir": "${sourceDir}/../build-test",
+      "cacheVariables": {
+        "Halide_TARGET": "host"
+      }
+    },
+    {
+      "name": "ci-hvx",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-test-hvx",
+      "cacheVariables": {
+        "Halide_TARGET": "host-hvx",
+        "WITH_TEST_CORRECTNESS": "ON",
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    },
+    {
+      "name": "ci-wasm",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-test-wasm",
+      "cacheVariables": {
+        "Halide_TARGET": "wasm-32-wasmrt-wasm_simd128",
+        "WITH_TEST_CORRECTNESS": "ON",
+        "WITH_TEST_WARNING": "ON",
+        "WITH_TEST_GENERATOR": "ON",
+        "WITH_TEST_RUNTIME": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-jit",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-gpu-jit",
+      "cacheVariables": {
+        "Halide_TARGET": "cmake",
+        "WITH_TEST_CORRECTNESS": "ON",
+        "WITH_TEST_PERFORMANCE": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-jit-windows",
+      "inherits": "ci-gpu-jit",
+      "cacheVariables": {
+        "Halide_BUNDLE_DXCOMPILER": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-aot",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-gpu-aot-test",
+      "cacheVariables": {
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    },
+    {
+      "name": "ci-arm-32-host-generators",
+      "inherits": "ci-minimal",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-generator-host",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../local",
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    },
+    {
+      "name": "ci-arm-32-cross",
+      "inherits": "ci-minimal",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-generator-arm-32",
+      "toolchainFile": "${sourceDir}/../cmake/toolchain.ci-linux-arm-32.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../local;${sourceDir}/../build-generator-host",
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    }
+  ]
+}

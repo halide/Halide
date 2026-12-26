@@ -1,5 +1,12 @@
 name: Halide Presubmit Checks
 on:
+  workflow_dispatch:
+  # Warm the shared pre-commit cache on main whenever hooks change so PRs
+  # hit the base-branch cache instead of writing 320 MB per PR.
+  push:
+    branches: [ main ]
+    paths:
+      - '.pre-commit-config.yaml'
   # We don't want 'edited' (that's basically just the description, title, etc.)
   # We don't want 'review_requested' (that's redundant to the ones below for our purposes)
   pull_request:
@@ -19,11 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name }}
-          ref: ${{ github.head_ref }}
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.head_ref || github.ref }}
 
       - uses: actions/setup-python@v7
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Run pre-commit
         id: pre-commit

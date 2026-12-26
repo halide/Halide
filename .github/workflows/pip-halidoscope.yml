@@ -68,6 +68,8 @@ jobs:
           fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Set nightly version
         if: github.event_name == 'push' && github.ref_name == 'main'

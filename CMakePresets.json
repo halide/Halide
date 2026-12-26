@@ -29,8 +29,59 @@
       }
     },
     {
+      "name": "ci-install-only",
+      "hidden": true,
+      "installDir": "${sourceDir}/install",
+      "cacheVariables": {
+        "WITH_TESTS": "OFF",
+        "WITH_TUTORIALS": "OFF",
+        "WITH_UTILS": "OFF"
+      }
+    },
+    {
       "name": "ci-linux-x86-64",
-      "inherits": "ci"
+      "inherits": "ci",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-linux-x86-64.cmake"
+      }
+    },
+    {
+      "name": "ci-linux-x86-64-install",
+      "inherits": [
+        "ci-install-only",
+        "ci-linux-x86-64"
+      ]
+    },
+    {
+      "name": "ci-linux-x86-64-wasm-v8",
+      "inherits": "ci-linux-x86-64",
+      "cacheVariables": {
+        "Halide_WASM_BACKEND": "V8",
+        "V8_ROOT": "$env{V8_ROOT}",
+        "Halide_TARGET": "wasm-32-wasmrt-wasm_simd128",
+        "WITH_PYTHON_BINDINGS": "OFF",
+        "WITH_TUTORIALS": "OFF",
+        "WITH_UTILS": "OFF",
+        "WITH_TEST_AUTO_SCHEDULE": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
+    },
+    {
+      "name": "ci-linux-x86-64-serialization",
+      "inherits": "ci-linux-x86-64",
+      "cacheVariables": {
+        "WITH_SERIALIZATION_JIT_ROUNDTRIP_TESTING": "ON",
+        "Halide_TARGET": "host",
+        "WITH_UTILS": "OFF",
+        "WITH_TEST_GENERATOR": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_WARNING": "OFF",
+        "WITH_TEST_RUNTIME": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
     },
     {
       "name": "ci-linux-x86-32",
@@ -48,15 +99,17 @@
     },
     {
       "name": "ci-macos-arm-64",
-      "inherits": "ci"
+      "inherits": "ci",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-macos-arm-64.cmake"
+      }
     },
     {
       "name": "ci-macos-arm-64-webgpu",
       "inherits": "ci-macos-arm-64",
       "cacheVariables": {
         "VCPKG_TARGET_TRIPLET": "arm64-osx-halide",
-        "VCPKG_MANIFEST_FEATURES": "developer;webgpu-native",
-        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-macos-arm-64.cmake"
+        "VCPKG_MANIFEST_FEATURES": "developer;webgpu-native"
       }
     },
     {
@@ -65,7 +118,17 @@
     },
     {
       "name": "ci-windows-x86-64",
-      "inherits": "ci"
+      "inherits": "ci",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-windows-x86-64.cmake"
+      }
+    },
+    {
+      "name": "ci-windows-x86-64-install",
+      "inherits": [
+        "ci-install-only",
+        "ci-windows-x86-64"
+      ]
     },
     {
       "name": "ci-windows-x86-32",

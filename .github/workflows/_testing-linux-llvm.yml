@@ -1,0 +1,628 @@
+name: Linux x86-64 per-LLVM pipeline
+
+# Reusable workflow invoked once per LLVM version from testing-linux.yml so
+# each LLVM version's Stage 1 build, downstream CPU suites, GPU bundle builds,
+# and self-hosted GPU runs execute independently with no cross-LLVM barrier.
+
+on:
+  workflow_call:
+    inputs:
+      uv_group:
+        description: LLVM dependency group (e.g. ci-llvm-main, ci-llvm-23, ci-llvm-22).
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  UV_HTTP_TIMEOUT: 120
+  CUDA_SDK_VERSION: "12.9.1"
+  EMSDK_VERSION: "7.0.5"
+  HEXAGON_SDK_VERSION: "6.7.0.0"
+  HEXAGON_SDK_SHA256: "00725fc449916d7b9af2c2a3c6b54d61f3c872d5dbc1d3ca3fd2f839b1d5dc70"
+
+jobs:
+  build:
+    name: build linux-64 / ${{ inputs.uv_group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          apt_packages: libpng-dev libjpeg-dev zstd
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ${{ inputs.uv_group }}
+          set_llvm_root: "true"
+          vcpkg_cache: linux-x64
+
+      - name: Configure CMake
+        run: cmake --preset ci-linux-x86-64-install
+
+      - name: Build and install Halide
+        run: cmake --build build --target install
+
+      - name: Package Halide install
+        run: tar --zstd -cf halide-install.tar.zst -C install .
+
+      - name: Upload Halide install
+        uses: actions/upload-artifact@v7
+        with:
+          name: halide-linux-64-${{ inputs.uv_group }}
+          path: halide-install.tar.zst
+          retention-days: 3
+          compression-level: 0
+
+  tests:
+    needs: build
+    name: linux-64 tests / ${{ inputs.uv_group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-${{ inputs.uv_group }}
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-base
+          vcpkg_cache: linux-x64
+
+      - name: Configure and build tests (host)
+        run: |
+          cmake -S test --preset ci-host
+          cmake --build build-test
+
+      - name: Test (host)
+        run: |
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "performance|autoschedulers_cpu" --repeat until-pass:5
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
+
+      - name: Test (no SSE4.1)
+        if: inputs.uv_group == 'ci-llvm-main'
+        run: |
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-linux
+          cmake --build build-test --target build_correctness
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L correctness -j "$(nproc)"
+
+      - name: Test (SSE4.1)
+        if: inputs.uv_group == 'ci-llvm-main'
+        run: |
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-linux-sse41
+          cmake --build build-test --target build_correctness
+          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
+            -L correctness -j "$(nproc)"
+
+  apps:
+    needs: build
+    name: linux-64 apps & python / ${{ inputs.uv_group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-${{ inputs.uv_group }}
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-base
+          vcpkg_cache: linux-x64-apps
+
+      - name: Build and test Python bindings
+        run: |
+          cmake -S python_bindings --preset ci
+          cmake --build build-python
+          ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+
+      - name: Build and test tutorials
+        run: |
+          cmake -S tutorial --preset ci
+          cmake --build build-tutorial
+          ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+
+      - name: Configure and build apps (host)
+        run: |
+          cmake -S apps --preset ci-host
+          cmake --build build-apps
+
+      - name: Test apps (host)
+        run: >-
+          ctest --test-dir build-apps --build-config RelWithDebInfo
+          --output-on-failure -LE slow_tests --timeout 3600
+
+  hexagon:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: linux-64 / hexagon
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-ci-llvm-main
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-base
+          vcpkg_cache: linux-x64-apps
+
+      - name: Download Hexagon SDK
+        run: |
+          tarball="${RUNNER_TEMP}/hexagon-sdk-v${HEXAGON_SDK_VERSION}-amd64-lnx.tar.xz"
+          curl --fail --location --retry 3 --retry-delay 5 \
+            "https://github.com/snapdragon-toolchain/hexagon-sdk/releases/download/v${HEXAGON_SDK_VERSION}/hexagon-sdk-v${HEXAGON_SDK_VERSION}-amd64-lnx.tar.xz" \
+            -o "${tarball}"
+          echo "${HEXAGON_SDK_SHA256}  ${tarball}" | sha256sum -c -
+          mkdir -p "${HOME}/hexagon-sdk"
+          tar -xJf "${tarball}" --strip-components=1 -C "${HOME}/hexagon-sdk"
+          rm -f "${tarball}"
+
+      - name: Build Hexagon remote runtime (v68)
+        run: |
+          ndk_root="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [[ -z "${ndk_root}" || ! -d "${ndk_root}" ]]; then
+            echo "ERROR: Android NDK not found in runner environment" >&2
+            exit 1
+          fi
+          sdk_root="${HOME}/hexagon-sdk"
+          tools_dirs=( "${sdk_root}"/tools/HEXAGON_Tools/*/Tools )
+          tools_root="${tools_dirs[0]}"
+          if [[ ! -d "${tools_root}" ]]; then
+            echo "ERROR: HEXAGON_Tools not found under ${sdk_root}" >&2
+            exit 1
+          fi
+
+          cmake -G Ninja -S src/runtime/hexagon_remote -B build-hexagon-remote \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHEXAGON_SDK_ROOT="${sdk_root}" \
+            -DANDROID_NDK_ROOT="${ndk_root}"
+          cmake --build build-hexagon-remote --target hexagon_remote
+          cmake --install build-hexagon-remote \
+            --component Halide_Hexagon \
+            --prefix "${GITHUB_WORKSPACE}/hexagon-remote-install"
+
+          {
+            echo "HEXAGON_SDK_ROOT=${sdk_root}"
+            echo "ANDROID_NDK_ROOT=${ndk_root}"
+            echo "HL_HEXAGON_TOOLS=${tools_root}"
+            echo "HL_HEXAGON_SIM_REMOTE=${GITHUB_WORKSPACE}/hexagon-remote-install/bin/v68/hexagon_sim_remote"
+            echo "HL_HEXAGON_SIM_CYCLES=1"
+            echo "LD_LIBRARY_PATH=${GITHUB_WORKSPACE}/hexagon-remote-install/bin/host:${tools_root}/lib/iss${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build and test (host-hvx)
+        run: |
+          cmake -S test --preset ci-hvx
+          cmake --build build-test-hvx
+          ctest --test-dir build-test-hvx --build-config RelWithDebInfo --output-on-failure \
+            -L "correctness|generator" -j "$(nproc)"
+
+      - name: Build and test apps (host-hvx)
+        run: |
+          cmake -S apps --preset ci-hvx
+          cmake --build build-apps-hvx
+          ctest --test-dir build-apps-hvx --build-config RelWithDebInfo \
+            --output-on-failure -LE slow_tests --timeout 3600
+
+  wasm-wabt:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: linux-64 / wasm (wabt)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "25"
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-ci-llvm-main
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-base
+          vcpkg_cache: linux-x64
+
+      - name: Test (wasm_simd128, wabt JIT)
+        run: |
+          cmake -S test --preset ci-wasm
+          cmake --build build-test-wasm
+          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
+            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+
+      - name: Test (wasm_mvponly, wabt JIT)
+        run: |
+          cmake -S test -B build-test-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_mvponly
+          cmake --build build-test-wasm
+          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
+            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+
+      - name: Test (wasm_simd128 + wasm_threads, generator)
+        run: |
+          cmake -S test -B build-test-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128-wasm_threads
+          cmake --build build-test-wasm --target build_generator
+          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
+            -L generator -j "$(nproc)"
+
+      - name: Build and test HelloWasm
+        working-directory: apps/HelloWasm
+        run: |
+          cmake -S . -B build -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install"
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+  android-apps:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: HelloAndroid app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-ci-llvm-main
+          apt_packages: libpng-dev libjpeg-dev python3-dev
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
+
+      - name: Point Gradle at a CMake >= 3.28
+        run: |
+          cmake_dir="$(dirname "$(dirname "$(command -v cmake)")")"
+          echo "cmake.dir=${cmake_dir}" | tee apps/HelloAndroid/local.properties
+
+      - name: Build HelloAndroid
+        working-directory: apps/HelloAndroid
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew assembleDebug "-PHalide_ROOT=${{ github.workspace }}/install" \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then exit 1; fi
+            echo "Gradle build failed (attempt ${attempt}/3), cleaning SDK download intermediates and retrying..."
+            rm -rf "${ANDROID_HOME:-/usr/local/lib/android/sdk}/.downloadIntermediates"
+            sleep $((attempt * 15))
+          done
+
+      - name: Enable KVM group perms (required by the emulator)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run smoke tests on an emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          emulator-options: >-
+            -no-window -gpu swiftshader_indirect -no-snapshot -noaudio
+            -no-boot-anim -camera-back emulated -camera-front emulated
+          disable-animations: true
+          script: |
+            apps/HelloAndroid/android_smoke_test.sh apps/HelloAndroid/app/build/outputs/apk/debug/app-debug.apk com.example.helloandroid .CameraActivity android.permission.CAMERA
+
+  baremetal-apps:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: HelloBaremetal apps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-ci-llvm-main
+          apt_packages: libpng-dev libjpeg-dev python3-dev ninja-build gcc-arm-none-eabi qemu-system-arm
+
+      - name: Build HelloBaremetal (host target)
+        working-directory: apps/HelloBaremetal
+        env:
+          CMAKE_PREFIX_PATH: ${{ github.workspace }}/install
+        run: |
+          for method in cmake-twice cmake-super_build cmake-external_project; do
+            cmake -S "$method" -B "$method/build"
+            cmake --build "$method/build"
+          done
+
+      - name: Build and run HelloBaremetal (bare-metal cross-compile under QEMU)
+        working-directory: apps/HelloBaremetal
+        env:
+          CMAKE_PREFIX_PATH: ${{ github.workspace }}/install
+        run: |
+          declare -A test_dir=(
+            [cmake-twice]=build-target
+            [cmake-super_build]=build/app
+            [cmake-external_project]=build
+          )
+          for method in cmake-twice cmake-super_build cmake-external_project; do
+            ( cd "$method" && ./build.sh )
+            ctest --test-dir "$method/${test_dir[$method]}" --output-on-failure
+          done
+
+  build-gpu-bundles:
+    needs: build
+    name: build linux-64 gpu bundles / ${{ inputs.uv_group }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-${{ inputs.uv_group }}
+          apt_packages: libpng-dev libjpeg-dev ocl-icd-opencl-dev zstd
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-base
+          vcpkg_cache: linux-x64
+
+      - name: Install minimal CUDA SDK
+        run: .github/scripts/install-cuda-sdk.sh linux "${HOME}/cuda-sdk"
+
+      - name: Build and package GPU JIT bundle
+        run: |
+          cmake -S test --preset ci-gpu-jit
+          cmake --build build-gpu-jit --target build_gpu
+          cmake --install build-gpu-jit --component Halide_GPUTests --prefix "${GITHUB_WORKSPACE}/bundle-jit"
+          driver_libs="$(find bundle-jit \( -iname 'libcuda.so*' -o -iname 'libnvidia-*.so*' -o -iname 'libOpenCL.so*' -o -iname 'libvulkan.so*' \) -print)"
+          if [[ -n "${driver_libs}" ]]; then
+            echo "ERROR: GPU driver libraries must not be bundled in Halide_GPUTests:" >&2
+            echo "${driver_libs}" >&2
+            exit 1
+          fi
+          tar --zstd -cf gpu-jit.tar.zst -C bundle-jit .
+          ls -lh gpu-jit.tar.zst
+          rm -rf build-gpu-jit bundle-jit
+
+      - name: Upload GPU JIT bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-jit-linux-64-${{ inputs.uv_group }}
+          path: gpu-jit.tar.zst
+          retention-days: 3
+          compression-level: 0
+
+      - name: Build and package GPU AOT bundle (cuda)
+        run: |
+          rm -f gpu-jit.tar.zst
+          CUDA_SDK_DIR="${HOME}/cuda-sdk" \
+            .github/scripts/build-gpu-aot-bundle.sh linux cuda cmake-cuda "${GITHUB_WORKSPACE}/bundle-aot-cuda"
+          tar --zstd -cf gpu-aot-cuda.tar.zst -C bundle-aot-cuda .
+          ls -lh gpu-aot-cuda.tar.zst
+          rm -rf bundle-aot-cuda
+
+      - name: Upload GPU AOT bundle (cuda)
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-linux-64-${{ inputs.uv_group }}-cuda
+          path: gpu-aot-cuda.tar.zst
+          retention-days: 3
+          compression-level: 0
+
+      - name: Build and package GPU AOT bundle (opencl)
+        if: inputs.uv_group == 'ci-llvm-main'
+        run: |
+          rm -f gpu-aot-cuda.tar.zst
+          .github/scripts/build-gpu-aot-bundle.sh linux opencl cmake-opencl "${GITHUB_WORKSPACE}/bundle-aot-opencl"
+          tar --zstd -cf gpu-aot-opencl.tar.zst -C bundle-aot-opencl .
+          ls -lh gpu-aot-opencl.tar.zst
+          rm -rf bundle-aot-opencl
+
+      - name: Upload GPU AOT bundle (opencl)
+        if: inputs.uv_group == 'ci-llvm-main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpu-aot-linux-64-ci-llvm-main-opencl
+          path: gpu-aot-opencl.tar.zst
+          retention-days: 3
+          compression-level: 0
+
+  gpu:
+    needs: build-gpu-bundles
+    name: linux-64 gpu / ${{ matrix.backend }} (${{ inputs.uv_group }})
+    runs-on: [ self-hosted, linux, x64, gpu, nvidia ]
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.uv_group == 'ci-llvm-main' && '[{"backend":"cuda","gpu_target":"host-cuda"},{"backend":"opencl","gpu_target":"host-opencl"}]' || '[{"backend":"cuda","gpu_target":"host-cuda"}]') }}
+
+    steps:
+      - name: Download GPU JIT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-jit-linux-64-${{ inputs.uv_group }}
+
+      - name: Download GPU AOT bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: gpu-aot-linux-64-${{ inputs.uv_group }}-${{ matrix.backend }}
+
+      - name: Extract bundles and log GPU info
+        run: |
+          nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader
+          mkdir -p gpu-jit gpu-aot junit
+          tar --zstd -xf gpu-jit.tar.zst -C gpu-jit
+          tar --zstd -xf "gpu-aot-${{ matrix.backend }}.tar.zst" -C gpu-aot
+          rm -f gpu-jit.tar.zst "gpu-aot-${{ matrix.backend }}.tar.zst"
+
+      - name: Run GPU JIT correctness tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          --output-junit "${PWD}/junit/01-jit-correctness.xml"
+          -LE "performance|correctness_multi_gpu"
+          -E "interpolate|lens_blur|unsharp"
+          -j "$(nproc)"
+
+      - name: Run multi-GPU test
+        if: matrix.backend == 'cuda' && inputs.uv_group == 'ci-llvm-main'
+        env:
+          HL_JIT_TARGET: host-cuda-opencl
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          --output-junit "${PWD}/junit/02-jit-multi-gpu.xml"
+          -L "correctness_multi_gpu"
+
+      - name: Run GPU JIT performance tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          --output-junit "${PWD}/junit/03-jit-performance.xml"
+          -L "performance" --repeat until-pass:5
+
+      - name: Run GPU AOT generator tests
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error
+          --output-junit "${PWD}/junit/04-aot-generator.xml"
+          -LE "autoschedulers_cuda"
+          -E "interpolate|lens_blur|unsharp"
+          -j "$(nproc)"
+
+      - name: Run GPU AOT CUDA autoscheduler demos
+        if: matrix.backend == 'cuda'
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: |
+          junit_xml="${PWD}/junit/05-aot-autoschedulers-cuda.xml"
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error \
+            --output-junit "${junit_xml}" \
+            -L "autoschedulers_cuda" --repeat until-pass:5
+          if [[ ! -f "${junit_xml}" ]]; then
+            echo "::error::Expected JUnit report ${junit_xml} was not generated"
+            exit 1
+          fi
+          if grep -Eq 'skipped="[1-9]|<skipped[[:space:]/>]' "${junit_xml}"; then
+            echo "::error::Anderson2021 CUDA execution test(s) were skipped on a CUDA runner"
+            cat "${junit_xml}"
+            exit 1
+          fi
+
+      - name: Run GPU AOT apps
+        env:
+          HL_JIT_TARGET: ${{ matrix.gpu_target }}
+        run: >-
+          ctest --test-dir gpu-aot/apps --output-on-failure --no-tests=error
+          --output-junit "${PWD}/junit/06-aot-apps.xml"
+          -LE "slow_tests" --timeout 3600
+
+      - name: Publish GPU test summary
+        if: always()
+        env:
+          GPU_BACKEND: ${{ matrix.backend }}
+          UV_GROUP: ${{ inputs.uv_group }}
+        run: |
+          gpu_info="$(nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv,noheader 2>/dev/null || echo 'unknown')"
+          {
+            echo "### linux-64 gpu / ${GPU_BACKEND} (${UV_GROUP})"
+            echo "- **Runner:** \`${RUNNER_NAME}\` | **GPU:** \`${gpu_info}\`"
+            echo ""
+            echo "| Suite | Total | Passed | Failed | Skipped | Time |"
+            echo "|---|---:|---:|---:|---:|---:|"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          shopt -s nullglob
+          xmls=(junit/*.xml)
+          if (( ${#xmls[@]} == 0 )); then
+            echo "_No JUnit XML reports produced._" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          awk '
+            function attr(line, key,    re, s) {
+              re = "(^|[[:space:]])" key "=\"[^\"]*\""
+              if (match(line, re)) {
+                s = substr(line, RSTART, RLENGTH)
+                sub(/^[^"]*"/, "", s)
+                sub(/"$/, "", s)
+                return s
+              }
+              return ""
+            }
+            /<testsuite / {
+              suite = FILENAME
+              sub(/^junit\/[0-9]+-/, "", suite)
+              sub(/\.xml$/, "", suite)
+              tot = attr($0, "tests") + 0
+              fail = attr($0, "failures") + 0
+              err = attr($0, "errors") + 0
+              skip = attr($0, "skipped") + 0
+              t = attr($0, "time") + 0
+              pass = tot - fail - err - skip
+              warn = (tot > 0 && skip == tot) ? " ⚠️" : ""
+              printf "| `%s`%s | %d | %d | %d | %d | %.1fs |\n", suite, warn, tot, pass, fail + err, skip, t
+            }
+            /<testcase / {
+              name = attr($0, "name")
+              t = attr($0, "time") + 0
+              st = attr($0, "status")
+              tc_count++
+              tc_name[tc_count] = name
+              tc_time[tc_count] = t
+              if (st == "fail") {
+                fail_count++
+                fail_names[fail_count] = name
+              }
+            }
+            END {
+              if (fail_count > 0) {
+                print ""
+                print "**Failed tests:**"
+                for (i = 1; i <= fail_count; i++) printf "- `%s`\n", fail_names[i]
+              }
+              if (tc_count > 0) {
+                print ""
+                print "**Top 5 slowest tests:**"
+                for (k = 1; k <= 5 && k <= tc_count; k++) {
+                  best = -1
+                  for (i = 1; i <= tc_count; i++) {
+                    if (!used[i] && (best == -1 || tc_time[i] > tc_time[best])) best = i
+                  }
+                  used[best] = 1
+                  printf "- `%s` (%.2fs)\n", tc_name[best], tc_time[best]
+                }
+              }
+            }
+          ' "${xmls[@]}" >> "$GITHUB_STEP_SUMMARY"
