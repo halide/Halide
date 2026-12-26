@@ -43,6 +43,18 @@
       }
     },
     {
+      "name": "ci-host-correctness",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-test",
+      "cacheVariables": {
+        "Halide_TARGET": "host",
+        "WITH_TEST_CORRECTNESS": "ON"
+      }
+    },
+    {
       "name": "ci-hvx",
       "inherits": [
         "ci-base",
@@ -123,6 +135,147 @@
         "CMAKE_PREFIX_PATH": "${sourceDir}/../local;${sourceDir}/../build-generator-host",
         "WITH_TEST_GENERATOR": "ON"
       }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "ci-test-base",
+      "hidden": true,
+      "configuration": "RelWithDebInfo",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
+      }
+    },
+    {
+      "name": "ci-host",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI host tests",
+      "description": "Run host CPU tests excluding performance, autoschedulers, and fuzz suites",
+      "filter": {
+        "exclude": {
+          "label": "performance|autoschedulers|fuzz"
+        }
+      }
+    },
+    {
+      "name": "ci-host-serial",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI performance and CPU autoscheduler tests",
+      "description": "Run performance and CPU autoscheduler tests serially with up to 5 attempts",
+      "filter": {
+        "include": {
+          "label": "performance|autoschedulers_cpu"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600,
+        "repeat": {
+          "mode": "until-pass",
+          "count": 5
+        }
+      }
+    },
+    {
+      "name": "ci-host-autoschedulers-cuda-cpu",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI Anderson2021 CPU unit tests",
+      "description": "Run Anderson2021 unit and API tests that do not require a CUDA GPU",
+      "filter": {
+        "include": {
+          "label": "^autoschedulers_cuda$"
+        },
+        "exclude": {
+          "name": "^anderson2021_demo_"
+        }
+      }
+    },
+    {
+      "name": "ci-fuzz",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI fuzz tests",
+      "description": "Run the fuzz test suite",
+      "filter": {
+        "include": {
+          "label": "^fuzz$"
+        }
+      }
+    },
+    {
+      "name": "ci-secondary-target",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI secondary ISA target tests",
+      "description": "Run target-dependent correctness tests for secondary ISA variants",
+      "filter": {
+        "include": {
+          "name": "^correctness_",
+          "label": "^target_from_environment$"
+        },
+        "exclude": {
+          "label": "^correctness_multi_gpu$"
+        }
+      }
+    },
+    {
+      "name": "ci-hvx",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-hvx",
+      "displayName": "CI Hexagon HVX tests",
+      "filter": {
+        "include": {
+          "label": "^(correctness|generator)$"
+        }
+      }
+    },
+    {
+      "name": "ci-wasm",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-wasm",
+      "displayName": "CI Wasm tests",
+      "filter": {
+        "include": {
+          "label": "internal|correctness|generator|error|warning"
+        }
+      }
+    },
+    {
+      "name": "ci-wasm-secondary",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-wasm",
+      "displayName": "CI Wasm secondary target tests",
+      "description": "Run generator and target-dependent tests for secondary Wasm targets (e.g. wasm_mvponly)",
+      "filter": {
+        "include": {
+          "label": "^(generator|target_from_environment)$"
+        }
+      }
+    },
+    {
+      "name": "ci-wasm-threads",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-wasm",
+      "displayName": "CI Wasm threads generator tests",
+      "filter": {
+        "include": {
+          "label": "^generator$"
+        }
+      }
+    },
+    {
+      "name": "ci-arm-32-cross",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-arm-32-cross",
+      "configuration": "Release",
+      "displayName": "CI ARM 32-bit QEMU generator tests"
     }
   ]
 }
