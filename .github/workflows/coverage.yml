@@ -4,7 +4,7 @@ on:
   # Codecov needs a coverage run on main itself (not just PR branches) to
   # compute diffs correctly under our squash-and-merge strategy -- otherwise
   # it has no base-commit report to diff a PR's coverage against. On PRs,
-  # coverage is opt-in via the `run_coverage` label so it does not compete
+  # coverage is opt-in via the `ci:coverage` label so it does not compete
   # with the scarce macOS hosted runner quota on every push.
   workflow_dispatch:
   push:
@@ -30,16 +30,16 @@ on:
       - '**.clang-tidy'
 
 concurrency:
-  # Route skipped runs (draft, skip_buildbots, missing run_coverage, or
+  # Route skipped runs (draft, ci:skip, missing ci:coverage, or
   # unrelated labeled events) into a separate group so they can never cancel
   # a real coverage run.
   group: >-
     ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
     (github.event_name == 'pull_request' && (
       github.event.pull_request.draft
-      || contains(github.event.pull_request.labels.*.name, 'skip_buildbots')
-      || !contains(github.event.pull_request.labels.*.name, 'run_coverage')
-      || (github.event.action == 'labeled' && github.event.label.name != 'run_coverage')
+      || contains(github.event.pull_request.labels.*.name, 'ci:skip')
+      || !contains(github.event.pull_request.labels.*.name, 'ci:coverage')
+      || (github.event.action == 'labeled' && github.event.label.name != 'ci:coverage')
     )) && '-skipped' || '' }}
   cancel-in-progress: true
 
@@ -52,10 +52,10 @@ jobs:
       github.event_name == 'push'
       || github.event_name == 'workflow_dispatch'
       || (github.event_name == 'pull_request'
-          && (github.event.action != 'labeled' || github.event.label.name == 'run_coverage')
+          && (github.event.action != 'labeled' || github.event.label.name == 'ci:coverage')
           && !github.event.pull_request.draft
-          && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')
-          && contains(github.event.pull_request.labels.*.name, 'run_coverage')
+          && !contains(github.event.pull_request.labels.*.name, 'ci:skip')
+          && contains(github.event.pull_request.labels.*.name, 'ci:coverage')
           && github.event.pull_request.head.repo.full_name == github.repository
           && github.actor != 'dependabot[bot]')
     name: arm-64 / coverage

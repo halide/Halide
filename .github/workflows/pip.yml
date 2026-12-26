@@ -6,9 +6,21 @@ on:
     branches: [ main ]
   release:
     types: [ published ]
+  pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review, labeled ]
 
 concurrency:
-  group: '${{ github.workflow }}-${{ github.event.pull_request.head.label || github.head_ref || github.ref }}'
+  # Route skipped runs (draft, ci:skip, missing ci:pip, or unrelated
+  # labeled events) into a separate group so they can never cancel a real
+  # wheel-build run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.head_ref || github.ref }}${{
+    (github.event_name == 'pull_request' && (
+      github.event.pull_request.draft
+      || contains(github.event.pull_request.labels.*.name, 'ci:skip')
+      || !contains(github.event.pull_request.labels.*.name, 'ci:pip')
+      || (github.event.action == 'labeled' && github.event.label.name != 'ci:pip')
+    )) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -16,6 +28,17 @@ permissions:
 
 jobs:
   build-halide-bin:
+    if: >-
+      github.event_name == 'push'
+      || github.event_name == 'release'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request'
+          && (github.event.action != 'labeled' || github.event.label.name == 'ci:pip')
+          && !github.event.pull_request.draft
+          && !contains(github.event.pull_request.labels.*.name, 'ci:skip')
+          && contains(github.event.pull_request.labels.*.name, 'ci:pip')
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.actor != 'dependabot[bot]')
     name: Build halide-bin for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}
@@ -462,7 +485,7 @@ jobs:
 
   publish:
     name: Publish on PyPI
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'release'
     needs: test-abi3
     runs-on: ubuntu-latest
     permissions:
