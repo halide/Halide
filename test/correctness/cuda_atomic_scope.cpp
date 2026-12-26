@@ -212,8 +212,11 @@ int main(int argc, char **argv) {
     bool ok = true;
 
     // Default sm_20 target: plain atomics with no .sys scope qualifier.
+    // LLVM 24+ expands atomicrmw fadd into a CAS loop when subnormals/NaNs are
+    // not excluded, so accept either native fadd or a CAS loop.
     ok &= check_ptx("sm20_add_i32", build_atomic_add_i32(sm20), {{"atom.global.add."}}, {".sys."});
-    ok &= check_ptx("sm20_add_f32", build_atomic_add_f32(sm20), {{"atom.global.add.f32"}}, {".sys."});
+    ok &= check_ptx("sm20_add_f32", build_atomic_add_f32(sm20),
+                    {{"atom.global.add.f32", "atom.global.cas.b32"}}, {".sys."});
     ok &= check_ptx("sm20_cas_i32", build_atomic_cas_i32(sm20), {{"atom.global.cas."}}, {".sys."});
     ok &= check_ptx("sm20_store_i32", build_atomic_store_i32(sm20), {{"st.volatile.global."}}, {".sys."});
     ok &= check_ptx("sm20_shared_add_i32", build_shared_atomic_add_i32(sm20), {{"atom.shared.add."}}, {".sys."});
@@ -224,7 +227,7 @@ int main(int argc, char **argv) {
     ok &= check_ptx("sm61_add_i32", build_atomic_add_i32(sm61),
                     {{"atom.gpu.global.add.", "atom.global.add."}}, {".sys."});
     ok &= check_ptx("sm61_add_f32", build_atomic_add_f32(sm61),
-                    {{"atom.gpu.global.add.f32", "atom.global.add.f32"}}, {".sys."});
+                    {{"atom.gpu.global.add.f32", "atom.global.add.f32", "atom.gpu.global.cas.b32"}}, {".sys."});
     ok &= check_ptx("sm61_cas_i32", build_atomic_cas_i32(sm61), {{"atom.gpu.global.cas."}}, {".sys."});
     ok &= check_ptx("sm61_shared_add_i32", build_shared_atomic_add_i32(sm61),
                     {{"atom.gpu.shared.add.", "atom.shared.add."}}, {".sys."});
@@ -233,7 +236,8 @@ int main(int argc, char **argv) {
     ok &= check_ptx("sm80_add_i32", build_atomic_add_i32(sm80),
                     {{"atom.relaxed.gpu.global.add.", "atom.global.add."}}, {".sys."});
     ok &= check_ptx("sm80_add_f32", build_atomic_add_f32(sm80),
-                    {{"atom.relaxed.gpu.global.add.f32", "atom.global.add.f32"}}, {".sys."});
+                    {{"atom.relaxed.gpu.global.add.f32", "atom.global.add.f32", "atom.relaxed.gpu.global.cas.b32"}},
+                    {".sys."});
     ok &= check_ptx("sm80_add_vec4_i32", build_atomic_add_vec4_i32(sm80),
                     {{"atom.relaxed.gpu.global.add.", "atom.global.add."}}, {".sys."});
     ok &= check_ptx("sm80_cas_i32", build_atomic_cas_i32(sm80),
