@@ -7,6 +7,7 @@ on:
     branches: [ main ]
     paths:
       - '.pre-commit-config.yaml'
+      - '.github/workflows/pre-commit.yml'
   # We don't want 'edited' (that's basically just the description, title, etc.)
   # We don't want 'review_requested' (that's redundant to the ones below for our purposes)
   pull_request:
@@ -29,17 +30,29 @@ jobs:
           repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           ref: ${{ github.head_ref || github.ref }}
 
-      - uses: actions/setup-python@v7
+      - id: setup-python
+        uses: actions/setup-python@v7
       - uses: astral-sh/setup-uv@v7
         with:
           enable-cache: false
 
+      - name: Cache pre-commit environments
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pre-commit
+          key: pre-commit-v1-${{ runner.os }}-${{ steps.setup-python.outputs.python-version }}-${{ hashFiles('.pre-commit-config.yaml') }}
+
+      - name: Install pre-commit
+        run: |
+          uv tool install --python "$(command -v python3)" pre-commit
+          uv tool dir --bin >> "$GITHUB_PATH"
+
       - name: Run pre-commit
         id: pre-commit
-        uses: pre-commit/action@v3.0.1
         env:
           # Local commit guard that fails on push/workflow_dispatch against main.
           SKIP: no-commit-to-branch
+        run: pre-commit run --all-files --show-diff-on-failure
 
       - name: Create auto-fix diff
         id: diff

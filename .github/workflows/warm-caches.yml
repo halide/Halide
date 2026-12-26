@@ -1,10 +1,15 @@
-name: Warm vcpkg Caches
+name: Warm CI Caches
 
 on:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild caches from scratch (dry-run validation even when caches exist)'
+        type: boolean
+        default: false
   schedule:
     # Refresh caches weekly on main so GitHub's 7-day unused cache eviction
-    # never drops base-branch vcpkg archives during quiet weeks.
+    # never drops base-branch caches during quiet weeks.
     - cron: "0 4 * * 0"
   push:
     branches: [ main ]
@@ -14,6 +19,10 @@ on:
       - "apps/vcpkg.json"
       - "apps/vcpkg-configuration.json"
       - "apps/vcpkg/**"
+      - "apps/HelloAndroid/build.gradle"
+      - "apps/HelloAndroid/app/build.gradle"
+      - "apps/HelloAndroid/settings.gradle"
+      - "apps/HelloAndroid/gradle/**"
       - "cmake/vcpkg-ports/**"
       - "cmake/vcpkg-triplets/**"
       - "cmake/toolchain.ci-*.cmake"
@@ -104,7 +113,7 @@ jobs:
 
       - name: Cache vcpkg binary archives (base)
         id: cache-base
-        if: matrix.cache_scope == 'base'
+        if: matrix.cache_scope == 'base' && inputs.force != true
         uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
@@ -112,7 +121,7 @@ jobs:
 
       - name: Cache vcpkg binary archives (apps)
         id: cache-apps
-        if: matrix.cache_scope == 'apps'
+        if: matrix.cache_scope == 'apps' && inputs.force != true
         uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
@@ -120,7 +129,7 @@ jobs:
 
       - name: Cache vcpkg binary archives (webgpu)
         id: cache-webgpu
-        if: matrix.cache_scope == 'webgpu'
+        if: matrix.cache_scope == 'webgpu' && inputs.force != true
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
@@ -281,3 +290,40 @@ jobs:
           version: ${{ env.EMSDK_VERSION }}
           actions-cache-folder: emsdk-cache
           cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
+          no-cache: ${{ inputs.force == true }}
+
+  warm-gradle:
+    name: warm gradle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: ${{ inputs.force == true }}
+
+      - name: Point Gradle at a CMake >= 3.28
+        run: |
+          cmake_dir="$(dirname "$(dirname "$(command -v cmake)")")"
+          echo "cmake.dir=${cmake_dir}" | tee apps/HelloAndroid/local.properties
+
+      - name: Warm Gradle wrapper, dependencies, and Android transforms
+        working-directory: apps/HelloAndroid
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew :app:compileDebugJavaWithJavac -PHalide_ROOT=/tmp \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then exit 1; fi
+            echo "Gradle warm-up failed (attempt ${attempt}/3), cleaning SDK download intermediates and retrying..."
+            rm -rf "${ANDROID_HOME:-/usr/local/lib/android/sdk}/.downloadIntermediates"
+            sleep $((attempt * 15))
+          done
