@@ -37,6 +37,9 @@ jobs:
       - name: Run pre-commit
         id: pre-commit
         uses: pre-commit/action@v3.0.1
+        env:
+          # Local commit guard that fails on push/workflow_dispatch against main.
+          SKIP: no-commit-to-branch
 
       - name: Create auto-fix diff
         id: diff
