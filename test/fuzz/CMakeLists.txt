@@ -51,6 +51,11 @@ list(APPEND FUZZ_TESTS ${TEST_NAMES})
 # Check whether the configured toolchain can compile a libfuzzer test harness.
 # If this fails, the user likely needs to set up their environment to use a
 # compatible fuzzing engine (e.g. by setting up a toolchain file).
+include(CMakePushCheckState)
+cmake_push_check_state(RESET)
+if (LIB_FUZZING_ENGINE)
+    list(APPEND CMAKE_REQUIRED_LIBRARIES ${LIB_FUZZING_ENGINE})
+endif ()
 check_cxx_source_compiles(
     [[
 #include <cstdint>
@@ -61,6 +66,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *Data, std::size_t Size) {
 ]]
     HAVE_LIBFUZZER_FLAGS
 )
+cmake_pop_check_state()
 
 add_library(Halide_fuzz OBJECT)
 add_library(Halide::fuzz ALIAS Halide_fuzz)
