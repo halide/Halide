@@ -40,6 +40,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
 
 defaults:
   run:
@@ -69,7 +70,7 @@ jobs:
         run: |
           # Use a supported 64-bit tooling Python, but keep LLVM and the C++
           # target 32-bit. halide-llvm's prefix helper is platform-independent.
-          LLVM_VER=$(uv export --group 'ci-llvm-main' --no-emit-project \
+          LLVM_VER=$(uv export --frozen --group 'ci-llvm-main' --no-emit-project \
             | awk -F'==' '/^halide-llvm==/ { gsub(/ .*/, "", $2); print $2 }')
 
           .github/scripts/retry.sh uv sync --frozen --python cpython-3.12-windows-x86_64-none --group ci-base --no-install-workspace

@@ -1,6 +1,10 @@
 cmake_minimum_required(VERSION 3.28)
 project(HelloWasm-Super)
 
+if (POLICY CMP0225)
+    cmake_policy(SET CMP0225 NEW)
+endif ()
+
 include(ExternalProject)
 
 # Halide generators always run on the host, regardless of the target they
