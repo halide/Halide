@@ -185,6 +185,7 @@ protected:
     // @}
 
     bool supports_atomic_add(const Type &t) const override;
+    std::string atomic_sync_scope() const override;
 };
 
 CodeGen_PTX_Dev::CodeGen_PTX_Dev(const Target &host)
@@ -1621,6 +1622,14 @@ bool CodeGen_PTX_Dev::supports_atomic_add(const Type &t) const {
         return target.get_cuda_capability_lower_bound() >= 61;
     }
     return false;
+}
+
+std::string CodeGen_PTX_Dev::atomic_sync_scope() const {
+    // Halide CUDA kernels only synchronize atomics between GPU threads, never
+    // concurrently with the host CPU. Device scope emits .gpu atomics on sm_60+
+    // instead of system-wide (.sys) coherence and avoids unsupported system
+    // scope diagnostics on older architectures (including the default sm_20).
+    return "device";
 }
 
 }  // namespace

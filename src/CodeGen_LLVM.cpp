@@ -155,6 +155,10 @@ llvm::Value *CreateInBoundsGEP(IRBuilderBase *builder, llvm::Type *gep_type,
     return builder->CreateInBoundsGEP(gep_type, ptr, index_list);
 }
 
+SyncScope::ID get_sync_scope_id(LLVMContext &ctx, const std::string &scope) {
+    return scope.empty() ? SyncScope::System : ctx.getOrInsertSyncScopeID(scope);
+}
+
 // Get the LLVM linkage corresponding to a Halide linkage type.
 llvm::GlobalValue::LinkageTypes llvm_linkage(LinkageType t) {
     switch (t) {
@@ -3341,6 +3345,8 @@ void CodeGen_LLVM::codegen_predicated_store(const Store *op) {
         Value *vpred = codegen(op->predicate);
         Value *vval = codegen(op->value);
         Value *vindex = codegen(op->index);
+        const SyncScope::ID sync_scope =
+            emit_atomic_stores ? get_sync_scope_id(*context, atomic_sync_scope()) : SyncScope::System;
         for (int i = 0; i < op->index.type().lanes(); i++) {
             Constant *lane = ConstantInt::get(i32_t, i);
             Value *p = vpred;
@@ -3367,7 +3373,7 @@ void CodeGen_LLVM::codegen_predicated_store(const Store *op) {
             Value *ptr = codegen_buffer_pointer(op->name, value_type, idx);
             StoreInst *store = builder->CreateAlignedStore(v, ptr, llvm::Align(value_type.bytes()));
             if (emit_atomic_stores) {
-                store->setAtomic(AtomicOrdering::Monotonic);
+                store->setAtomic(AtomicOrdering::Monotonic, sync_scope);
             } else if (op->is_streaming) {
                 add_streaming_metadata(store);
             }
@@ -3563,6 +3569,7 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
                                  op->predicate,
                                  op->alignment, false);
     Expr delta = simplify(common_subexpression_elimination(op->value - equiv_load));
+    const SyncScope::ID sync_scope = get_sync_scope_id(*context, atomic_sync_scope());
     bool is_atomic_add = supports_atomic_add(value_type) && !expr_uses_var(delta, op->name);
     if (is_atomic_add) {
         Value *val = codegen(delta);
@@ -3571,9 +3578,9 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
                                                 op->value.type(),
                                                 op->index);
             if (value_type.is_float()) {
-                builder->CreateAtomicRMW(AtomicRMWInst::FAdd, ptr, val, llvm::MaybeAlign(), AtomicOrdering::Monotonic);
+                builder->CreateAtomicRMW(AtomicRMWInst::FAdd, ptr, val, llvm::MaybeAlign(), AtomicOrdering::Monotonic, sync_scope);
             } else {
-                builder->CreateAtomicRMW(AtomicRMWInst::Add, ptr, val, llvm::MaybeAlign(), AtomicOrdering::Monotonic);
+                builder->CreateAtomicRMW(AtomicRMWInst::Add, ptr, val, llvm::MaybeAlign(), AtomicOrdering::Monotonic, sync_scope);
             }
         } else {
             Value *index = codegen(op->index);
@@ -3584,9 +3591,9 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
                 Value *v = builder->CreateExtractElement(val, lane);
                 Value *ptr = codegen_buffer_pointer(op->name, value_type.element_of(), idx);
                 if (value_type.is_float()) {
-                    builder->CreateAtomicRMW(AtomicRMWInst::FAdd, ptr, v, llvm::MaybeAlign(), AtomicOrdering::Monotonic);
+                    builder->CreateAtomicRMW(AtomicRMWInst::FAdd, ptr, v, llvm::MaybeAlign(), AtomicOrdering::Monotonic, sync_scope);
                 } else {
-                    builder->CreateAtomicRMW(AtomicRMWInst::Add, ptr, v, llvm::MaybeAlign(), AtomicOrdering::Monotonic);
+                    builder->CreateAtomicRMW(AtomicRMWInst::Add, ptr, v, llvm::MaybeAlign(), AtomicOrdering::Monotonic, sync_scope);
                 }
             }
         }
@@ -3635,7 +3642,7 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
             }
             llvm::Type *load_type = llvm_type_of(value_type.element_of());
             LoadInst *orig = builder->CreateAlignedLoad(load_type, ptr, llvm::Align(value_type.bytes()));
-            orig->setOrdering(AtomicOrdering::Monotonic);
+            orig->setAtomic(AtomicOrdering::Monotonic, sync_scope);
             add_tbaa_metadata(orig, op->name, op->index);
             // Explicit fall through from the current block to the cas loop body.
             BasicBlock *entry_bb = builder->GetInsertBlock();
@@ -3659,7 +3666,7 @@ void CodeGen_LLVM::codegen_atomic_rmw(const Store *op) {
                 cmp_val = builder->CreateBitCast(cmp_val, int_type);
             }
             Value *cmpxchg_pair = builder->CreateAtomicCmpXchg(
-                ptr, cmp_val, val, llvm::MaybeAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic);
+                ptr, cmp_val, val, llvm::MaybeAlign(), AtomicOrdering::Monotonic, AtomicOrdering::Monotonic, sync_scope);
             Value *val_loaded = builder->CreateExtractValue(cmpxchg_pair, 0, "val_loaded");
             Value *success = builder->CreateExtractValue(cmpxchg_pair, 1, "success");
             if (need_bit_cast) {
@@ -5065,13 +5072,15 @@ void CodeGen_LLVM::visit(const Store *op) {
         return;
     }
 
+    const SyncScope::ID sync_scope =
+        emit_atomic_stores ? get_sync_scope_id(*context, atomic_sync_scope()) : SyncScope::System;
     auto annotate_store = [&](StoreInst *store, const Expr &index) {
         add_tbaa_metadata(store, op->name, index);
         if (op->is_streaming && !emit_atomic_stores) {
             add_streaming_metadata(store);
         }
         if (emit_atomic_stores) {
-            store->setAtomic(AtomicOrdering::Monotonic);
+            store->setAtomic(AtomicOrdering::Monotonic, sync_scope);
         }
     };
 
@@ -6436,6 +6445,10 @@ std::pair<llvm::Function *, int> CodeGen_LLVM::find_vector_runtime_function(cons
 
 bool CodeGen_LLVM::supports_atomic_add(const Type &t) const {
     return t.is_int_or_uint();
+}
+
+std::string CodeGen_LLVM::atomic_sync_scope() const {
+    return "";
 }
 
 bool CodeGen_LLVM::use_pic() const {
