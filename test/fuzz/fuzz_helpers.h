@@ -1,8 +1,11 @@
 #ifndef HALIDE_FUZZ_HELPERS_H_
 #define HALIDE_FUZZ_HELPERS_H_
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #define HALIDE_FUZZER_BACKEND_STDLIB 0
@@ -73,6 +76,44 @@ public:
     template<typename T>
     T PickValueInVector(std::vector<T> &vec) {
         return vec[ConsumeIntegralInRange<std::size_t>(0, vec.size() - 1)];
+    }
+
+    template<typename T>
+    T ConsumeInterestingIntegral() {
+        static_assert(std::is_integral_v<T>, "ConsumeInterestingIntegral requires an integral type");
+        if constexpr (std::is_same_v<T, bool>) {
+            return ConsumeBool();
+        } else {
+            switch (ConsumeIntegralInRange<int>(0, 3)) {
+            case 0: {
+                // Boundary and power-of-two +/- 1 constants.
+                constexpr T lo = std::numeric_limits<T>::min();
+                constexpr T hi = std::numeric_limits<T>::max();
+                if constexpr (std::is_signed_v<T>) {
+                    const T interesting[] = {
+                        T{0}, T{1}, T{-1}, T{2}, T{-2},
+                        lo, static_cast<T>(lo + 1), hi, static_cast<T>(hi - 1),
+                        static_cast<T>(hi / 2), static_cast<T>(lo / 2)};
+                    return PickValueInArray(interesting);
+                } else {
+                    const T interesting[] = {
+                        T{0}, T{1}, T{2}, T{3}, T{4},
+                        hi, static_cast<T>(hi - 1), static_cast<T>(hi / 2),
+                        static_cast<T>(hi / 2 + 1)};
+                    return PickValueInArray(interesting);
+                }
+            }
+            case 1:
+            case 2: {
+                // Small values around zero.
+                constexpr T lo = std::is_signed_v<T> ? static_cast<T>(-32) : T{0};
+                constexpr T hi = std::numeric_limits<T>::max() < 32 ? std::numeric_limits<T>::max() : static_cast<T>(32);
+                return ConsumeIntegralInRange<T>(lo, hi);
+            }
+            default:
+                return ConsumeIntegral<T>();
+            }
+        }
     }
 
     auto operator()() -> decltype(auto) {
