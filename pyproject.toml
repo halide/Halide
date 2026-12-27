@@ -22,7 +22,7 @@ apps = [
 ]
 tools = [
   "abi3audit",
-  "cmake>=3.28",
+  "cmake>=4.4.5",
   "ninja>=1.11,!=1.13.0",
   "pre-commit>=4",
   "ruff>=0.12",

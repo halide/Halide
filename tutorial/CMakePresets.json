@@ -16,7 +16,33 @@
         "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
         "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
         "VCPKG_MANIFEST_FEATURES": "developer",
-        "VCPKG_USE_LEGACY_APPLOCAL": "ON"
+        "VCPKG_USE_LEGACY_APPLOCAL": "ON",
+        "Halide_BUILDING_IN_CI": "ON"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "ci",
+      "configurePreset": "ci",
+      "configuration": "RelWithDebInfo",
+      "displayName": "CI tutorials",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
+      }
+    },
+    {
+      "name": "ci-macos",
+      "inherits": "ci",
+      "displayName": "CI tutorials (macOS)",
+      "filter": {
+        "exclude": {
+          "name": "tutorial_lesson_19"
+        }
       }
     }
   ]
