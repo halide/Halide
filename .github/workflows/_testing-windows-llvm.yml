@@ -1,7 +1,7 @@
 name: Windows x86-64 per-LLVM pipeline
 
 # Reusable workflow invoked once per LLVM version from testing-windows.yml so
-# ci-llvm-main's GPU bundle builder and GPU runs start immediately without
+# ci-llvm-main's GPU bundle builders and GPU runs start immediately without
 # waiting for ci-llvm-23 or ci-llvm-22 Stage 1 builds.
 
 on:
@@ -60,7 +60,7 @@ jobs:
     needs: build
     name: windows-64 tests / ${{ inputs.uv_group }}
     runs-on: windows-2025
-    timeout-minutes: 240
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v7
@@ -78,33 +78,57 @@ jobs:
 
       - name: Configure and build tests (host)
         run: |
-          cmake -S test --preset ci-host
+          cmake -S test --preset ci-host \
+            -DWITH_TEST_FUZZ=${{ inputs.uv_group == 'ci-llvm-main' && 'ON' || 'OFF' }}
           cmake --build build-test
 
       - name: Test (host)
+        working-directory: test
         run: |
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L "performance|autoschedulers_cpu" --repeat until-pass:5
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
+          ctest --preset ci-host -j "$(nproc)"
+          ctest --preset ci-host-serial
+          ctest --preset ci-host-autoschedulers-cuda-cpu -j "$(nproc)"
+
+      - name: Test (fuzz)
+        if: inputs.uv_group == 'ci-llvm-main'
+        working-directory: test
+        run: ctest --preset ci-fuzz -j "$(nproc)"
+
+  tests-isa:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: windows-64 tests (ISA variants) / ci-llvm-main
+    runs-on: windows-2025
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-msvc
+        with:
+          arch: x64
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-windows-64-ci-llvm-main
+          python: cpython-3.12-windows-x86_64-none
+          uv_groups: ci-base
+          vcpkg_cache: windows-x64
+
+      - name: Configure and build correctness tests (no SSE4.1)
+        run: |
+          cmake -S test --preset ci-host-correctness -DHalide_TARGET=x86-64-windows
+          cmake --build build-test --target build_correctness
 
       - name: Test (no SSE4.1)
-        if: inputs.uv_group == 'ci-llvm-main'
-        run: |
-          cmake -S test -B build-test -DHalide_TARGET=x86-64-windows
-          cmake --build build-test --target build_correctness
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L correctness -j "$(nproc)"
+        working-directory: test
+        run: ctest --preset ci-secondary-target -j "$(nproc)"
 
       - name: Test (SSE4.1)
-        if: inputs.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-windows-sse41
           cmake --build build-test --target build_correctness
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L correctness -j "$(nproc)"
+          (cd test && ctest --preset ci-secondary-target -j "$(nproc)")
 
   apps:
     needs: build
@@ -130,13 +154,13 @@ jobs:
         run: |
           cmake -S python_bindings --preset ci
           cmake --build build-python
-          ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+          (cd python_bindings && ctest --preset ci -j "$(nproc)")
 
       - name: Build and test tutorials
         run: |
           cmake -S tutorial --preset ci
           cmake --build build-tutorial
-          ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+          (cd tutorial && ctest --preset ci -j "$(nproc)")
 
       - name: Configure and build apps (host)
         run: |
@@ -144,16 +168,15 @@ jobs:
           cmake --build build-apps
 
       - name: Test apps (host)
-        run: >-
-          ctest --test-dir build-apps --build-config RelWithDebInfo
-          --output-on-failure -E lens_blur_filter -LE slow_tests --timeout 3600
+        working-directory: apps
+        run: ctest --preset ci-host-windows
 
-  build-gpu-bundles:
+  build-gpu-bundles-compute:
     if: inputs.uv_group == 'ci-llvm-main'
     needs: build
-    name: build windows-64 gpu bundles / ci-llvm-main
+    name: build windows-64 gpu bundles (jit, cuda, opencl) / ci-llvm-main
     runs-on: windows-2025
-    timeout-minutes: 120
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v7
@@ -224,9 +247,29 @@ jobs:
           path: bundle-aot-opencl
           retention-days: 3
 
+  build-gpu-bundles-graphics:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: build windows-64 gpu bundles (d3d12, vulkan) / ci-llvm-main
+    runs-on: windows-2025
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup-msvc
+        with:
+          arch: x64
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-windows-64-ci-llvm-main
+          python: cpython-3.12-windows-x86_64-none
+          uv_groups: ci-base
+          vcpkg_cache: windows-x64
+
       - name: Build GPU AOT bundle (d3d12)
         run: |
-          rm -rf bundle-aot-opencl
           .github/scripts/build-gpu-aot-bundle.sh windows d3d12 cmake-d3d12compute "${GITHUB_WORKSPACE}/bundle-aot-d3d12"
 
       - name: Upload GPU AOT bundle (d3d12)
@@ -262,7 +305,7 @@ jobs:
 
   gpu:
     if: inputs.uv_group == 'ci-llvm-main'
-    needs: build-gpu-bundles
+    needs: [ build-gpu-bundles-compute, build-gpu-bundles-graphics ]
     name: windows-64 gpu / ${{ matrix.backend }} (ci-llvm-main)
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
@@ -316,7 +359,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error --timeout 600
           --output-junit "$PWD\junit\01-jit-correctness.xml"
           -LE "performance|correctness_multi_gpu"
           -E "interpolate|lens_blur|unsharp"
@@ -327,7 +370,7 @@ jobs:
         env:
           HL_JIT_TARGET: host-cuda-opencl
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error --timeout 600
           --output-junit "$PWD\junit\02-jit-multi-gpu.xml"
           -L "correctness_multi_gpu"
 
@@ -335,7 +378,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error --timeout 600
           --output-junit "$PWD\junit\03-jit-performance.xml"
           -L "performance" --repeat until-pass:5
 
@@ -343,7 +386,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error --timeout 600
           --output-junit "$PWD\junit\04-aot-generator.xml"
           -LE "autoschedulers_cuda"
           -E "interpolate|lens_blur|unsharp"
@@ -355,7 +398,7 @@ jobs:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: |
           $junitXml = Join-Path $PWD "junit\05-aot-autoschedulers-cuda.xml"
-          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error `
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error --timeout 600 `
             --output-junit "$junitXml" `
             -L "autoschedulers_cuda" --repeat until-pass:5
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

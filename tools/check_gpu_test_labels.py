@@ -38,22 +38,13 @@ GPU_SOURCE_RE = re.compile(
 CORRECTNESS_ALLOWLIST: frozenset[str] = frozenset(
     {
         "bad_eager_inline_schedule.cpp",
-        "constant_blob_placement.cpp",
+        "debug_helpers.cpp",
         "device_target_mismatch.cpp",
         "extern_device_function_with_no_target_support.cpp",
-        "gpu_async_copy_errors.cpp",
-        "gpu_lanes_reduction_codegen.cpp",
-        "gpu_shared_vector_codegen.cpp",
-        "gpu_thread_extent_under_outer_split.cpp",
-        "gpu_tile_with_amx_host.cpp",
         "host_inside_gpu_loop.cpp",
-        "metal_vector_too_large.cpp",
         "no_default_device.cpp",
         "target.cpp",
         "target_query.cpp",
-        "thread_id_outside_block_id.cpp",
-        "vulkan_bool_minmax.cpp",
-        "vulkan_bool_scalar_abi.cpp",
     }
 )
 

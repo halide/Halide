@@ -3,12 +3,91 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <sstream>
+#include <thread>
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
+
+class IterationWatchdog {
+    int timeout_sec = 0;
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool done = false;
+    bool active = false;
+    Clock::time_point deadline;
+    Halide::FuzzingContext::SeedType current_seed = 0;
+    std::thread worker;
+
+public:
+    explicit IterationWatchdog(int timeout_sec)
+        : timeout_sec(timeout_sec) {
+        if (timeout_sec > 0) {
+            worker = std::thread([this]() { run(); });
+        }
+    }
+
+    ~IterationWatchdog() {
+        if (worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                done = true;
+            }
+            cv.notify_all();
+            worker.join();
+        }
+    }
+
+    IterationWatchdog(const IterationWatchdog &) = delete;
+    IterationWatchdog &operator=(const IterationWatchdog &) = delete;
+
+    void arm(Halide::FuzzingContext::SeedType seed) {
+        if (timeout_sec <= 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            current_seed = seed;
+            deadline = Clock::now() + std::chrono::seconds(timeout_sec);
+            active = true;
+        }
+        cv.notify_all();
+    }
+
+    void disarm() {
+        if (timeout_sec <= 0) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            active = false;
+        }
+        cv.notify_all();
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mtx);
+        while (!done) {
+            cv.wait(lock, [this]() { return done || active; });
+            while (!done && active) {
+                if (cv.wait_until(lock, deadline) == std::cv_status::timeout &&
+                    !done && active && Clock::now() >= deadline) {
+                    std::cerr << "Error: fuzz iteration timed out after " << timeout_sec
+                              << "s (Seed: " << current_seed << ")\n"
+                              << std::flush;
+                    std::_Exit(1);
+                }
+            }
+        }
+    }
+};
 
 template<typename T>
 T initialize_rng() {
@@ -25,7 +104,7 @@ void print_usage(const char *argv0) {
         << "\n"
         << "Options:\n"
         << "  -runs=N             Number of fuzz iterations (default: 10000)\n"
-        << "  -timeout=N          (ignored, accepted for libFuzzer compatibility)\n"
+        << "  -timeout=N          Fail if a single iteration exceeds N seconds (0 = unlimited)\n"
         << "  -max_total_time=N   Stop after N seconds (0 = unlimited)\n"
         << "  -help               Print this help message and exit\n"
         << "\n"
@@ -72,6 +151,7 @@ namespace Halide {
 
 int fuzz_main(int argc, char **argv, FuzzFunction main_fn) {
     int runs = 10000;
+    int timeout_sec = 0;
     int max_total_time = 0;
     FuzzingContext::SeedType explicit_seed = 0;
     bool has_explicit_seed = false;
@@ -88,12 +168,10 @@ int fuzz_main(int argc, char **argv, FuzzFunction main_fn) {
     // Second pass: parse all arguments.
     for (int i = 1; i < argc; i++) {
         if (const char *body = strip_dashes(argv[i])) {
-            int dummy = 0;
             if (parse_positive_int_flag(body, "runs", &runs)) {
                 continue;
             }
-            if (parse_positive_int_flag(body, "timeout", &dummy)) {
-                std::cerr << "Warning: -timeout is accepted but ignored.\n";
+            if (parse_positive_int_flag(body, "timeout", &timeout_sec)) {
                 continue;
             }
             if (parse_positive_int_flag(body, "max_total_time", &max_total_time)) {
@@ -119,17 +197,21 @@ int fuzz_main(int argc, char **argv, FuzzFunction main_fn) {
         has_explicit_seed = true;
     }
 
+    IterationWatchdog watchdog(timeout_sec);
+
     if (has_explicit_seed) {
         // Single run with the given seed.
         std::cerr << "Seed: " << explicit_seed << "\n"
                   << std::flush;
         FuzzingContext ctx{explicit_seed};
-        return main_fn(ctx);
+        watchdog.arm(explicit_seed);
+        int result = main_fn(ctx);
+        watchdog.disarm();
+        return result;
     }
 
     auto seed_generator = initialize_rng<FuzzingContext::RandomEngine>();
 
-    using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
 
     for (int i = 0; i < runs; i++) {
@@ -144,7 +226,9 @@ int fuzz_main(int argc, char **argv, FuzzFunction main_fn) {
         std::cerr << "Seed: " << seed << "\n"
                   << std::flush;
         FuzzingContext ctx{seed};
+        watchdog.arm(seed);
         int result = main_fn(ctx);
+        watchdog.disarm();
         if (result != 0) {
             return result;
         }

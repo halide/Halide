@@ -18,5 +18,20 @@
         "WITH_TUTORIALS": "ON"
       }
     }
+  ],
+  "testPresets": [
+    {
+      "name": "ci",
+      "configurePreset": "ci",
+      "configuration": "RelWithDebInfo",
+      "displayName": "CI Python bindings tests",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
+      }
+    }
   ]
 }

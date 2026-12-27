@@ -94,7 +94,7 @@ jobs:
           key: vcpkg-archives-linux-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
 
       - name: Configure CMake
-        run: cmake --preset ci-linux-x86-32
+        run: cmake --preset ci-linux-x86-32 -DWITH_TEST_FUZZ=OFF
 
       - name: Initial build
         run: cmake --build build
@@ -103,15 +103,14 @@ jobs:
         run: |
           cmake -S . -B build -DHalide_TARGET=host
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+          ctest --preset ci-host -j "$(nproc)"
+          ctest --preset ci-host-serial
 
       - name: Test (no extensions)
         run: |
           cmake -S . -B build -DHalide_TARGET=cmake
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+          cmake --build build --target build_correctness
+          ctest --preset ci-secondary-target -j "$(nproc)"
 
   llvm:
     if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
@@ -158,8 +157,7 @@ jobs:
         run: |
           cmake --preset ci-linux-x86-64-wasm-v8
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+          ctest --preset ci-wasm-v8 -j "$(nproc)"
 
   linux-64-serialization:
     if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
@@ -182,7 +180,5 @@ jobs:
         run: |
           cmake --preset ci-linux-x86-64-serialization
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "correctness|error|python|tutorial" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "autoschedulers_cpu" --repeat until-pass:5
+          ctest --preset ci-serialization -j "$(nproc)"
+          ctest --preset ci-serialization-autoschedulers

@@ -66,8 +66,8 @@ void test(Target t) {
 
 int main(int argc, char **argv) {
     Target t = get_jit_target_from_environment();
-    if (!t.has_feature(Target::CUDACapability61)) {
-        printf("[SKIP] Cuda (with compute capability 6.1) is not enabled in target: %s\n",
+    if (t.get_cuda_capability_lower_bound() < 61) {
+        printf("[SKIP] Cuda (with compute capability 6.1 or later) is not enabled in target: %s\n",
                t.to_string().c_str());
         return 0;
     }

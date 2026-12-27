@@ -75,33 +75,35 @@ jobs:
 
       - name: Configure and build tests (host)
         run: |
-          cmake -S test --preset ci-host
+          cmake -S test --preset ci-host \
+            -DWITH_TEST_FUZZ=${{ inputs.uv_group == 'ci-llvm-main' && 'ON' || 'OFF' }}
           cmake --build build-test
 
       - name: Test (host)
+        working-directory: test
         run: |
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -LE "performance|autoschedulers|fuzz" -j "$(nproc)"
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L "performance|autoschedulers_cpu" --repeat until-pass:5
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L "autoschedulers_cuda" -LE "^gpu$" -j "$(nproc)"
+          ctest --preset ci-host -j "$(nproc)"
+          ctest --preset ci-host-serial
+          ctest --preset ci-host-autoschedulers-cuda-cpu -j "$(nproc)"
+
+      - name: Test (fuzz)
+        if: inputs.uv_group == 'ci-llvm-main'
+        working-directory: test
+        run: ctest --preset ci-fuzz -j "$(nproc)"
 
       - name: Test (no SSE4.1)
         if: inputs.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-linux
           cmake --build build-test --target build_correctness
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L correctness -j "$(nproc)"
+          (cd test && ctest --preset ci-secondary-target -j "$(nproc)")
 
       - name: Test (SSE4.1)
         if: inputs.uv_group == 'ci-llvm-main'
         run: |
           cmake -S test -B build-test -DHalide_TARGET=x86-64-linux-sse41
           cmake --build build-test --target build_correctness
-          ctest --test-dir build-test --build-config RelWithDebInfo --output-on-failure \
-            -L correctness -j "$(nproc)"
+          (cd test && ctest --preset ci-secondary-target -j "$(nproc)")
 
   apps:
     needs: build
@@ -124,13 +126,13 @@ jobs:
         run: |
           cmake -S python_bindings --preset ci
           cmake --build build-python
-          ctest --test-dir build-python --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+          (cd python_bindings && ctest --preset ci -j "$(nproc)")
 
       - name: Build and test tutorials
         run: |
           cmake -S tutorial --preset ci
           cmake --build build-tutorial
-          ctest --test-dir build-tutorial --build-config RelWithDebInfo --output-on-failure -j "$(nproc)"
+          (cd tutorial && ctest --preset ci -j "$(nproc)")
 
       - name: Configure and build apps (host)
         run: |
@@ -138,9 +140,8 @@ jobs:
           cmake --build build-apps
 
       - name: Test apps (host)
-        run: >-
-          ctest --test-dir build-apps --build-config RelWithDebInfo
-          --output-on-failure -LE slow_tests --timeout 3600
+        working-directory: apps
+        run: ctest --preset ci-host
 
   hexagon:
     if: inputs.uv_group == 'ci-llvm-main'
@@ -208,22 +209,20 @@ jobs:
         run: |
           cmake -S test --preset ci-hvx
           cmake --build build-test-hvx
-          ctest --test-dir build-test-hvx --build-config RelWithDebInfo --output-on-failure \
-            -L "correctness|generator" -j "$(nproc)"
+          (cd test && ctest --preset ci-hvx -j "$(nproc)")
 
       - name: Build and test apps (host-hvx)
         run: |
           cmake -S apps --preset ci-hvx
           cmake --build build-apps-hvx
-          ctest --test-dir build-apps-hvx --build-config RelWithDebInfo \
-            --output-on-failure -LE slow_tests --timeout 3600
+          (cd apps && ctest --preset ci-hvx)
 
-  wasm-wabt:
+  wasm-wabt-simd128:
     if: inputs.uv_group == 'ci-llvm-main'
     needs: build
-    name: linux-64 / wasm (wabt)
+    name: linux-64 / wasm (wabt, simd128)
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 90
 
     steps:
       - uses: actions/checkout@v7
@@ -250,29 +249,54 @@ jobs:
         run: |
           cmake -S test --preset ci-wasm
           cmake --build build-test-wasm
-          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
-
-      - name: Test (wasm_mvponly, wabt JIT)
-        run: |
-          cmake -S test -B build-test-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_mvponly
-          cmake --build build-test-wasm
-          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(nproc)"
+          (cd test && ctest --preset ci-wasm -j "$(nproc)")
 
       - name: Test (wasm_simd128 + wasm_threads, generator)
         run: |
           cmake -S test -B build-test-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128-wasm_threads
           cmake --build build-test-wasm --target build_generator
-          ctest --test-dir build-test-wasm --build-config RelWithDebInfo --output-on-failure \
-            -L generator -j "$(nproc)"
+          (cd test && ctest --preset ci-wasm-threads -j "$(nproc)")
 
       - name: Build and test HelloWasm
         working-directory: apps/HelloWasm
         run: |
           cmake -S . -B build -DCMAKE_PREFIX_PATH="${GITHUB_WORKSPACE}/install"
           cmake --build build
-          ctest --test-dir build --output-on-failure
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 600
+
+  wasm-wabt-mvponly:
+    if: inputs.uv_group == 'ci-llvm-main'
+    needs: build
+    name: linux-64 / wasm (wabt, mvponly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+          cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "25"
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          halide_artifact: halide-linux-64-ci-llvm-main
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-base
+          vcpkg_cache: linux-x64
+
+      - name: Test (wasm_mvponly, wabt JIT)
+        run: |
+          cmake -S test --preset ci-wasm -DHalide_TARGET=wasm-32-wasmrt-wasm_mvponly
+          cmake --build build-test-wasm
+          (cd test && ctest --preset ci-wasm-secondary -j "$(nproc)")
 
   android-apps:
     if: inputs.uv_group == 'ci-llvm-main'
@@ -361,8 +385,8 @@ jobs:
           CMAKE_PREFIX_PATH: ${{ github.workspace }}/install
         run: |
           for method in cmake-twice cmake-super_build cmake-external_project; do
-            cmake -S "$method" -B "$method/build"
-            cmake --build "$method/build"
+            cmake -S "$method" -B "$method/build-native"
+            cmake --build "$method/build-native"
           done
 
       - name: Build and run HelloBaremetal (bare-metal cross-compile under QEMU)
@@ -377,7 +401,7 @@ jobs:
           )
           for method in cmake-twice cmake-super_build cmake-external_project; do
             ( cd "$method" && ./build.sh )
-            ctest --test-dir "$method/${test_dir[$method]}" --output-on-failure
+            ctest --test-dir "$method/${test_dir[$method]}" --output-on-failure --no-tests=error --timeout 600
           done
 
   build-gpu-bundles:
@@ -491,7 +515,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error --timeout 600
           --output-junit "${PWD}/junit/01-jit-correctness.xml"
           -LE "performance|correctness_multi_gpu"
           -E "interpolate|lens_blur|unsharp"
@@ -502,7 +526,7 @@ jobs:
         env:
           HL_JIT_TARGET: host-cuda-opencl
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error --timeout 600
           --output-junit "${PWD}/junit/02-jit-multi-gpu.xml"
           -L "correctness_multi_gpu"
 
@@ -510,7 +534,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-jit --output-on-failure --no-tests=error
+          ctest --test-dir gpu-jit --output-on-failure --no-tests=error --timeout 600
           --output-junit "${PWD}/junit/03-jit-performance.xml"
           -L "performance" --repeat until-pass:5
 
@@ -518,7 +542,7 @@ jobs:
         env:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: >-
-          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error --timeout 600
           --output-junit "${PWD}/junit/04-aot-generator.xml"
           -LE "autoschedulers_cuda"
           -E "interpolate|lens_blur|unsharp"
@@ -530,7 +554,7 @@ jobs:
           HL_JIT_TARGET: ${{ matrix.gpu_target }}
         run: |
           junit_xml="${PWD}/junit/05-aot-autoschedulers-cuda.xml"
-          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error \
+          ctest --test-dir gpu-aot/test --output-on-failure --no-tests=error --timeout 600 \
             --output-junit "${junit_xml}" \
             -L "autoschedulers_cuda" --repeat until-pass:5
           if [[ ! -f "${junit_xml}" ]]; then
