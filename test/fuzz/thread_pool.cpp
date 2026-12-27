@@ -586,6 +586,86 @@ Result run(Callable &c, const PipelineDesc &p, int fail_row) {
     return r;
 }
 
+// Pure-C++ reference evaluator matching the compute_root() serial pipeline,
+// avoiding a second LLVM JIT compilation on every fuzz iteration.
+Result eval_reference(const PipelineDesc &p, int fail_row) {
+    const int n = (int)p.funcs.size();
+    std::vector<int> xmin(n, 0), xmax(n, p.width - 1);
+    std::vector<int> ymin(n, 0), ymax(n, p.height - 1);
+    std::vector<bool> live(n, false);
+    live[n - 1] = true;
+
+    auto expand = [&](int idx, int x0, int x1, int y0, int y1) {
+        if (!live[idx]) {
+            live[idx] = true;
+            xmin[idx] = x0;
+            xmax[idx] = x1;
+            ymin[idx] = y0;
+            ymax[idx] = y1;
+        } else {
+            xmin[idx] = std::min(xmin[idx], x0);
+            xmax[idx] = std::max(xmax[idx], x1);
+            ymin[idx] = std::min(ymin[idx], y0);
+            ymax[idx] = std::max(ymax[idx], y1);
+        }
+    };
+
+    for (int i = n - 1; i >= 1; i--) {
+        if (!live[i]) {
+            continue;
+        }
+        const FuncDesc &d = p.funcs[i];
+        for (const Input &in : d.inputs) {
+            expand(in.func, xmin[i] + in.dx, xmax[i] + in.dx, ymin[i] + in.dy, ymax[i] + in.dy);
+        }
+        if (d.update_extent) {
+            expand(d.update.func, xmin[i] + d.update.dx, xmax[i] + d.update.dx,
+                   ymin[i], ymax[i] + d.update_extent - 1);
+        }
+    }
+
+    std::vector<Buffer<uint32_t>> bufs(n);
+    for (int i = 0; i < n; i++) {
+        if (!live[i]) {
+            continue;
+        }
+        const FuncDesc &d = p.funcs[i];
+        if (d.require && fail_row >= ymin[i] && fail_row <= ymax[i]) {
+            return Result{-1, Buffer<uint32_t>(p.width, p.height)};
+        }
+        Buffer<uint32_t> b(xmax[i] - xmin[i] + 1, ymax[i] - ymin[i] + 1);
+        b.set_min(xmin[i], ymin[i]);
+        for (int y = ymin[i]; y <= ymax[i]; y++) {
+            for (int x = xmin[i]; x <= xmax[i]; x++) {
+                uint32_t v = 0;
+                if (i == 0) {
+                    v = static_cast<uint32_t>(x) * static_cast<uint32_t>(d.c0) +
+                        static_cast<uint32_t>(y) * static_cast<uint32_t>(d.c1) +
+                        static_cast<uint32_t>(d.c2);
+                } else {
+                    v = static_cast<uint32_t>(i);
+                    for (const Input &in : d.inputs) {
+                        v = v * 3u + bufs[in.func](x + in.dx, y + in.dy);
+                    }
+                }
+                b(x, y) = v;
+            }
+        }
+        if (d.update_extent) {
+            for (int r = 0; r < d.update_extent; r++) {
+                for (int y = ymin[i]; y <= ymax[i]; y++) {
+                    for (int x = xmin[i]; x <= xmax[i]; x++) {
+                        b(x, y) += bufs[d.update.func](x + d.update.dx, y + r);
+                    }
+                }
+            }
+        }
+        bufs[i] = std::move(b);
+    }
+
+    return Result{0, std::move(bufs[n - 1])};
+}
+
 FUZZ_TEST(thread_pool, FuzzingContext &fuzz) {
     start_watchdog();
     progress();
@@ -603,12 +683,6 @@ FUZZ_TEST(thread_pool, FuzzingContext &fuzz) {
     std::vector<Func> f = build_funcs(p, "f", fail_row);
     apply_schedule(p, sched, f);
     Callable test = f.back().compile_to_callable({fail_row}, target);
-
-    std::vector<Func> r = build_funcs(p, "r", fail_row);
-    for (size_t i = 0; i + 1 < r.size(); i++) {
-        r[i].compute_root();
-    }
-    Callable reference = r.back().compile_to_callable({fail_row}, target);
     progress();
 
     // Choose each caller's calls, and compute the expected results.
@@ -623,7 +697,7 @@ FUZZ_TEST(thread_pool, FuzzingContext &fuzz) {
                           no_failure;
             c.push_back(row);
             if (!expected.count(row)) {
-                expected.emplace(row, run(reference, p, row));
+                expected.emplace(row, eval_reference(p, row));
             }
         }
     }

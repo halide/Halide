@@ -31,6 +31,10 @@ struct NodeDesc {
               SCALE_ADD } op;
     int a = 0, b = 0;  // indices of input nodes (< this node's index)
     int ca = 0, cb = 0, cc = 0, k = 0;
+    // Optional RDom update on non-leaf nodes to exercise wrapping Funcs with
+    // update definitions.
+    bool has_update = false;
+    int update_k = 0;
 };
 
 struct PipelineDesc {
@@ -58,6 +62,8 @@ PipelineDesc generate_pipeline(FuzzingContext &fuzz) {
         node.a = fuzz.ConsumeIntegralInRange<int>(0, i - 1);
         node.b = fuzz.ConsumeIntegralInRange<int>(0, i - 1);
         node.k = fuzz.ConsumeIntegralInRange<int>(-4, 4);
+        node.has_update = fuzz.ConsumeIntegralInRange<int>(0, 3) == 0;
+        node.update_k = fuzz.ConsumeIntegralInRange<int>(-3, 3);
     }
     desc.output = n - 1;
     return desc;
@@ -86,7 +92,53 @@ void build_funcs(const PipelineDesc &desc, Var x, Var y, std::vector<Func> &func
             f(x, y) = 2 * funcs[node.a](x, y) + funcs[node.b](x, y);
             break;
         }
+        if (node.has_update) {
+            RDom r(0, 2);
+            f(x, y) += r + node.update_k;
+            f.update(0).unscheduled();
+        }
     }
+}
+
+// Pure-C++ reference evaluator for PipelineDesc, avoiding a second LLVM JIT
+// compilation on every fuzz iteration.
+Buffer<int> eval_reference(const PipelineDesc &desc, int W, int H) {
+    std::vector<Buffer<int>> bufs;
+    bufs.reserve(desc.nodes.size());
+    for (size_t i = 0; i < desc.nodes.size(); i++) {
+        const NodeDesc &node = desc.nodes[i];
+        Buffer<int> out(W, H);
+        for (int y = 0; y < H; y++) {
+            for (int x = 0; x < W; x++) {
+                int v = 0;
+                switch (node.op) {
+                case NodeDesc::LEAF:
+                    v = node.ca * x + node.cb * y + node.cc;
+                    break;
+                case NodeDesc::ADD:
+                    v = bufs[node.a](x, y) + bufs[node.b](x, y);
+                    break;
+                case NodeDesc::SUB:
+                    v = bufs[node.a](x, y) - bufs[node.b](x, y);
+                    break;
+                case NodeDesc::ADD_CONST:
+                    v = bufs[node.a](x, y) + node.k;
+                    break;
+                case NodeDesc::SCALE_ADD:
+                    v = 2 * bufs[node.a](x, y) + bufs[node.b](x, y);
+                    break;
+                }
+                if (node.has_update) {
+                    for (int r = 0; r < 2; r++) {
+                        v += r + node.update_k;
+                    }
+                }
+                out(x, y) = v;
+            }
+        }
+        bufs.push_back(std::move(out));
+    }
+    return bufs[desc.output];
 }
 
 // The direct callees (among tracked Funcs) of each node's definition.
@@ -176,18 +228,8 @@ FUZZ_TEST(in_clone, FuzzingContext &fuzz) {
 
     PipelineDesc desc = generate_pipeline(fuzz);
 
-    // Reference: build and realize without any wrappers.
-    Buffer<int> reference;
-    {
-        std::vector<Func> funcs;
-        build_funcs(desc, x, y, funcs);
-        for (int i = 0; i < (int)funcs.size(); i++) {
-            if (i != desc.output) {
-                funcs[i].compute_root();
-            }
-        }
-        reference = funcs[desc.output].realize({W, H});
-    }
+    // Reference: evaluate in pure C++ (avoids a second LLVM JIT compile).
+    Buffer<int> reference = eval_reference(desc, W, H);
 
     // Test: build the same pipeline, then apply a random sequence of
     // in()/clone_in() operations to grow it into something complex.
