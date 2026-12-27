@@ -42,6 +42,7 @@ jobs:
     name: Build halide-bin for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -144,6 +145,7 @@ jobs:
     needs: [build-halide-bin, build-runtime-wheels]
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -270,6 +272,7 @@ jobs:
     needs: build-halide-bin
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -356,6 +359,7 @@ jobs:
     name: Build abi3 consumers on 3.12 (${{ matrix.platform_tag }})
     needs: [build-wheels, build-runtime-wheels]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -416,6 +420,7 @@ jobs:
     name: Test unchanged abi3 artifacts on ${{ matrix.python }} (${{ matrix.platform_tag }})
     needs: build-abi3-consumers
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -488,6 +493,7 @@ jobs:
     if: github.event_name == 'push' || github.event_name == 'release'
     needs: test-abi3
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       id-token: write
     env:

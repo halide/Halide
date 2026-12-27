@@ -125,6 +125,11 @@ function(_Halide_finalize_gpu_test_bundle)
         "Bundle CUDA runtime shared libraries (cudart, cublas, cublasLt) into Halide_GPUTests" ON
     )
 
+    cmake_policy(PUSH)
+    if (POLICY CMP0207)
+        cmake_policy(SET CMP0207 NEW)
+    endif ()
+
     if (WIN32)
         # CMake's file(GET_RUNTIME_DEPENDENCIES) uses KWSys regexes, which do
         # not support inline (?i) modifiers -- use explicit character classes for
@@ -282,4 +287,5 @@ function(_Halide_finalize_gpu_test_bundle)
             LIBRARY DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
     endif ()
+    cmake_policy(POP)
 endfunction()

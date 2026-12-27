@@ -76,6 +76,7 @@ runs:
       env:
         SYNC_PYTHON: ${{ inputs.python }}
         SYNC_GROUPS: ${{ inputs.uv_groups }}
+        UV_LINK_MODE: copy
       run: |
         group_args=()
         for grp in ${SYNC_GROUPS}; do

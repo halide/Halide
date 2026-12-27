@@ -17,6 +17,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
   CUDA_SDK_VERSION: "12.9.1"
   EMSDK_VERSION: "7.0.5"
   HEXAGON_SDK_VERSION: "6.7.0.0"
@@ -86,6 +87,9 @@ jobs:
           ctest --preset ci-host-serial
           ctest --preset ci-host-autoschedulers-cuda-cpu -j "$(nproc)"
 
+      # Intentionally run the full fuzz suite (including front-end fuzzers)
+      # across all primary 64-bit platforms for extra PR fuzzing budget until
+      # OSS-Fuzz integration is revived.
       - name: Test (fuzz)
         if: inputs.uv_group == 'ci-llvm-main'
         working-directory: test

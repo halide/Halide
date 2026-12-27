@@ -36,9 +36,15 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
   CCACHE_COMPRESS: "true"
   CCACHE_COMPRESSLEVEL: "6"
   CCACHE_MAXSIZE: "1G"
+  # Hash `%compiler% --version` instead of default mtime: halide-llvm's clang
+  # gets a fresh mtime on every `uv sync` (breaking src/runtime .ll hits),
+  # while macOS `/usr/bin/c++` is a static xcrun shim whose mtime/content does
+  # not reflect Xcode upgrades.
+  CCACHE_COMPILERCHECK: "%compiler% --version"
 
 jobs:
   macos-arm-64:
@@ -65,9 +71,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-macos-arm-64-${{ github.sha }}
+          key: ccache-v2-macos-arm-64-${{ github.sha }}
           restore-keys: |
-            ccache-macos-arm-64-
+            ccache-v2-macos-arm-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
 
       - name: Sync CI environment
         run: |
@@ -116,6 +125,9 @@ jobs:
           ctest --preset ci-host-macos -j "$(sysctl -n hw.logicalcpu)"
           ctest --preset ci-host-serial
 
+      # Intentionally run the full fuzz suite (including front-end fuzzers)
+      # across all primary 64-bit platforms for extra PR fuzzing budget until
+      # OSS-Fuzz integration is revived.
       - name: Test (fuzz)
         run: ctest --preset ci-fuzz -j "$(sysctl -n hw.logicalcpu)"
 
@@ -240,9 +252,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-macos-x86-64-${{ github.sha }}
+          key: ccache-v2-macos-x86-64-${{ github.sha }}
           restore-keys: |
-            ccache-macos-x86-64-
+            ccache-v2-macos-x86-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
 
       - name: Sync CI environment
         run: |
@@ -267,9 +282,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
-          restore-keys: |
-            vcpkg-archives-v2-macos-x86-64-
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Configure CMake
         run: cmake --preset ci-macos-x86-64-install -DHalide_CCACHE_BUILD=ON
@@ -330,9 +343,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-macos-x86-64-${{ github.sha }}
+          key: ccache-v2-macos-x86-64-${{ github.sha }}
           restore-keys: |
-            ccache-macos-x86-64-
+            ccache-v2-macos-x86-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
 
       - name: Sync CI environment
         run: |
@@ -353,9 +369,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
-          restore-keys: |
-            vcpkg-archives-v2-macos-x86-64-
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Configure and build tests (host)
         run: |
@@ -372,6 +386,9 @@ jobs:
           ctest --preset ci-host-serial
           ctest --preset ci-host-autoschedulers-cuda-cpu -j "$(sysctl -n hw.logicalcpu)"
 
+      # Intentionally run the full fuzz suite (including front-end fuzzers)
+      # across all primary 64-bit platforms for extra PR fuzzing budget until
+      # OSS-Fuzz integration is revived.
       - name: Test (fuzz)
         working-directory: test
         run: ctest --preset ci-fuzz -j "$(sysctl -n hw.logicalcpu)"
@@ -426,9 +443,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-macos-x86-64-${{ github.sha }}
+          key: ccache-v2-macos-x86-64-${{ github.sha }}
           restore-keys: |
-            ccache-macos-x86-64-
+            ccache-v2-macos-x86-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
 
       - name: Sync CI environment
         run: |
@@ -449,13 +469,16 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          key: vcpkg-archives-v2-macos-x86-64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
+            vcpkg-archives-v2-macos-x86-64-apps-
             vcpkg-archives-v2-macos-x86-64-
 
       - name: Build and test Python bindings
         run: |
-          cmake -S python_bindings --preset ci
+          cmake -S python_bindings --preset ci \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build-python
           (cd python_bindings && ctest --preset ci -j "$(sysctl -n hw.logicalcpu)")
 
@@ -475,7 +498,9 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
       - name: Build apps (host)
-        run: cmake --build apps-build
+        run: |
+          cmake --build apps-build
+          ccache --show-stats
 
       - name: Test apps (host)
         working-directory: apps
@@ -505,9 +530,12 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-macos-arm-64-${{ github.sha }}
+          key: ccache-v2-macos-arm-64-${{ github.sha }}
           restore-keys: |
-            ccache-macos-arm-64-
+            ccache-v2-macos-arm-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
 
       - name: Sync CI environment
         run: |

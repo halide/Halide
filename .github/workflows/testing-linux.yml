@@ -38,6 +38,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
   EMSDK_VERSION: "7.0.5"
 
 jobs:
@@ -77,10 +78,18 @@ jobs:
 
       - name: Sync CI environment
         run: |
+          # linux-32 configures with WITH_PYTHON_BINDINGS=NO and runs no apps,
+          # so sync only build tools plus the pinned 32-bit halide-llvm wheel
+          # instead of compiling numpy/pillow from source under i686.
+          LLVM_VER=$(uv export --frozen --group '${{ matrix.uv_group }}' --no-emit-project \
+            | awk -F'==' '/^halide-llvm==/ { gsub(/ .*/, "", $2); print $2 }')
           .github/scripts/retry.sh setarch i686 bash -ec "
             CC='gcc -m32' CXX='g++ -m32' AR=gcc-ar RANLIB=gcc-ranlib \
-            uv sync --frozen --python 'cpython-3.12-linux-x86-gnu' --group '${{ matrix.uv_group }}' --no-install-workspace
+            uv sync --frozen --python 'cpython-3.12-linux-x86-gnu' --group tools --no-install-workspace
           "
+          .github/scripts/retry.sh setarch i686 uv pip install --only-binary :all: \
+            --extra-index-url https://pypi.halide-lang.org/simple/ \
+            "halide-llvm==${LLVM_VER}"
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
