@@ -110,7 +110,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-linux-arm64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-linux-arm64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Configure CMake
         run: >-

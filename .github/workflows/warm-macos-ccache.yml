@@ -112,9 +112,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-macos-${{ matrix.arch }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-macos-${{ matrix.arch }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-macos-${{ matrix.arch }}-
+            vcpkg-archives-v2-macos-${{ matrix.arch }}-
 
       - name: Warm ccache (arm-64)
         if: matrix.arch == 'arm-64' && steps.restore-ccache.outputs.cache-hit != 'true'

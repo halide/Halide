@@ -91,9 +91,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-macos-arm-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-macos-arm-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-macos-arm-64-
+            vcpkg-archives-v2-macos-arm-64-
 
       - name: Configure CMake
         run: >-
@@ -267,9 +267,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-macos-x86-64-
+            vcpkg-archives-v2-macos-x86-64-
 
       - name: Configure CMake
         run: cmake --preset ci-macos-x86-64-install -DHalide_CCACHE_BUILD=ON
@@ -353,9 +353,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-macos-x86-64-
+            vcpkg-archives-v2-macos-x86-64-
 
       - name: Configure and build tests (host)
         run: |
@@ -449,9 +449,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-macos-x86-64-
+            vcpkg-archives-v2-macos-x86-64-
 
       - name: Build and test Python bindings
         run: |
@@ -522,7 +522,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-macos-arm64-webgpu-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-macos-arm64-webgpu-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-triplets-ci/**', 'cmake/vcpkg-ports/**') }}
 
       - name: Check vendored WebGPU header matches the Dawn pin
         run: python3 tools/mini-webgpu-tool.py check

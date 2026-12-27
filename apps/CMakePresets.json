@@ -76,6 +76,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/../cmake/vcpkg-triplets-ci",
         "VCPKG_USE_LEGACY_APPLOCAL": "ON"
       }
     },

@@ -16,6 +16,7 @@
         "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
         "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
         "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/../cmake/vcpkg-triplets-ci",
         "VCPKG_USE_LEGACY_APPLOCAL": "ON",
         "Halide_BUILDING_IN_CI": "ON"
       }

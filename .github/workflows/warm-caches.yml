@@ -25,6 +25,7 @@ on:
       - "apps/HelloAndroid/gradle/**"
       - "cmake/vcpkg-ports/**"
       - "cmake/vcpkg-triplets/**"
+      - "cmake/vcpkg-triplets-ci/**"
       - "cmake/toolchain.ci-*.cmake"
       - ".github/workflows/warm-caches.yml"
 
@@ -119,7 +120,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
-          key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Cache vcpkg binary archives (apps)
         id: cache-apps
@@ -127,7 +128,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
-          key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-${{ matrix.name }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Cache vcpkg binary archives (webgpu)
         id: cache-webgpu
@@ -135,7 +136,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-triplets-ci/**', 'cmake/vcpkg-ports/**') }}
 
       - uses: astral-sh/setup-uv@v7
         if: >-
@@ -235,6 +236,7 @@ jobs:
             "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
             "-DVCPKG_MANIFEST_DIR=${workspace}"
             "-DVCPKG_MANIFEST_FEATURES=${root_features}"
+            "-DVCPKG_OVERLAY_TRIPLETS=${workspace}/cmake/vcpkg-triplets-ci"
           )
           if [[ -n "${CHAINLOAD}" ]]; then
             root_args+=("-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${workspace}/${CHAINLOAD}")
@@ -258,6 +260,7 @@ jobs:
               "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
               "-DVCPKG_MANIFEST_DIR=${workspace}"
               "-DVCPKG_MANIFEST_FEATURES=${root_features}"
+              "-DVCPKG_OVERLAY_TRIPLETS=${workspace}/cmake/vcpkg-triplets-ci"
             )
             if [[ "${RUNNER_OS}" == "Windows" ]]; then
               no_chainload_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
@@ -274,6 +277,7 @@ jobs:
               -DCMAKE_BUILD_TYPE=RelWithDebInfo
               "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
               "-DVCPKG_MANIFEST_DIR=${workspace}/apps"
+              "-DVCPKG_OVERLAY_TRIPLETS=${workspace}/cmake/vcpkg-triplets-ci"
             )
             if [[ "${RUNNER_OS}" == "Windows" ]]; then
               apps_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
