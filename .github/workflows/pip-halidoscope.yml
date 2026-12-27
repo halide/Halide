@@ -51,6 +51,7 @@ jobs:
     name: Build wheel for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -158,6 +159,7 @@ jobs:
           && startsWith(github.ref, 'refs/heads/release/'))
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       id-token: write
     env:

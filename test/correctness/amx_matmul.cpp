@@ -446,6 +446,26 @@ bool run_tests(bool (*fn)(int, int, int, int, int, int, bool), int element_width
 }
 
 int main(int argc, char **argv) {
+    // When the JIT target lacks AMX (AVX512_SapphireRapids), this test falls
+    // back to compiling a hardcoded x86-64-linux-avx512_sapphirerapids target
+    // to assembly, ignoring HL_JIT_TARGET. Only run that fallback once on the
+    // host target rather than repeating identical assembly codegen on every
+    // secondary target pass (ISA variants, 32-bit no-ext, wasm, hexagon, etc.).
+    const Target target = get_jit_target_from_environment();
+    if (!target.has_feature(Target::AVX512_SapphireRapids)) {
+        auto strip_jit_and_sanitizers = [](const Target &t) {
+            return t.without_feature(Target::JIT)
+                .without_feature(Target::ASAN)
+                .without_feature(Target::MSAN)
+                .without_feature(Target::TSAN)
+                .without_feature(Target::SanitizerCoverage);
+        };
+        if (strip_jit_and_sanitizers(target) != strip_jit_and_sanitizers(get_host_target())) {
+            printf("[SKIP] AMX assembly fallback only runs on the host target.\n");
+            return 0;
+        }
+    }
+
     printf("Running AMX matmul (signed/signed)\n");
     if (!run_tests(matmul_ss, 1)) {
         return 1;

@@ -76,6 +76,7 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
+        "ENABLE_APPS_HELLOPYTORCH": "OFF",
         "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/../cmake/vcpkg-triplets-ci",
         "VCPKG_USE_LEGACY_APPLOCAL": "ON"
       }
@@ -110,7 +111,6 @@
         "ENABLE_APPS_CUDA_MAT_MUL": "OFF",
         "ENABLE_APPS_FFT": "OFF",
         "ENABLE_APPS_HANNK": "OFF",
-        "ENABLE_APPS_HELLOPYTORCH": "OFF",
         "ENABLE_APPS_HEXAGON_BENCHMARKS": "OFF",
         "ENABLE_APPS_HEXAGON_DMA": "OFF",
         "ENABLE_APPS_LINEAR_ALGEBRA": "OFF",
@@ -141,7 +141,6 @@
         "ENABLE_APPS_C_BACKEND": "OFF",
         "ENABLE_APPS_FFT": "OFF",
         "ENABLE_APPS_HANNK": "OFF",
-        "ENABLE_APPS_HELLOPYTORCH": "OFF",
         "ENABLE_APPS_HEXAGON_BENCHMARKS": "OFF",
         "ENABLE_APPS_HEXAGON_DMA": "OFF",
         "ENABLE_APPS_LINEAR_ALGEBRA": "OFF",

@@ -8,9 +8,10 @@ on:
         type: boolean
         default: false
   schedule:
-    # Refresh caches weekly on main so GitHub's 7-day unused cache eviction
-    # never drops base-branch caches during quiet weeks.
-    - cron: "0 4 * * 0"
+    # Refresh caches mid-week on main so GitHub's 7-day unused cache eviction
+    # never drops base-branch caches during quiet weeks, while avoiding
+    # halide/pypi's Sunday 05:00 UTC LLVM wheel builds.
+    - cron: "0 3 * * 3"
   push:
     branches: [ main ]
     paths:
@@ -40,6 +41,7 @@ permissions:
 
 env:
   UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
   EMSDK_VERSION: "7.0.5"
 
 jobs:
@@ -99,6 +101,12 @@ jobs:
             cache_scope: apps
             chainload: cmake/toolchain.ci-macos-arm-64.cmake
           - name: macos-x86-64
+            os: macos-26-intel
+            python: "3.12"
+            cache_scope: base
+            chainload: cmake/toolchain.ci-macos-x86-64.cmake
+            remove_brew_jpeg: true
+          - name: macos-x86-64-apps
             os: macos-26-intel
             python: "3.12"
             cache_scope: apps
@@ -166,6 +174,7 @@ jobs:
       - name: Remove Homebrew libjpeg-turbo
         if: >-
           matrix.remove_brew_jpeg
+          && steps.cache-base.outputs.cache-hit != 'true'
           && steps.cache-apps.outputs.cache-hit != 'true'
         run: |
           brew uninstall --ignore-dependencies --force jpeg-turbo || true

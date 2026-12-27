@@ -12,6 +12,7 @@ jobs:
   push-fixes:
     name: Push auto-fixes to PR branch
     runs-on: ubuntu-slim
+    timeout-minutes: 15
     if: github.event.workflow_run.conclusion == 'failure'
     steps:
       - name: Download auto-fix artifacts
