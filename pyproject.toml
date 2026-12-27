@@ -56,6 +56,7 @@ halide-wabt = { index = "halide" }
 halide-runtime = { workspace = true }
 halide-llvm = { index = "halide" }
 halide-v8 = { index = "halide" }
+halide-zlib = { index = "halide" }
 
 [[tool.uv.index]]
 name = "pypi"
