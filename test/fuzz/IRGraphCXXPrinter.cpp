@@ -128,8 +128,8 @@ std::string IRGraphCXXPrinter::to_cpp_arg<Type>(const Type &t) {
     std::ostringstream oss;
     oss << "Type(Type::"
         << (t.is_int() ? "Int" : t.is_uint() ? "UInt" :
-                             t.is_float()    ? "Float" :
                              t.is_bfloat()   ? "BFloat" :
+                             t.is_float()    ? "Float" :
                                                "Handle")
         << ", " << t.bits() << ", " << t.lanes() << ")";
     return oss.str();
