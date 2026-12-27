@@ -91,7 +91,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-linux-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+          key: vcpkg-archives-v2-linux-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Configure CMake
         run: cmake --preset ci-linux-x86-32 -DWITH_TEST_FUZZ=OFF

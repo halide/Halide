@@ -99,41 +99,41 @@ runs:
       uses: actions/cache@v6
       with:
         path: ~/.cache/vcpkg/archives
-        key: vcpkg-archives-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        key: vcpkg-archives-v2-linux-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
     - name: Cache vcpkg binary archives (Linux x64 apps)
       if: inputs.vcpkg_cache == 'linux-x64-apps'
       uses: actions/cache@v6
       with:
         path: ~/.cache/vcpkg/archives
-        key: vcpkg-archives-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        key: vcpkg-archives-v2-linux-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
         restore-keys: |
-          vcpkg-archives-linux-x64-apps-
-          vcpkg-archives-linux-x64-
+          vcpkg-archives-v2-linux-x64-apps-
+          vcpkg-archives-v2-linux-x64-
 
     - name: Cache vcpkg binary archives (Windows x64)
       if: inputs.vcpkg_cache == 'windows-x64'
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/vcpkg-archives
-        key: vcpkg-archives-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        key: vcpkg-archives-v2-windows-x64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
     - name: Cache vcpkg binary archives (Windows x64 apps)
       if: inputs.vcpkg_cache == 'windows-x64-apps'
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/vcpkg-archives
-        key: vcpkg-archives-windows-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        key: vcpkg-archives-v2-windows-x64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
         restore-keys: |
-          vcpkg-archives-windows-x64-apps-
-          vcpkg-archives-windows-x64-
+          vcpkg-archives-v2-windows-x64-apps-
+          vcpkg-archives-v2-windows-x64-
 
     - name: Cache vcpkg binary archives (Windows x86)
       if: inputs.vcpkg_cache == 'windows-x86'
       uses: actions/cache@v6
       with:
         path: ${{ runner.temp }}/vcpkg-archives
-        key: vcpkg-archives-windows-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**') }}
+        key: vcpkg-archives-v2-windows-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
     - name: Configure Windows vcpkg binary cache
       if: startsWith(inputs.vcpkg_cache, 'windows-')
