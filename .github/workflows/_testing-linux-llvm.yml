@@ -385,8 +385,8 @@ jobs:
           CMAKE_PREFIX_PATH: ${{ github.workspace }}/install
         run: |
           for method in cmake-twice cmake-super_build cmake-external_project; do
-            cmake -S "$method" -B "$method/build"
-            cmake --build "$method/build"
+            cmake -S "$method" -B "$method/build-native"
+            cmake --build "$method/build-native"
           done
 
       - name: Build and run HelloBaremetal (bare-metal cross-compile under QEMU)

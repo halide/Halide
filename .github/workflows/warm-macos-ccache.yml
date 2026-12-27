@@ -20,6 +20,7 @@ on:
       - ".lldbinit"
       - ".github/**"
       - "!.github/workflows/warm-macos-ccache.yml"
+      - "!.github/scripts/install-ccache-macos.sh"
       - "packaging/**"
       - "tools/halidoscope/**"
       - "**/Makefile"
@@ -72,7 +73,8 @@ jobs:
 
       - name: Set up ccache
         run: |
-          command -v ccache >/dev/null || brew install ccache
+          .github/scripts/install-ccache-macos.sh "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
           mkdir -p "${HOME}/.cache/ccache"
           echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
 

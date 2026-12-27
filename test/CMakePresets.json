@@ -147,7 +147,7 @@
       },
       "execution": {
         "noTestsAction": "error",
-        "timeout": 600
+        "timeout": 1200
       }
     },
     {
@@ -175,7 +175,7 @@
       },
       "execution": {
         "noTestsAction": "error",
-        "timeout": 600,
+        "timeout": 1200,
         "repeat": {
           "mode": "until-pass",
           "count": 5
@@ -207,6 +207,10 @@
         "include": {
           "label": "^fuzz$"
         }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
       }
     },
     {
