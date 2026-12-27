@@ -2647,6 +2647,16 @@ void check_unreachable() {
     Expr r = Call::make(Int(32), Call::require, {0 < x, unreachable(), Expr("msg")}, Call::PureIntrinsic);
     check(Block::make(not_no_op(r), not_no_op(y)),
           Block::make(not_no_op(r), not_no_op(y)));
+
+    // Unreachable code after an assertion only means the assertion fails.
+    Stmt a = AssertStmt::make(0 < x, y);
+    check(For::make("i", 0, 9, ForType::Serial, Partition::Auto, DeviceAPI::None, Block::make(a, Evaluate::make(unreachable()))),
+          For::make("i", 0, 9, ForType::Serial, Partition::Auto, DeviceAPI::None, a));
+    // An assertion after unreachable code is still unreachable.
+    check(Block::make({Evaluate::make(unreachable()), a, not_no_op(x)}),
+          Evaluate::make(unreachable()));
+    // An unreachable message doesn't make the code after it unreachable.
+    check(Block::make(AssertStmt::make(0 < x, unreachable()), not_no_op(y)), not_no_op(y));
 }
 
 void check_facts() {
