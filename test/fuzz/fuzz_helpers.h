@@ -1,8 +1,11 @@
 #ifndef HALIDE_FUZZ_HELPERS_H_
 #define HALIDE_FUZZ_HELPERS_H_
 
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <type_traits>
 #include <vector>
 
 #define HALIDE_FUZZER_BACKEND_STDLIB 0
@@ -41,10 +44,20 @@ public:
     T ConsumeIntegralInRange(T min, T max) {
         // If this proves too slow, there are smarter things we can do:
         // https://lemire.me/blog/2019/06/06/nearly-divisionless-random-integer-generation-on-various-systems/
-        if (max < min) {
+        if (max <= min) {
             return min;
         }
-        return min + rng() % (max - min + 1);
+        using U = std::make_unsigned_t<T>;
+        U range = static_cast<U>(max) - static_cast<U>(min);
+        if (range == std::numeric_limits<U>::max()) {
+            return static_cast<T>(rng());
+        }
+        return static_cast<T>(static_cast<U>(min) +
+                              static_cast<U>(rng() % (static_cast<uint64_t>(range) + 1)));
+    }
+
+    size_t remaining_bytes() const {
+        return std::numeric_limits<size_t>::max();
     }
 
     bool ConsumeBool() {
@@ -71,7 +84,8 @@ public:
     using FuzzedDataProvider::FuzzedDataProvider;
 
     template<typename T>
-    T PickValueInVector(std::vector<T> &vec) {
+    T PickValueInVector(const std::vector<T> &vec) {
+        assert(!vec.empty());
         return vec[ConsumeIntegralInRange<std::size_t>(0, vec.size() - 1)];
     }
 
