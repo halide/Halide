@@ -78,6 +78,29 @@ int main(int argc, char **argv) {
         }
     }
 
+    // Negating an interval whose max is INT64_MIN has no int64 lower bound.
+    {
+        ConstantInterval neg = -ConstantInterval::single_point(INT64_MIN);
+        if (neg.min_defined || neg.max_defined) {
+            std::cout << "Error: -[INT64_MIN, INT64_MIN] = " << neg << "\n";
+            exit(1);
+        }
+    }
+
+    // Shifting by an upper-unbounded interval has no finite upper bound.
+    {
+        ConstantInterval s = ConstantInterval::single_point(1) << ConstantInterval::bounded_below(0);
+        if (s.max_defined) {
+            std::cout << "Error: [1, 1] << [0, +inf] = " << s << "\n";
+            exit(1);
+        }
+        ConstantInterval r = ConstantInterval::bounded_above(44) >> ConstantInterval::bounded_above(31);
+        if (!r.contains(44 << 1)) {
+            std::cout << "Error: [-inf, 44] >> [-inf, 31] = " << r << " does not contain 88\n";
+            exit(1);
+        }
+    }
+
     for (int i = 0; i < 1000; i++) {
         std::vector<std::pair<ConstantInterval, int64_t>> values;
         for (int j = 0; j < 10; j++) {

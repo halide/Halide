@@ -40,6 +40,7 @@ tests(
     GROUPS fuzz
     SOURCES
         bounds.cpp
+        constant_interval.cpp
         cse.cpp
         simplify.cpp
         solve.cpp
