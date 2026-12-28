@@ -1,5 +1,4 @@
 #include "Halide.h"
-#include <functional>
 
 #include "ExprInterpreter.h"
 #include "IRGraphCXXPrinter.h"
@@ -7,121 +6,211 @@
 #include "fuzz_minimize.h"
 #include "random_expr_generator.h"
 
-// Test the simplifier in Halide by testing for equivalence of randomly generated expressions.
+#include <iostream>
+#include <optional>
+#include <string>
+#include <vector>
+
+// Test the simplifier in Halide by checking crash-freedom, idempotency,
+// same_as preservation, scoped bounds/alignment/assumption soundness,
+// can_prove soundness, and semantic equivalence via ExprInterpreter.
 namespace {
 
-using std::map;
 using std::string;
 using namespace Halide;
 using namespace Halide::Internal;
 
-bool test_idempotency(const Expr &a, const Expr &b) {
+struct VarDomain {
+    bool has_min = false;
+    bool has_max = false;
+    int32_t min_val = -128;
+    int32_t max_val = 127;
+    int64_t modulus = 1;
+    int64_t remainder = 0;
+
+    Interval to_interval() const {
+        return Interval(has_min ? Expr(min_val) : Interval::neg_inf(),
+                        has_max ? Expr(max_val) : Interval::pos_inf());
+    }
+
+    ModulusRemainder to_alignment() const {
+        return ModulusRemainder(modulus, remainder);
+    }
+
+    int32_t sample(FuzzingContext &fuzz, bool small) const {
+        int32_t lo = has_min ? min_val : (small ? -128 : -10000);
+        int32_t hi = has_max ? max_val : (small ? 127 : 10000);
+        if (lo > hi) {
+            std::swap(lo, hi);
+        }
+        int32_t raw = fuzz.ConsumeIntegralInRange<int32_t>(lo, hi);
+        if (modulus <= 1) {
+            return raw;
+        }
+        // Snap raw to a value in [lo, hi] congruent to remainder (mod modulus).
+        int64_t m = modulus;
+        int64_t rem = mod_imp(remainder, m);
+        int64_t first = lo + mod_imp(rem - mod_imp(static_cast<int64_t>(lo), m), m);
+        if (first > hi) {
+            // Fallback to a valid point if range had none (should not happen).
+            return static_cast<int32_t>(first);
+        }
+        int64_t count = (hi - first) / m + 1;
+        int64_t idx = mod_imp(static_cast<int64_t>(raw) - first, count);
+        return static_cast<int32_t>(first + idx * m);
+    }
+};
+
+struct SimplifyContext {
+    bool scoped = false;
+    std::vector<VarDomain> domains;
+    Scope<Interval> bounds;
+    Scope<ModulusRemainder> alignment;
+    std::vector<Expr> assumptions;
+};
+
+SafeResult<Expr> safe_simplify_ctx(const Expr &e, const SimplifyContext &ctx) {
+    try {
+        if (ctx.scoped) {
+            return simplify(e, ctx.bounds, ctx.alignment, ctx.assumptions);
+        }
+        return simplify(e);
+    } catch (InternalError &err) {
+        std::cerr << "Simplifier failed to simplify expression:\n"
+                  << e << "\n"
+                  << err.what() << "\n";
+        return err;
+    }
+}
+
+bool test_idempotency(const Expr &a, const Expr &b, const SimplifyContext &ctx, bool verbose) {
     if (equal(a, b) && !a.same_as(b)) {
-        std::cerr << "Simplifier created new IR node but made no changes:\n"
-                  << a << "\n";
+        if (verbose) {
+            std::cerr << "Simplifier created new IR node but made no changes:\n"
+                      << a << "\n";
+        }
         return false;
     }
-    SafeResult<Expr> sb = safe_simplify(b);
+    SafeResult<Expr> sb = safe_simplify_ctx(b, ctx);
     if (sb.failed() || !equal(b, sb.value())) {
-        // Test all sub-expressions in pre-order traversal to minimize
-        bool found_failure = false;
-        mutate_with(a, [&](auto *self, const Expr &e) {
-            self->mutate_base(e);
-            Expr s, ss;
-            if (SafeResult<Expr> res = safe_simplify(e); res.ok()) {
-                s = res.value();
+        if (verbose) {
+            std::cerr << "Idempotency failure\n    "
+                      << a << "\n -> "
+                      << b << "\n -> ";
+            if (sb.ok()) {
+                std::cerr << sb.value() << "\n";
             } else {
-                found_failure = true;
-                return e;
+                std::cerr << "<threw InternalError>\n";
             }
-            if (SafeResult<Expr> res = safe_simplify(s); res.ok()) {
-                ss = res.value();
-            } else {
-                found_failure = true;
-                return e;
-            }
-            if (!found_failure && !equal(s, ss)) {
-                std::cerr << "Idempotency failure\n    "
-                          << e << "\n -> "
-                          << s << "\n -> "
-                          << ss << "\n";
-                // These are broken out below to make it easier to parse any logging
-                // added to the simplifier to debug the failure.
-                std::cerr << "---------------------------------\n"
-                          << "Begin simplification of original:\n"
-                          << s << "\n";
-                std::cerr << "---------------------------------\n"
-                          << "Begin resimplification of result:\n"
-                          << ss << "\n"
-                          << "---------------------------------\n";
-
-                found_failure = true;
-            }
-            return e;
-        });
+        }
         return false;
     }
     return true;
 }
 
-bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
+bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
+                     const SimplifyContext &ctx, int samples, bool verbose) {
     Expr simplified;
-    if (SafeResult<Expr> res = safe_simplify(test); res.ok()) {
+    if (SafeResult<Expr> res = safe_simplify_ctx(test, ctx); res.ok()) {
         simplified = res.value();
     } else {
         return false;
     }
 
-    if (!test_idempotency(test, simplified)) {
+    if (!test_idempotency(test, simplified, ctx, verbose)) {
         return false;
     }
 
-    // Evaluate both original and simplified expressions with the independent
-    // ExprInterpreter over random concrete substitutions.
+    bool proved_true = false;
+    if (test.type().is_bool() && test.type().is_scalar() && ctx.assumptions.empty()) {
+        try {
+            proved_true = ctx.scoped ? can_prove(test, ctx.bounds) : can_prove(test);
+        } catch (InternalError &err) {
+            if (verbose) {
+                std::cerr << "can_prove threw on:\n  " << test << "\n"
+                          << err.what() << "\n";
+            }
+            return false;
+        }
+    }
+
     for (int i = 0; i < samples; ++i) {
         ExprInterpreter ei;
         const bool use_small = (i + 1 < samples);
-        for (const auto &fuzz_var : reg.fuzz_vars) {
+        for (size_t v = 0; v < reg.fuzz_vars.size(); v++) {
             ExprInterpreter::EvalValue val(Int(32));
-            val.lanes[0] = static_cast<int64_t>(
-                use_small ?
-                    reg.fuzz.ConsumeIntegralInRange<int32_t>(-128, 127) :
-                    reg.fuzz.ConsumeIntegral<int32_t>());
-            ei.var_env[fuzz_var.name()] = std::move(val);
+            if (ctx.scoped) {
+                val.lanes[0] = static_cast<int64_t>(ctx.domains[v].sample(reg.fuzz, use_small));
+            } else {
+                val.lanes[0] = static_cast<int64_t>(
+                    use_small ?
+                        reg.fuzz.ConsumeIntegralInRange<int32_t>(-128, 127) :
+                        reg.fuzz.ConsumeIntegral<int32_t>());
+            }
+            ei.var_env[reg.fuzz_vars[v].name()] = std::move(val);
         }
+
+        // Verify any assumptions hold for this sample; skip samples violating them.
+        bool assumptions_ok = true;
+        for (const Expr &assump : ctx.assumptions) {
+            auto av = ei.eval(assump);
+            if (av.did_overflow || std::get<uint64_t>(av.lanes[0]) == 0) {
+                assumptions_ok = false;
+                break;
+            }
+        }
+        if (!assumptions_ok) {
+            continue;
+        }
+
         ExprInterpreter::EvalValue eval_test = ei.eval(test);
         ExprInterpreter::EvalValue eval_simplified = ei.eval(simplified);
         if (eval_test.did_overflow || eval_simplified.did_overflow) {
-            // The expression interpreter detected overflow on types that are
-            // defined by halide to be not-overflowable. So the simplifier will
-            // have done transformations which don't hold when the numbers do overflow.
-            continue;  // Try different numbers instead!
+            continue;
         }
-        bool good = true;
-        if (eval_test.type != eval_simplified.type) {
-            good = false;
-        } else {
+
+        if (proved_true && std::get<uint64_t>(eval_test.lanes[0]) == 0) {
+            if (verbose) {
+                std::cerr << "can_prove() returned true for a false expression:\n"
+                          << "  expr: " << test << "\n";
+                for (const auto &var : ei.var_env) {
+                    std::cerr << "  " << var.first << " = " << var.second << "\n";
+                }
+            }
+            return false;
+        }
+
+        bool good = (eval_test.type == eval_simplified.type);
+        if (good) {
             if (eval_test.type.is_float()) {
-                if (!eval_test.is_close(eval_simplified, 1e-5)) {
-                    good = false;
-                }
+                good = eval_test.is_close(eval_simplified, 1e-5);
             } else {
-                if (eval_test != eval_simplified) {
-                    good = false;
-                }
+                good = (eval_test == eval_simplified);
             }
         }
         if (!good) {
-            std::cerr << "ExprInterpreter of the following Exprs did not match:\n\n";
-            std::cerr << "Original: " << test << "\n";
-            std::cerr << "Value: " << eval_test << "\n\n";
-            std::cerr << "Simplified: " << simplified << "\n";
-            std::cerr << "Value: " << eval_simplified << "\n\n";
-            std::cerr << "With the following variables values:\n";
-            for (const auto &var : ei.var_env) {
-                std::cerr << "\t" << var.first << " = " << var.second << "\n";
+            if (verbose) {
+                std::cerr << "ExprInterpreter of the following Exprs did not match:\n\n"
+                          << "Original:   " << test << "\n"
+                          << "Value:      " << eval_test << "\n\n"
+                          << "Simplified: " << simplified << "\n"
+                          << "Value:      " << eval_simplified << "\n\n"
+                          << "Variables:\n";
+                for (const auto &var : ei.var_env) {
+                    std::cerr << "  " << var.first << " = " << var.second << "\n";
+                }
+                if (ctx.scoped) {
+                    std::cerr << "Bounds / Alignments:\n";
+                    for (size_t v = 0; v < reg.fuzz_vars.size(); v++) {
+                        std::cerr << "  " << reg.fuzz_vars[v].name()
+                                  << " in " << ctx.domains[v].to_interval()
+                                  << ", align=" << ctx.domains[v].to_alignment() << "\n";
+                    }
+                    for (const Expr &a : ctx.assumptions) {
+                        std::cerr << "  assumption: " << a << "\n";
+                    }
+                }
             }
-
             return false;
         }
     }
@@ -129,34 +218,122 @@ bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
     return true;
 }
 
+SimplifyContext build_context(RandomExpressionGenerator &reg) {
+    SimplifyContext ctx;
+    ctx.scoped = reg.fuzz.ConsumeBool();
+    if (!ctx.scoped) {
+        return ctx;
+    }
+
+    ctx.domains.resize(reg.fuzz_vars.size());
+    for (size_t i = 0; i < reg.fuzz_vars.size(); i++) {
+        VarDomain &d = ctx.domains[i];
+        int kind = reg.fuzz.ConsumeIntegralInRange<int>(0, 4);
+        int32_t a = reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64);
+        int32_t b = reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64);
+        if (a > b) {
+            std::swap(a, b);
+        }
+        if (kind == 0) {
+            // Bounded [a, b]
+            d.has_min = d.has_max = true;
+            d.min_val = a;
+            d.max_val = b;
+        } else if (kind == 1) {
+            // Single point [a, a]
+            d.has_min = d.has_max = true;
+            d.min_val = d.max_val = a;
+        } else if (kind == 2) {
+            // Lower-bounded [a, +inf)
+            d.has_min = true;
+            d.min_val = a;
+        } else if (kind == 3) {
+            // Upper-bounded (-inf, b]
+            d.has_max = true;
+            d.max_val = b;
+        }
+        // kind == 4: unbounded
+
+        if (reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0 && (!d.has_min || !d.has_max || d.min_val < d.max_val)) {
+            int64_t m = reg.fuzz.PickValueInArray({2, 3, 4, 8});
+            int64_t r = reg.fuzz.ConsumeIntegralInRange<int64_t>(0, m - 1);
+            // Only attach alignment if the interval actually contains a congruent point.
+            bool feasible = true;
+            if (d.has_min && d.has_max) {
+                int64_t first = d.min_val + mod_imp(r - mod_imp(static_cast<int64_t>(d.min_val), m), m);
+                feasible = (first <= d.max_val);
+            }
+            if (feasible) {
+                d.modulus = m;
+                d.remainder = r;
+            }
+        }
+
+        const string &name = reg.fuzz_vars[i].name();
+        if (d.has_min || d.has_max) {
+            ctx.bounds.push(name, d.to_interval());
+        }
+        if (d.modulus > 1) {
+            ctx.alignment.push(name, d.to_alignment());
+        }
+    }
+
+    // Occasionally add a simple, already-simplified relational assumption.
+    if (reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0) {
+        Expr v0 = Variable::make(Int(32), reg.fuzz_vars[0].name());
+        Expr v1 = Variable::make(Int(32), reg.fuzz_vars[1].name());
+        Expr raw;
+        switch (reg.fuzz.ConsumeIntegralInRange<int>(0, 3)) {
+        case 0:
+            raw = (v0 <= v1);
+            break;
+        case 1:
+            raw = (v0 < v1);
+            break;
+        case 2:
+            raw = (v0 != 0);
+            break;
+        default:
+            raw = (v0 + v1 >= 0);
+            break;
+        }
+        Expr assump = simplify(raw, ctx.bounds, ctx.alignment);
+        if (!is_const(assump)) {
+            ctx.assumptions.push_back(assump);
+        }
+    }
+
+    return ctx;
+}
+
 }  // namespace
 
 FUZZ_TEST(simplify, FuzzingContext &fuzz) {
-    // Depth of the randomly generated expression trees.
     constexpr int depth = 6;
-    // Number of samples to test the generated expressions for.
-    constexpr int samples = 3;
-    // Number of samples to test the generated expressions for during minimization.
-    constexpr int samples_during_minimization = 100;
+    constexpr int samples = 4;
+    constexpr int samples_during_minimization = 50;
 
     RandomExpressionGenerator reg{fuzz};
-    // FIXME: UInt64 fails!
+    // FIXME: UInt64 fails in Simplify.
     reg.fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), Int(8), Int(16), Int(32)};
-    // FIXME: These need to be disabled (otherwise crashes and/or failures):
-    reg.gen_shuffles = false;
+    reg.gen_shuffles = true;
+    reg.gen_let = true;
+    reg.gen_dag_reuse = true;
+    reg.gen_intrinsics = true;
+
+    SimplifyContext ctx = build_context(reg);
 
     int width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
     Expr test = reg.random_expr(reg.random_type(width), depth);
     debug(1) << "Testing " << test << "\n";
 
-    if (!test_expression(reg, test, samples)) {
-        // Failure. Find the minimal subexpression that failed.
-        std::cerr << "Testing subexpressions...\n";
-        test = minimize_failing_expr(test, [&](const Expr &candidate) {
-            return !test_expression(reg, candidate, samples_during_minimization);
+    if (!test_expression(reg, test, ctx, samples, true)) {
+        std::cerr << "Minimizing failing expression...\n";
+        Expr minimal = minimize_failing_expr(test, [&](const Expr &candidate) {
+            return !test_expression(reg, candidate, ctx, samples_during_minimization, false);
         });
-        print_expr_repro(std::cerr, test);
-
+        test_expression(reg, minimal, ctx, samples_during_minimization, true);
+        print_expr_repro(std::cerr, minimal);
         return 1;
     }
 

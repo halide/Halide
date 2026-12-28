@@ -18,7 +18,19 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
                     // the same shuffle back.
                     break;
                 } else {
-                    return extract_lane(mutate(vector, info), index);
+                    Expr new_vec = mutate(vector, nullptr);
+                    if (new_vec.as<Variable>()) {
+                        break;
+                    }
+                    if (const Reinterpret *r = new_vec.as<Reinterpret>();
+                        r && r->type.bits() != r->value.type().bits()) {
+                        break;
+                    }
+                    if (const Call *c = new_vec.as<Call>();
+                        c && !c->is_lanewise()) {
+                        break;
+                    }
+                    return mutate(extract_lane(new_vec, index), info);
                 }
             }
             index -= vector.type().lanes();
@@ -308,7 +320,7 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
                 }
             }
             if (can_collapse) {
-                return Ramp::make(r->base, r->stride, op->indices.size());
+                return mutate(Ramp::make(r->base, r->stride, op->indices.size()), info);
             }
         }
 
@@ -329,7 +341,7 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
             }
 
             if (can_collapse) {
-                return Ramp::make(new_vectors[0], stride, op->indices.size());
+                return mutate(Ramp::make(new_vectors[0], stride, op->indices.size()), info);
             }
         }
     }
@@ -353,10 +365,11 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
                 inner_slice && inner_shuffle->vectors.size() == 1) {
                 // Indices of the slice are ramp, so nested slice is a1 * (a2 * x + b2) + b1 =
                 // = a1 * a2 * x + a1 * b2 + b1.
-                return Shuffle::make_slice(inner_shuffle->vectors[0],
-                                           slice->begin * inner_slice->stride + inner_slice->begin,
-                                           slice->stride * inner_slice->stride,
-                                           op->indices.size());
+                return mutate(Shuffle::make_slice(inner_shuffle->vectors[0],
+                                                  slice->begin * inner_slice->stride + inner_slice->begin,
+                                                  slice->stride * inner_slice->stride,
+                                                  op->indices.size()),
+                              info);
             }
             // Check if we really need to concat all vectors before slicing.
             if (inner_shuffle->is_concat()) {
@@ -381,7 +394,10 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
                     concat_index += v.type().lanes();
                 }
                 if (new_concat_vectors.size() < inner_shuffle->vectors.size()) {
-                    return Shuffle::make_slice(Shuffle::make_concat(new_concat_vectors), slice->begin - new_slice_start, slice->stride, op->indices.size());
+                    return mutate(Shuffle::make_slice(Shuffle::make_concat(new_concat_vectors),
+                                                      slice->begin - new_slice_start,
+                                                      slice->stride, op->indices.size()),
+                                  info);
                 }
             }
         }

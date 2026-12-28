@@ -1221,6 +1221,11 @@ protected:
                     return narrow(clamp(widen(op->args[0]) + widen(op->args[1]),
                                         op->type.min(), op->type.max()));
                 } else if (op->is_intrinsic(Call::saturating_sub)) {
+                    if (op->type.is_uint()) {
+                        Type signed_wide = op->type.widen().with_code(halide_type_int);
+                        return cast(op->type, max(cast(signed_wide, op->args[0]) - cast(signed_wide, op->args[1]),
+                                                  make_zero(signed_wide)));
+                    }
                     return narrow(clamp(widen(op->args[0]) - widen(op->args[1]),
                                         op->type.min(), op->type.max()));
                 } else if (op->is_intrinsic(Call::halving_add)) {
@@ -1789,11 +1794,32 @@ protected:
         int factor = op->value.type().lanes() / op->type.lanes();
         switch (op->op) {
         case VectorReduce::Add:
-            if (interval.has_upper_bound()) {
-                interval.max *= factor;
-            }
-            if (interval.has_lower_bound()) {
-                interval.min *= factor;
+            if (op->type.can_overflow()) {
+                Type elem_t = op->type.element_of();
+                if (!interval.is_bounded() || elem_t.bits() >= 64 || !elem_t.can_represent((int64_t)factor)) {
+                    bounds_of_type(op->type);
+                    break;
+                }
+                Expr factor_expr = make_const(elem_t, factor);
+                Expr new_min = interval.min * factor_expr;
+                Expr new_max = interval.max * factor_expr;
+                Type wide = elem_t.is_uint() ? UInt(64) : Int(64);
+                Expr wide_factor = make_const(wide, factor);
+                Expr no_overflow_min = (cast(wide, interval.min) * wide_factor == cast(wide, new_min));
+                Expr no_overflow_max = (cast(wide, interval.max) * wide_factor == cast(wide, new_max));
+                if (can_prove(no_overflow_min && no_overflow_max)) {
+                    interval.min = new_min;
+                    interval.max = new_max;
+                } else {
+                    bounds_of_type(op->type);
+                }
+            } else {
+                if (interval.has_upper_bound()) {
+                    interval.max *= factor;
+                }
+                if (interval.has_lower_bound()) {
+                    interval.min *= factor;
+                }
             }
             break;
         case VectorReduce::SaturatingAdd:

@@ -581,6 +581,30 @@ int main() {
         internal_assert(in.is_single_point());
     }
 
+    // Unsigned saturating_sub must clamp underflow to 0 rather than wrapping to type.max().
+    {
+        Scope<Interval> scope;
+        check(scope, saturating_sub(Broadcast::make(u16(0), 3), Broadcast::make(u16(1), 3)), u16(0), u16(0));
+        Expr a = Variable::make(UInt(16), "a");
+        Expr b = Variable::make(UInt(16), "b");
+        scope.push("a", {u16(0), u16(0)});
+        scope.push("b", {u16(1), u16(1)});
+        check(scope, saturating_sub(a, b), u16(0), u16(0));
+        Scope<Interval> scope2;
+        scope2.push("a", {u16(10), u16(20)});
+        scope2.push("b", {u16(5), u16(15)});
+        check(scope2, saturating_sub(a, b), u16(0), u16(15));
+    }
+
+    // VectorReduce::Add on wrapping narrow integer types must not wrap interval endpoints.
+    {
+        Scope<Interval> scope;
+        Expr a = Variable::make(Int(32), "a");
+        scope.push("a", {-100, 100});
+        Expr vr = VectorReduce::make(VectorReduce::Add, Ramp::make(i8(a), i8(1), 6), 3);
+        check(scope, vr, i8(-128), i8(127));
+    }
+
     printf("Success!\n");
     return 0;
 }
