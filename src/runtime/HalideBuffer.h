@@ -758,7 +758,7 @@ public:
         // that we always get compile-time checking, even if compiling with
         // assertions disabled.
         static_assert_can_convert_from<T2, D2, S2>();
-        assert(can_convert_from(other));
+        assert(can_convert_from(other) && "Incompatible Buffer element type or dimensionality");
     }
 
     /** Copy constructor. Does not copy underlying data. */
@@ -1204,44 +1204,37 @@ public:
         return &buf;
     }
 
-    /** Return a typed reference to this Buffer. Useful for converting
-     * a reference to a Buffer<void> to a reference to, for example, a
-     * Buffer<const uint8_t>, or converting a Buffer<T>& to Buffer<const T>&.
-     * You can also optionally sspecify a new value for Dims; this is useful
-     * mainly for removing the dimensionality constraint on a Buffer with
-     * explicit dimensionality. Does a runtime assert if the source buffer type
-     * is void or the new dimensionality is incompatible. */
+    /** View this Buffer with element type T2 and dimensionality D2.
+     * Views share storage and preserve the element type. For example,
+     * a Buffer<void> with runtime type uint32_t supports as<uint32_t>()
+     * and as<const uint32_t>(). Requesting as<uint8_t>() is a type mismatch.
+     *
+     * A fixed D2 must match the number of dimensions. Use AnyDims to
+     * remove a static dimensionality constraint. Statically incompatible
+     * conversions fail to compile. Dynamic mismatches are checked by
+     * assertions, so use Buffer<T2, D2>::can_convert_from() first if
+     * compatibility is unknown.
+     *
+     * Lvalues return a reference. Rvalues return a Buffer by value. */
+    // @{
     template<typename T2, int D2 = Dims>
     HALIDE_ALWAYS_INLINE Buffer<T2, D2, InClassDimStorage> &as() & {
         Buffer<T2, D2, InClassDimStorage>::assert_can_convert_from(*this);
         return *((Buffer<T2, D2, InClassDimStorage> *)this);
     }
 
-    /** Return a const typed reference to this Buffer. Useful for converting
-     * a reference to a Buffer<void> to a reference to, for example, a
-     * Buffer<const uint8_t>, or converting a Buffer<T>& to Buffer<const T>&.
-     * You can also optionally sspecify a new value for Dims; this is useful
-     * mainly for removing the dimensionality constraint on a Buffer with
-     * explicit dimensionality. Does a runtime assert if the source buffer type
-     * is void or the new dimensionality is incompatible. */
     template<typename T2, int D2 = Dims>
     HALIDE_ALWAYS_INLINE const Buffer<T2, D2, InClassDimStorage> &as() const & {
         Buffer<T2, D2, InClassDimStorage>::assert_can_convert_from(*this);
         return *((const Buffer<T2, D2, InClassDimStorage> *)this);
     }
 
-    /** Return an rval reference to this Buffer. Useful for converting
-     * a reference to a Buffer<void> to a reference to, for example, a
-     * Buffer<const uint8_t>, or converting a Buffer<T>& to Buffer<const T>&.
-     * You can also optionally sspecify a new value for Dims; this is useful
-     * mainly for removing the dimensionality constraint on a Buffer with
-     * explicit dimensionality. Does a runtime assert if the source buffer type
-     * is void or the new dimensionality is incompatible. */
     template<typename T2, int D2 = Dims>
     HALIDE_ALWAYS_INLINE Buffer<T2, D2, InClassDimStorage> as() && {
         Buffer<T2, D2, InClassDimStorage>::assert_can_convert_from(*this);
         return *((Buffer<T2, D2, InClassDimStorage> *)this);
     }
+    // @}
 
     /** as_const() is syntactic sugar for .as<const T>(), to avoid the need
      * to recapitulate the type argument. */

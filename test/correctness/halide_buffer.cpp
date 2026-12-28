@@ -165,6 +165,24 @@ int main(int argc, char **argv) {
     }
 
     {
+        // A Buffer<void> retains the element type and rank of its storage.
+        Buffer<> b(halide_type_of<uint32_t>(), 3, 2, 1);
+        using View = Buffer<uint32_t, 3>;
+        if (!View::can_convert_from(b) ||
+            Buffer<uint8_t, 3>::can_convert_from(b) ||
+            Buffer<uint32_t, 2>::can_convert_from(b)) {
+            abort();
+        }
+
+        auto &view = b.as<uint32_t, 3>();
+        view(1, 1, 0) = 42;
+        const Buffer<> &read_only = b;
+        if (read_only.as<const uint32_t, 3>()(1, 1, 0) != 42) {
+            abort();
+        }
+    }
+
+    {
         // Check Buffers with static dimensionality
         Buffer<float, 2> a(100, 80);
         Buffer<float, 2> b(a);        // statically safe
