@@ -117,14 +117,12 @@ Stmt lower_sme_streaming_tasks(const Stmt &s, std::vector<LoweredFunc> &closure_
     Stmt result = lowering_mutator(s);
 
     // Main body will be dumped as part of standard lowering debugging, but closures will not be.
-    debug(2) << [&] {
-        std::stringstream ss;
+    debug(2) << [&](std::ostream &os) {
         for (const auto &lf : lowering_mutator.closure_implementations) {
-            ss << "lower_sme_streaming_tasks generated closure lowered function " << lf.name << ":\n"
+            os << "lower_sme_streaming_tasks generated closure lowered function " << lf.name << ":\n"
                << lf.body << "\n\n";
         }
-        return ss.str();
-    }();
+    };
 
     // Append to the end rather than replacing the list entirely.
     closure_implementations.insert(closure_implementations.end(),

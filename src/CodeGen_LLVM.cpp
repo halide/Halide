@@ -1807,8 +1807,7 @@ void CodeGen_LLVM::optimize_module() {
 
     debug(3) << [&] {
         module->print(dbgs(), nullptr, false, true);
-        return "";
-    }();
+    };
 
     std::unique_ptr<TargetMachine> tm = make_target_machine(*module);
 
@@ -1940,8 +1939,7 @@ void CodeGen_LLVM::optimize_module() {
     debug(3) << "After LLVM optimizations:\n";
     debug(2) << [&] {
         module->print(dbgs(), nullptr, false, true);
-        return "";
-    }();
+    };
 }
 
 void CodeGen_LLVM::sym_push(const string &name, llvm::Value *value) {
@@ -2040,8 +2038,8 @@ Value *CodeGen_LLVM::codegen(const Expr &e) {
             llvm_type_of(e.type())->print(dbgs(), true);
             std::cerr << " got (value->getType()): ";
             value->print(dbgs(), true);
-            return "\n";
-        }();
+            std::cerr << "\n";
+        };
     }
     internal_assert(types_match)
         << "Codegen of Expr " << e

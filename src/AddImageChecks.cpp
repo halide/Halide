@@ -357,17 +357,15 @@ Stmt add_image_checks_inner(Stmt s,
         }
 
         // Check that the region passed in (after applying constraints) is within the region used
-        debug(3) << [&] {
-            std::stringstream ss;
-            ss << "In image " << name << " region touched is:\n";
+        debug(3) << [&](std::ostream &os) {
+            os << "In image " << name << " region touched is:\n";
             for (int j = 0; j < dimensions; j++) {
-                ss << "  " << j << ": " << (touched.empty() ? Expr() : touched[j].min)
+                os << "  " << j << ": " << (touched.empty() ? Expr() : touched[j].min)
                    << " .. "
                    << (touched.empty() ? Expr() : touched[j].max)
                    << "\n";
             }
-            return ss.str();
-        }();
+        };
 
         for (int j = 0; j < dimensions; j++) {
             string dim = std::to_string(j);

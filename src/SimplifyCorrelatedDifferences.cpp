@@ -265,16 +265,14 @@ protected:
             // a pass that runs over the whole tree several times.
             e = simplify(e, tracker.interval_scope(), Scope<ModulusRemainder>::empty_scope(), tracker.relevant_facts(e));
 
-            debug(1, "non-monotonic") << [&]() -> std::string {
+            debug(1, "non-monotonic") << [&](std::ostream &os) {
                 if (is_monotonic(e, loop_var) != Monotonic::Unknown) {
-                    return "";
+                    return;
                 }
                 // Might be a missed simplification opportunity.
-                std::ostringstream ss;
-                ss << "Warning: expression is non-monotonic in loop variable "
+                os << "Warning: expression is non-monotonic in loop variable "
                    << loop_var << ": " << e << "\n";
-                return ss.str();
-            }();
+            };
         }
         return e;
     }

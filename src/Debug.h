@@ -9,6 +9,8 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace Halide {
 
@@ -53,6 +55,60 @@ enum class DebugStreamSink {
 };
 DebugStreamSink debug_stream_sink(std::ostream &os);
 
+/** Non-ostream-derived proxy returned by DebugStream::proxy() for the
+ * debug() macro. Accepts regular stream operands (returning std::ostream&
+ * so subsequent `<<` operators resolve directly against std::ostream) as
+ * well as void(std::ostream&) and void() callbacks for multi-statement
+ * debug logging without losing DebugStream formatting or sink metadata. */
+class DebugStreamProxy {
+    std::ostream &os;
+
+    template<typename F, typename... Args>
+    static constexpr bool is_void_invocable() {
+        if constexpr (std::is_invocable_v<F, Args...>) {
+            return std::is_same_v<std::invoke_result_t<F, Args...>, void>;
+        } else {
+            return false;
+        }
+    }
+
+public:
+    explicit DebugStreamProxy(std::ostream &os)
+        : os(os) {
+    }
+
+    DebugStreamProxy(const DebugStreamProxy &) = delete;
+    DebugStreamProxy &operator=(const DebugStreamProxy &) = delete;
+    DebugStreamProxy(DebugStreamProxy &&) = delete;
+    DebugStreamProxy &operator=(DebugStreamProxy &&) = delete;
+
+    // Forward standard stream manipulators explicitly because function
+    // templates (std::endl, std::flush, std::ends) cannot deduce T in the
+    // template overload below.
+    std::ostream &operator<<(std::ostream &(*manip)(std::ostream &)) const {
+        return os << manip;
+    }
+    std::ostream &operator<<(std::ios &(*manip)(std::ios &)) const {
+        return os << manip;
+    }
+    std::ostream &operator<<(std::ios_base &(*manip)(std::ios_base &)) const {
+        return os << manip;
+    }
+
+    template<typename T>
+    std::ostream &operator<<(T &&x) const {
+        if constexpr (is_void_invocable<T, std::ostream &>()) {
+            std::forward<T>(x)(os);
+            return os;
+        } else if constexpr (is_void_invocable<T>()) {
+            std::forward<T>(x)();
+            return os;
+        } else {
+            return os << std::forward<T>(x);
+        }
+    }
+};
+
 /** Backs the debug() macro. Buffers everything written to it in memory, then
  * emits the whole statement's accumulated output as a single write when the
  * temporary is destroyed (i.e. at the end of the debug(n) << ...; statement).
@@ -66,16 +122,21 @@ public:
     DebugStream();
     ~DebugStream() override;
 
-    /** Exposes this object as a plain std::ostream&, so every `<<` in a
-     * debug(n) statement resolves exactly as it would against std::cerr,
-     * rather than against DebugStream itself: some standard library
-     * implementations' rvalue-stream-insertion operator<< deduces the
-     * *exact* runtime type of its left operand, and the SFINAE trait it
-     * uses to test "is this ostreamable" can fail to find free-function
-     * operator<< overloads (e.g. for Halide's own IR types) once that type
-     * is something other than std::ostream itself. */
+    /** Exposes this object as a plain std::ostream&, so stream insertions
+     * resolve against std::ostream itself rather than against DebugStream:
+     * some standard library implementations' rvalue-stream-insertion
+     * operator<< deduces the *exact* type of its left operand, and the
+     * SFINAE trait it uses to test "is this ostreamable" can fail to find
+     * free-function operator<< overloads (e.g. for Halide's own IR types)
+     * once that type is something other than std::ostream itself. */
     std::ostream &stream() {
         return *this;
+    }
+
+    /** Returns a DebugStreamProxy bound to this stream for use by the
+     * debug() macro. */
+    DebugStreamProxy proxy() {
+        return DebugStreamProxy(stream());
     }
 };
 
@@ -102,11 +163,22 @@ public:
  * \code
  * debug(verbosity, "my-tag") << "The expression is " << expr << "\n";
  * \endcode
+ *
+ * For multi-statement or expensive debug formatting, pass a void(std::ostream&)
+ * or void() callback, which is only invoked when the call site is active:
+ *
+ * \code
+ * debug(3) << [&](std::ostream &os) {
+ *     for (const auto &item : items) {
+ *         os << "  " << item << "\n";
+ *     }
+ * };
+ * \endcode
  */
 
 #define debug(...)                                   \
     /* NOLINTNEXTLINE(bugprone-macro-parentheses) */ \
-    if (::Halide::Internal::debug_is_active_impl(__VA_ARGS__, __FILE__, __FUNCTION__, __LINE__)) ::Halide::Internal::DebugStream().stream()
+    if (::Halide::Internal::debug_is_active_impl(__VA_ARGS__, __FILE__, __FUNCTION__, __LINE__)) ::Halide::Internal::DebugStream().proxy()
 
 /** Allow easily printing the contents of containers, or std::vector-like containers,
  *  in debug output. Used like so:

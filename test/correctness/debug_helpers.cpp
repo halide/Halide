@@ -1,6 +1,7 @@
 #include "Halide.h"
 
 #include <cstdlib>
+#include <iomanip>
 #include <sstream>
 
 using namespace Halide;
@@ -13,6 +14,40 @@ void set_env(const char *name, const char *val) {
 #else
     setenv(name, val, /*overwrite*/ 1);
 #endif
+}
+
+void write_from_fn(std::ostream &os) {
+    os << "from-fn";
+}
+
+int void_fn_calls = 0;
+void count_void_fn() {
+    ++void_fn_calls;
+}
+
+std::ostream &custom_manip(std::ostream &os) {
+    return os << "[manip]";
+}
+
+std::ios &custom_ios_manip(std::ios &s) {
+    s.fill('0');
+    return s;
+}
+
+struct NonVoidCallable {
+    mutable int calls = 0;
+    int operator()(std::ostream &) const {
+        ++calls;
+        return 1;
+    }
+    int operator()() const {
+        ++calls;
+        return 2;
+    }
+};
+
+std::ostream &operator<<(std::ostream &os, const NonVoidCallable &) {
+    return os << "streamed-callable";
 }
 }  // namespace
 
@@ -61,20 +96,129 @@ int main(int argc, char **argv) {
     }
 
     // End-to-end: IRPrinter must actually emit ANSI color codes when writing
-    // into a DebugStream, not just when writing directly to std::cout/cerr.
-    // HL_COLORS is read fresh on every IRPrinter construction (unlike
-    // HL_DEBUG_CODEGEN_LOG_FILE, which is cached process-wide), so setting it
-    // here takes effect immediately without needing a child process.
+    // into a DebugStream, both directly and through a DebugStreamProxy
+    // callback. HL_COLORS is read fresh on every IRPrinter construction
+    // (unlike HL_DEBUG_CODEGEN_LOG_FILE, which is cached process-wide), so
+    // setting it here takes effect immediately without needing a child process.
     {
         set_env("HL_COLORS", "1");
-        DebugStream stream;
         Var x;
-        stream.stream() << (x + 1);
-        std::string printed = stream.str();
-        stream.str("");  // Discard before the destructor flushes to stderr.
-        internal_assert(printed.find('\033') != std::string::npos)
-            << "expected ANSI color codes in: " << printed;
+        {
+            DebugStream stream;
+            stream.stream() << (x + 1);
+            std::string printed = stream.str();
+            stream.str("");  // Discard before the destructor flushes to stderr.
+            internal_assert(printed.find('\033') != std::string::npos)
+                << "expected ANSI color codes in: " << printed;
+        }
+        {
+            DebugStream stream;
+            stream.proxy() << [&](std::ostream &os) {
+                internal_assert(debug_stream_sink(os) == DebugStreamSink::Cerr);
+                os << (x + 1);
+            };
+            std::string printed = stream.str();
+            stream.str("");
+            internal_assert(printed.find('\033') != std::string::npos)
+                << "expected ANSI color codes via DebugStreamProxy callback in: " << printed;
+        }
         set_env("HL_COLORS", "0");
+    }
+
+    // DebugStreamProxy: void(std::ostream&) and void() callbacks, chaining,
+    // stream manipulators, null-pointer-constant literals, and non-void
+    // streamable callables.
+    {
+        // void(std::ostream&) lambda + trailing chaining
+        {
+            DebugStream stream;
+            stream.proxy() << [&](std::ostream &os) {
+                internal_assert(debug_stream_sink(os) == DebugStreamSink::Cerr);
+                os << "a=" << 1;
+            } << " b=" << 2;
+            std::string out = stream.str();
+            stream.str("");
+            internal_assert(out == "a=1 b=2") << "got: " << out;
+        }
+
+        // Mutable, generic, and function-pointer void(std::ostream&) callbacks
+        {
+            DebugStream stream;
+            int n = 41;
+            stream.proxy() << [n](std::ostream &os) mutable { os << ++n; };
+            stream.proxy() << [&](auto &os) { os << ","; };
+            stream.proxy() << write_from_fn;
+            std::string out = stream.str();
+            stream.str("");
+            internal_assert(out == "42,from-fn") << "got: " << out;
+        }
+
+        // void() callbacks (lambda and function pointer)
+        {
+            DebugStream stream;
+            int calls = 0;
+            void_fn_calls = 0;
+            stream.proxy() << [&] { ++calls; };
+            stream.proxy() << count_void_fn;
+            internal_assert(calls == 1);
+            internal_assert(void_fn_calls == 1);
+            internal_assert(stream.str().empty());
+            stream.proxy() << [&] { ++calls; } << "after";
+            std::string out = stream.str();
+            stream.str("");
+            internal_assert(calls == 2);
+            internal_assert(out == "after") << "got: " << out;
+        }
+
+        // Standard and custom stream manipulators as first operand, plus 0
+        {
+            DebugStream stream;
+            stream.proxy() << std::hex << 255 << std::dec << " " << 10;
+            stream.proxy() << std::endl;
+            stream.proxy() << std::flush;
+            stream.proxy() << std::boolalpha << true << std::noboolalpha << " ";
+            stream.proxy() << std::setw(4) << 7 << " ";
+            stream.proxy() << custom_ios_manip << std::setw(3) << 7 << " ";
+            stream.proxy() << std::fixed << std::setprecision(1) << 1.5 << " ";
+            stream.proxy() << custom_manip << " ";
+            stream.proxy() << 0;
+            std::string out = stream.str();
+            stream.str("");
+            internal_assert(out == "ff 10\ntrue    7 007 1.5 [manip] 0") << "got: " << out;
+        }
+
+        // Non-void callables must stream via operator<<, not be invoked.
+        {
+            DebugStream stream;
+            NonVoidCallable callable;
+            stream.proxy() << callable;
+            std::string out = stream.str();
+            stream.str("");
+            internal_assert(callable.calls == 0);
+            internal_assert(out == "streamed-callable") << "got: " << out;
+        }
+
+        // End-to-end debug() macro: active callbacks run, inactive ones do not.
+        {
+            std::ostringstream messages;
+            auto *old_buffer = std::cerr.rdbuf(messages.rdbuf());
+            int active_void_calls = 0;
+            int inactive_calls = 0;
+            debug(0) << [&](std::ostream &os) {
+                os << "active-callback";
+            } << "!";
+            debug(0) << [&] { ++active_void_calls; };
+            debug(1) << [&](std::ostream &os) {
+                ++inactive_calls;
+                os << "should-not-print";
+            };
+            debug(1) << [&] { ++inactive_calls; };
+            std::cerr.rdbuf(old_buffer);
+            internal_assert(active_void_calls == 1);
+            internal_assert(inactive_calls == 0);
+            internal_assert(messages.str() == "active-callback!")
+                << "got: " << messages.str();
+        }
     }
 
     // A bare verbosity matches purely on level, at any location.

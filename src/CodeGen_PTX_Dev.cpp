@@ -1542,10 +1542,10 @@ vector<char> CodeGen_PTX_Dev::compile_to_src() {
     module_pass_manager.run(*module);
 
     // Codegen pipeline completed.
-    debug(2) << [&] {
+    debug(2) << [&](std::ostream &os) {
         dump();
-        return "Done with CodeGen_PTX_Dev::compile_to_src";
-    }();
+        os << "Done with CodeGen_PTX_Dev::compile_to_src";
+    };
 
     debug(1) << "PTX kernel:\n"
              << outstr.c_str() << "\n";
@@ -1580,8 +1580,7 @@ vector<char> CodeGen_PTX_Dev::compile_to_src() {
             f.read(buffer.data(), sz);
         }
         */
-        return "";
-    }();
+    };
 
     // Null-terminate the ptx source
     buffer.push_back(0);
