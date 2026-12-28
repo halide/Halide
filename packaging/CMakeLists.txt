@@ -83,6 +83,15 @@ if (WITH_AUTOSCHEDULERS)
             LIB_DIR "${CMAKE_INSTALL_LIBDIR}"
         )
     endif ()
+
+    install(
+        TARGETS Halide_ASLog Halide_Plugin
+        EXPORT HalideCompiler_Targets
+        ARCHIVE COMPONENT Halide_Development
+        FILE_SET HEADERS
+        COMPONENT Halide_Development
+        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/HalidePlugin"
+    )
 endif ()
 
 ##
@@ -277,7 +286,7 @@ endif ()
 
 configure_package_config_file(
     HalideConfig.cmake HalideConfig.cmake
-    PATH_VARS Halide_INSTALL_COMPILERDIR
+    PATH_VARS Halide_INSTALL_COMPILERDIR Halide_INSTALL_AUTOSCHEDULERSDIR
     INSTALL_DESTINATION "${Halide_INSTALL_CMAKEDIR}"
     NO_SET_AND_CHECK_MACRO NO_CHECK_REQUIRED_COMPONENTS_MACRO
 )

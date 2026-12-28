@@ -57,7 +57,13 @@ typedef ptrdiff_t ssize_t;
 #define ALWAYS_INLINE inline __attribute__((always_inline))
 
 // Note that WEAK_INLINE should *not* also be `inline`
+#ifdef COMPILING_HALIDE_RUNTIME_TESTS
+// The runtime tests use the system compiler, which rejects a call to an
+// always_inline function whose body lives in another translation unit.
+#define WEAK_INLINE __attribute__((weak))
+#else
 #define WEAK_INLINE __attribute__((weak, always_inline))
+#endif
 
 // --------------
 
@@ -223,6 +229,7 @@ WEAK_INLINE void *halide_internal_aligned_alloc(size_t alignment, size_t size);
 WEAK_INLINE void halide_internal_aligned_free(void *ptr);
 
 void halide_thread_yield();
+void halide_spin_pause();
 
 }  // extern "C"
 

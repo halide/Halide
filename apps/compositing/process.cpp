@@ -19,16 +19,15 @@ using namespace Halide::Tools;
 #endif
 
 int main(int argc, char **argv) {
-    if (argc < 4) {
-        printf("Usage: ./process input.png timing_iterations output.png\n"
-               "e.g.: ./process input.png 10 output.png\n");
+    if (argc < 3) {
+        printf("Usage: ./process input.png output.png\n"
+               "e.g.: ./process input.png output.png\n");
         return 1;
     }
 
     Buffer<uint8_t, 3> input = load_and_convert_image(argv[1]);
 
     Buffer<uint8_t, 3> output(input.width(), input.height(), 4);
-    int timing = atoi(argv[2]);
 
     // Make a ring of colored blobs to composite over the input, each using a different blend mode
     Buffer<uint8_t, 3> blobs[5];
@@ -55,7 +54,7 @@ int main(int argc, char **argv) {
     // Timing code
 
     // Manually-tuned version
-    double best_manual = benchmark(timing, 1, [&]() {
+    double best_manual = benchmark([&]() {
         compositing(input, blobs[0], blobs[1], blobs[2], blobs[3], blobs[4], ops, output);
         output.device_sync();
     });
@@ -63,14 +62,14 @@ int main(int argc, char **argv) {
 
 #ifndef NO_AUTO_SCHEDULE
     // Auto-scheduled version
-    double best_auto = benchmark(timing, 1, [&]() {
+    double best_auto = benchmark([&]() {
         compositing_auto_schedule(input, blobs[0], blobs[1], blobs[2], blobs[3], blobs[4], ops, output);
         output.device_sync();
     });
     printf("Auto-scheduled time: %gms\n", best_auto * 1e3);
 #endif
 
-    convert_and_save_image(output, argv[3]);
+    convert_and_save_image(output, argv[2]);
 
     printf("Success!\n");
     return 0;

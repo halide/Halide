@@ -40,6 +40,14 @@ int main(int argc, char **argv) {
           Shuffle::make({vec_x, vec_y}, {0, 2, 4, 3, 1, 3}),
           Shuffle::make({vec_x, vec_y}, {4, 6, 2, 7, 2, 4}));
 
+    // A scalar argument to a vector call is the same in every lane, so
+    // deinterleaving must leave it alone.
+    Expr vec_z = Variable::make(Int(32, 8), "vec_z");
+    Expr sum = VectorReduce::make(VectorReduce::Add, vec_z, 1);
+    check(Call::make(Int(32, 8), "f", {ramp, sum}, Call::PureExtern),
+          Call::make(Int(32, 4), "f", {ramp_a, sum}, Call::PureExtern),
+          Call::make(Int(32, 4), "f", {ramp_b, sum}, Call::PureExtern));
+
     printf("Success!\n");
     return 0;
 }

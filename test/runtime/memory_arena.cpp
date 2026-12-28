@@ -94,6 +94,28 @@ int main(int argc, char **argv) {
         HALIDE_CHECK(user_context, get_allocated_system_memory() == 0);
     }
 
+    // test that recycled entries are also cleared when requested
+    {
+        SystemMemoryAllocatorFns test_allocator = {allocate_system, deallocate_system};
+        MemoryArena::Config config = {sizeof(uint64_t), 32, 0};
+        MemoryArena arena(user_context, config, test_allocator);
+
+        void *p1 = arena.reserve(user_context, true);
+        HALIDE_CHECK(user_context, p1 != nullptr);
+        HALIDE_CHECK(user_context, (*static_cast<uint64_t *>(p1)) == 0);
+        *static_cast<uint64_t *>(p1) = uint64_t(-1);
+
+        // The arena now has a free entry, so this reuses the one above.
+        arena.reclaim(user_context, p1);
+        void *p2 = arena.reserve(user_context, true);
+        HALIDE_CHECK(user_context, p2 != nullptr);
+        HALIDE_CHECK(user_context, (*static_cast<uint64_t *>(p2)) == 0);
+
+        arena.destroy(user_context);
+
+        HALIDE_CHECK(user_context, get_allocated_system_memory() == 0);
+    }
+
     print(user_context) << "Success!\n";
     return 0;
 }

@@ -7,7 +7,7 @@ using namespace Halide;
 namespace {
 
 void set_alignment_and_bounds(OutputImageParam p, int size) {
-    p.set_host_alignment(16)
+    p.set_device_alignment(16)
         .dim(0)
         .set_bounds(0, size)
         .dim(1)

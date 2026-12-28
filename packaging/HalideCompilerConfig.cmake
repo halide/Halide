@@ -52,9 +52,14 @@ endif ()
 # and RTTI must both be enabled to build Python bindings and ASAN builds should
 # not be mixed with non-ASAN builds.
 set(WITH_AUTOSCHEDULERS "@WITH_AUTOSCHEDULERS@")
+set(WITH_SERIALIZATION "@WITH_SERIALIZATION@")
+set(WITH_SERIALIZATION_JIT_ROUNDTRIP_TESTING "@WITH_SERIALIZATION_JIT_ROUNDTRIP_TESTING@")
 set(Halide_ENABLE_EXCEPTIONS "@Halide_ENABLE_EXCEPTIONS@")
 set(Halide_ENABLE_RTTI "@Halide_ENABLE_RTTI@")
 set(Halide_ASAN_ENABLED "@Halide_ASAN_ENABLED@")
+set(Halide_ANY_SANITIZERS_ENABLED "@Halide_ANY_SANITIZERS_ENABLED@")
+set(Halide_LLVM_COMPONENTS "@Halide_LLVM_COMPONENTS@")
+set(Halide_WASM_BACKEND "@Halide_WASM_BACKEND@")
 
 ##
 ## Select static or shared and load CMake scripts

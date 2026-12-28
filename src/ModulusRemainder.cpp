@@ -206,10 +206,11 @@ void ComputeModulusRemainder::visit(const Call *) {
 }
 
 void ComputeModulusRemainder::visit(const Let *op) {
-    if (op->value.type().is_int()) {
+    if (op->value.type().is_int() && op->value.type().is_scalar() && op->value.type().bits() >= 32) {
         ScopedBinding<ModulusRemainder> bind(scope, op->name, analyze(op->value));
         result = analyze(op->body);
     } else {
+        ScopedBinding<ModulusRemainder> bind(scope, op->name, ModulusRemainder{});
         result = analyze(op->body);
     }
 }
@@ -421,17 +422,13 @@ ModulusRemainder operator*(const ModulusRemainder &a, const ModulusRemainder &b)
     if (a.modulus == 0) {
         // a is constant
         if (mul_with_overflow(64, a.remainder, b.modulus, &m) &&
-            mul_with_overflow(64, a.remainder, b.remainder, &r) &&
-            // a.remainder may have been negative
-            (m > 0 || mul_with_overflow(64, m, -1, &m))) {
+            mul_with_overflow(64, a.remainder, b.remainder, &r)) {
             return {m, r};
         }
     } else if (b.modulus == 0) {
         // b is constant
         if (mul_with_overflow(64, a.modulus, b.remainder, &m) &&
-            mul_with_overflow(64, a.remainder, b.remainder, &r) &&
-            // b.remainder may have been negative
-            (m > 0 || mul_with_overflow(64, m, -1, &m))) {
+            mul_with_overflow(64, a.remainder, b.remainder, &r)) {
             return {m, r};
         }
     } else if (a.remainder == 0 && b.remainder == 0) {
@@ -473,8 +470,11 @@ ModulusRemainder operator/(const ModulusRemainder &a, const ModulusRemainder &b)
     // E.g. (8x + 3) / 2 -> (4x + 1)
 
     if (b.modulus == 0) {
-        if (b.remainder == 0 || b.remainder == INT64_MIN) {
+        if (b.remainder == 0) {
             return {0, 0};
+        } else if (b.remainder == INT64_MIN) {
+            // Negating the denominator would overflow
+            return ModulusRemainder{};
         } else if (b.remainder < 0) {
             // In Euclidean division, a / -b == -(a / b)
             return ModulusRemainder{0, 0} - (a / -b.remainder);

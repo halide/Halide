@@ -22,7 +22,7 @@ $(BIN)/%/process: process.cpp $(BIN)/%/nl_means.a $(BIN)/%/nl_means_auto_schedul
 
 $(BIN)/%/out.png: $(BIN)/%/process
 	@mkdir -p $(@D)
-	$< $(IMAGES)/rgb.png 7 7 0.12 10 $@
+	$< $(IMAGES)/rgb.png 7 7 0.12 $@
 
 clean:
 	rm -rf $(BIN)

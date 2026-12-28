@@ -4,8 +4,11 @@
 #include "IROperator.h"
 #include "IRPrinter.h"
 #include "IRVisitor.h"
+#include <algorithm>
 #include <functional>
 #include <numeric>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 namespace Halide {
@@ -977,10 +980,208 @@ constexpr const char *intrinsic_op_names[] = {
 static_assert(std::size(intrinsic_op_names) == Call::IntrinsicOpCount,
               "intrinsic_op_names needs attention");
 
+constexpr bool intrinsic_op_names_sorted() {
+    for (size_t i = 1; i < std::size(intrinsic_op_names); i++) {
+        if (std::string_view(intrinsic_op_names[i - 1]) >= std::string_view(intrinsic_op_names[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static_assert(intrinsic_op_names_sorted(),
+              "intrinsic_op_names must be sorted in strictly ascending order");
+
+std::optional<Call::IntrinsicOp> lookup_intrinsic_op(std::string_view name) {
+    const auto *begin = std::begin(intrinsic_op_names);
+    const auto *end = std::end(intrinsic_op_names);
+    const auto *it = std::lower_bound(begin, end, name,
+                                      [](const char *a, std::string_view b) {
+                                          return std::string_view(a) < b;
+                                      });
+    if (it != end && std::string_view(*it) == name) {
+        return static_cast<Call::IntrinsicOp>(it - begin);
+    }
+    return std::nullopt;
+}
+
 }  // namespace
 
 const char *Call::get_intrinsic_name(IntrinsicOp op) {
     return intrinsic_op_names[op];
+}
+
+bool Call::is_lanewise() const {
+    for (const Expr &a : args) {
+        if (a.type().is_vector() && a.type().lanes() != type.lanes()) {
+            return false;
+        }
+    }
+
+    switch (call_type) {
+    case Image:
+    case Halide:
+    case Extern:
+    case ExternCPlusPlus:
+        return true;
+    case PureExtern:
+        // HexagonOptimize emits cross-lane HVX ops (interleave, deinterleave,
+        // pack, unpack, add_*mpy, etc.) as PureExtern calls under the
+        // "halide.hexagon." namespace.
+        if (starts_with(name, "halide.hexagon.")) {
+            return type.is_scalar();
+        }
+        return true;
+    case Intrinsic:
+    case PureIntrinsic:
+        break;
+    }
+
+    auto op = lookup_intrinsic_op(name);
+    if (!op) {
+        // Unregistered string-named vector intrinsics (e.g. AMX "tile_*" or
+        // LoopCarry's ad-hoc bundles) are conservatively not lanewise; scalar
+        // calls with scalar args (checked above) are vacuously lanewise.
+        return type.is_scalar();
+    }
+
+    switch (*op) {
+    // Cross-lane or whole-vector intrinsics:
+    case bundle:
+    case cuda_bypass_registers:
+    case dynamic_shuffle:
+    case extract_mask_element:
+    case gpu_shuffle_down:
+    case gpu_shuffle_idx:
+    case gpu_shuffle_up:
+    case gpu_shuffle_xor:
+    case hvx_gather:
+    case hvx_scatter:
+    case hvx_scatter_acc:
+    case hvx_scatter_release:
+    case scatter_gather:
+    case wmma_fragment_to_matrix_d:
+    case wmma_lane_owns:
+    case wmma_matrix_to_fragment_a:
+    case wmma_matrix_to_fragment_b:
+    case wmma_matrix_to_fragment_c:
+    case wmma_mma:
+        return false;
+
+    // Lane-parallel intrinsics (including inherently-scalar intrinsics, which
+    // satisfy the per-lane property vacuously on their single lane, and
+    // make_struct, whose scalar-with-vector-args case is rejected above):
+    case abs:
+    case absd:
+    case add_image_checks_marker:
+    case alloca:
+    case bitwise_and:
+    case bitwise_not:
+    case bitwise_or:
+    case bitwise_xor:
+    case bool_to_mask:
+    case call_cached_indirect_function:
+    case cast_mask:
+    case concat_bits:
+    case count_leading_zeros:
+    case count_trailing_zeros:
+    case cuda_await_copies:
+    case debug_to_file:
+    case declare_allocation:
+    case declare_box_required_at_production:
+    case declare_box_required_at_realization:
+    case declare_box_required_at_root:
+    case declare_box_required_inwards:
+    case declare_box_touched:
+    case declare_stage:
+    case div_round_to_zero:
+    case extract_bits:
+    case fixed_to_float:
+    case get_runtime_streaming_vscale:
+    case get_runtime_vscale:
+    case get_user_context:
+    case gpu_thread_barrier:
+    case halving_add:
+    case halving_sub:
+    case if_then_else:
+    case if_then_else_mask:
+    case image_load:
+    case image_store:
+    case lerp:
+    case likely:
+    case likely_if_innermost:
+    case load_typed_struct_member:
+    case make_struct:
+    case memoize_expr:
+    case mod_round_to_zero:
+    case mul_shift_right:
+    case mux:
+    case offset_pointer:
+    case popcount:
+    case prefetch:
+    case profiling_enable_instance_marker:
+    case promise_clamped:
+    case random:
+    case register_destructor:
+    case require:
+    case require_mask:
+    case return_second:
+    case round:
+    case round_half_away:
+    case rounding_halving_add:
+    case rounding_mul_shift_right:
+    case rounding_shift_left:
+    case rounding_shift_right:
+    case saturating_add:
+    case saturating_cast:
+    case saturating_sub:
+    case select_mask:
+    case shift_left:
+    case shift_right:
+    case signed_integer_overflow:
+    case size_of_halide_buffer_t:
+    case skip_stages_marker:
+    case sliding_window_marker:
+    case sorted_avg:
+    case specialization_branch_marker:
+    case stream_store_fence:
+    case strict_add:
+    case strict_cast:
+    case strict_div:
+    case strict_eq:
+    case strict_fma:
+    case strict_le:
+    case strict_lt:
+    case strict_max:
+    case strict_min:
+    case strict_mul:
+    case strict_sub:
+    case stringify:
+    case struct_field_read:
+    case struct_pack:
+    case target_arch_is:
+    case target_bits:
+    case target_has_feature:
+    case target_natural_vector_size:
+    case target_os_is:
+    case trace_bounds_required_marker:
+    case undef:
+    case unreachable:
+    case unsafe_promise_clamped:
+    case widen_right_add:
+    case widen_right_mul:
+    case widen_right_sub:
+    case widening_add:
+    case widening_mul:
+    case widening_shift_left:
+    case widening_shift_right:
+    case widening_sub:
+        return true;
+
+    case IntrinsicOpCount:
+        internal_error << "Invalid IntrinsicOp\n";
+    }
+    return false;
 }
 
 Expr Call::make(Type type, Call::IntrinsicOp op, const std::vector<Expr> &args, CallType call_type,

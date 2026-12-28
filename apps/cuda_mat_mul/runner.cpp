@@ -49,14 +49,13 @@ namespace {
 template<typename F, typename S>
 double bench(F &&launch, S &&sync) {
     const int batch = 5;
-    return Halide::Tools::benchmark(5, 1,
-                                    [&]() {
-                                        for (int i = 0; i < batch; i++) {
-                                            launch();
-                                        }
-                                        sync();
-                                    }) /
-           batch;
+    auto run_batch = [&]() {
+        for (int i = 0; i < batch; i++) {
+            launch();
+        }
+        sync();
+    };
+    return Halide::Tools::benchmark(run_batch) / batch;
 }
 
 double gflops(int size, double seconds) {

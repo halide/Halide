@@ -132,14 +132,9 @@ public:
 protected:
     using IRVisitor::visit;
 
-    void visit(const Let *op) override {
-        op->value.accept(this);
-        {
-            ScopedBinding<Expr> bind(let_bindings, op->name, op->value);
-            op->body.accept(this);
-        }
-    }
-
+    // Only LetStmt bindings can be lifted outside a Store node (e.g. by
+    // SplitTuples). Expression-level Let nodes inside Store::value are
+    // re-evaluated on each CAS iteration and do not require a mutex.
     void visit(const LetStmt *op) override {
         op->value.accept(this);
         {

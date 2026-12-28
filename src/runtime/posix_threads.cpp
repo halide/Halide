@@ -7,12 +7,15 @@ extern "C" {
 
 // This code cannot depend on system headers, hence we choose a data size which will
 // be large enough for all systems we care about.
-// 64 bytes covers this for both mutex and condvar. Using int64_t ensures alignment.
-struct pthread_mutex_t {
+// 64 bytes covers this for both mutex and condvar. The explicit alignment is
+// needed because the 32-bit runtime is compiled for a generic i386 triple, in
+// which uint64_t is only 4-byte aligned, but some platforms' pthread
+// implementations use 64-bit atomics that require 8-byte alignment.
+struct alignas(8) pthread_mutex_t {
     uint64_t _private[8];
 };
 
-struct pthread_cond_t {
+struct alignas(8) pthread_cond_t {
     uint64_t _private[8];
 };
 

@@ -26,13 +26,14 @@ add_halide_test(
 )
 
 tests(
-    GROUPS li2018 autoschedulers_cpu autoschedulers_gpu
+    GROUPS li2018 autoschedulers_cpu autoschedulers_gpu gpu multithreaded target_from_environment
     SOURCES test.cpp
     ARGS $<TARGET_FILE:Halide::Li2018>
+    NO_GPU_BUNDLE
 )
 add_dependencies(li2018_test Halide::Li2018)
 
-if (WITH_PYTHON_BINDINGS)
+if (WITH_PYTHON_BINDINGS OR TARGET Halide::Python)
     if (Halide_TARGET MATCHES "webgpu")
         message(WARNING "li2018_gradient_autoscheduler_test_py is not supported with WebGPU.")
     else ()

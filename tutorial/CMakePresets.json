@@ -1,0 +1,50 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "ci",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-tutorial",
+      "toolchainFile": "$env{VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
+        "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/../cmake/vcpkg-triplets-ci",
+        "VCPKG_USE_LEGACY_APPLOCAL": "ON",
+        "Halide_BUILDING_IN_CI": "ON"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "ci",
+      "configurePreset": "ci",
+      "configuration": "RelWithDebInfo",
+      "displayName": "CI tutorials",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
+      }
+    },
+    {
+      "name": "ci-macos",
+      "inherits": "ci",
+      "displayName": "CI tutorials (macOS)",
+      "filter": {
+        "exclude": {
+          "name": "tutorial_lesson_19"
+        }
+      }
+    }
+  ]
+}

@@ -22,11 +22,11 @@ $(BIN)/%/filter: filter.cpp $(BIN)/%/bilateral_grid.a $(BIN)/%/bilateral_grid_au
 
 $(BIN)/%/out.png: $(BIN)/%/filter
 	@mkdir -p $(@D)
-	$< $(IMAGES)/gray.png $@ 0.1 10
+	$< $(IMAGES)/gray.png $@ 0.1
 
 $(BIN)/%/out.tiff: $(BIN)/%/filter
 	@mkdir -p $(@D)
-	$< $(IMAGES)/gray.png $@ 0.1 10
+	$< $(IMAGES)/gray.png $@ 0.1
 
 clean:
 	rm -rf $(BIN)

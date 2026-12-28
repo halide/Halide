@@ -411,6 +411,9 @@ class ExtractTileOperations : public IRMutator {
             ScopedValue<string> old_amx_name(amx_name, op->name + ".amx.");
             ScopedValue<string> old_tile_name(tile_name, op->name);
             ScopedValue<bool> old_in_alloc(in_allocate, true);
+            // Each allocation has its own shape and sub-tiles.
+            ScopedValue<std::vector<MultiRamp>> old_subtiles(amx_subtiles, {});
+            ScopedValue<int> old_I(found_I, -1), old_J(found_J, -1), old_K(found_K, -1);
             Stmt body = op->body;
 
             pass = 0;
@@ -427,6 +430,15 @@ class ExtractTileOperations : public IRMutator {
                                       MemoryType::Tile, {256}, const_true(), body);
             }
             return body;
+        }
+        return IRMutator::visit(op);
+    }
+
+    Stmt visit(const For *op) override {
+        // A GPU kernel's Tile allocations are its own matrix unit's (e.g.
+        // CUDA's wmma fragments), lowered with the device code, not AMX's.
+        if (is_gpu(op->for_type)) {
+            return op;
         }
         return IRMutator::visit(op);
     }

@@ -3,7 +3,6 @@ include ../support/Makefile.inc
 
 FILTERS ?= conv3x3a16 dilate3x3 median3x3 gaussian5x5 sobel conv3x3a32
 
-ITERATIONS ?= 10
 
 OBJS = $(patsubst %,$(BIN)/\%/%.o, $(FILTERS))
 
@@ -52,7 +51,7 @@ $(BIN)/%/process: process.cpp $(BIN)/%/filters.a process.h
 	$(CXX-$*) $(CXXFLAGS) $(CXXFLAGS-$*) -I $(BIN)/$*  $(DASH_D_DEFINES) -Wall -O0 -g process.cpp $(BIN)/$*/filters.a -o $(@D)/process $(LDFLAGS-$*)
 
 test: $(BIN)/$(HL_TARGET)/process
-	$< -n $(ITERATIONS)
+	$<
 
 clean:
 	rm -rf $(BIN)

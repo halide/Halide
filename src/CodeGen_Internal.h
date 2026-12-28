@@ -29,6 +29,11 @@ class Type;
 class Value;
 template<typename, typename>
 class IRBuilder;
+#if LLVM_VERSION >= 240
+namespace cl {
+class LibraryOptionsContext;
+}  // namespace cl
+#endif
 }  // namespace llvm
 
 namespace Halide {
@@ -98,6 +103,12 @@ Expr lower_round_half_away_from_zero(const Expr &);
 /** Given an llvm::Module, set llvm:TargetOptions information */
 void get_target_options(const llvm::Module &module, llvm::TargetOptions &options);
 
+#if LLVM_VERSION >= 240
+/** Return the process-wide LLVM LibraryOptionsContext populated from
+ * HL_LLVM_ARGS during CodeGen_LLVM::initialize_llvm(). */
+llvm::cl::LibraryOptionsContext &get_llvm_library_options();
+#endif
+
 /** Given two llvm::Modules, clone target options from one to the other */
 void clone_target_options(const llvm::Module &from, llvm::Module &to);
 
@@ -106,6 +117,10 @@ std::unique_ptr<llvm::TargetMachine> make_target_machine(const llvm::Module &mod
 
 /** Set the appropriate llvm Function attributes given the Halide Target. */
 void set_function_attributes_from_halide_target_options(llvm::Function &);
+
+/** Sign non-callee function references with ConstantPtrAuth and attach
+ * "ptrauth" operand bundles to indirect calls when targeting Apple arm64e. */
+void apply_arm64e_pointer_authentication(llvm::Module &module, const Target &target);
 
 /** Save a copy of the llvm IR currently represented by the module as
  * data in the __LLVM,__bitcode section. Emulates clang's

@@ -137,6 +137,17 @@ class MinThreads : public IRVisitor {
         result = result + 1;
     }
 
+    void visit(const IfThenElse *op) override {
+        result = 0;
+        op->then_case.accept(this);
+        int then_result = result;
+        result = 0;
+        if (op->else_case.defined()) {
+            op->else_case.accept(this);
+        }
+        result = std::max(result, then_result);
+    }
+
     void visit(const Block *op) override {
         result = 0;
         op->first.accept(this);

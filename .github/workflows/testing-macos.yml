@@ -1,14 +1,9 @@
 name: macOS
 
 on:
-  # Codecov needs a coverage run on main itself (not just PR branches) to
-  # compute diffs correctly under our squash-and-merge strategy -- otherwise
-  # it has no base-commit report to diff a PR's coverage against. Only the
-  # `coverage` job runs on push; `macos` stays pull_request-only.
-  push:
-    branches: [ main ]
+  workflow_dispatch:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
       - "doc/**"
       - "README.md"
@@ -20,71 +15,211 @@ on:
       - ".lldbinit"
       - ".github/**"
       - "!.github/workflows/testing-macos.yml"
+      - "!.github/scripts/install-ccache-macos.sh"
+      - "!.github/scripts/retry.sh"
       - "packaging/**"
+      - "tools/halidoscope/**"
       - "**/Makefile"
       - "apps/support/Makefile.inc"
       - 'run-clang-tidy.sh'
       - '**.clang-tidy'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Route skipped runs (draft or ci:skip) into a separate group so a
+  # delayed fork-approval draft run can never cancel a ready_for_review run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
+  CCACHE_COMPRESS: "true"
+  CCACHE_COMPRESSLEVEL: "6"
+  CCACHE_MAXSIZE: "1G"
+  # Hash `%compiler% --version` instead of default mtime: halide-llvm's clang
+  # gets a fresh mtime on every `uv sync` (breaking src/runtime .ll hits),
+  # while macOS `/usr/bin/c++` is a static xcrun shim whose mtime/content does
+  # not reflect Xcode upgrades.
+  CCACHE_COMPILERCHECK: "%compiler% --version"
+
 jobs:
-  coverage:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: arm-64 / coverage
+  macos-arm-64:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: arm-64 / ci-llvm-main
     runs-on: macos-26
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install coverage dependencies
-        run: brew install llvm@22 lld@22 emscripten flatbuffers wabt
-
-      - name: Run coverage suite
-        run: tools/run-coverage.sh
-
-      - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
-        with:
-          files: build/macOS-coverage/coverage.info
-          fail_ci_if_error: true
-          token: ${{ secrets.CODECOV_TOKEN }}
-
-  macos:
-    if: "github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: ${{ matrix.arch }} / ${{ matrix.uv_group }}
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS is only tested against LLVM main (matches Buildbot's own
-        # choice -- macOS never gets the multi-LLVM matrix that Linux/Windows
-        # do, since that's a 3x cost multiplier on the most expensive
-        # runner tier).
-        uv_group: [ "ci-llvm-main" ]
-        runner: [ "macos-26", "macos-26-intel" ]
-        include:
-          - runner: macos-26
-            arch: arm-64
-            python: cpython-3.12-macos-aarch64-none
-          - runner: macos-26-intel
-            arch: x86-64
-            # uv doesn't provide macos-x86_64 builds; use a preinstalled one.
-            python: "3.12"
+    timeout-minutes: 240
 
     steps:
       - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
-      - name: Install wasm toolchain
-        if: matrix.arch == 'arm-64'
-        run: brew install emscripten
+      - name: Set up ccache
+        run: |
+          .github/scripts/install-ccache-macos.sh "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p "${HOME}/.cache/ccache"
+          echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2-macos-arm-64-${{ github.sha }}
+          restore-keys: |
+            ccache-v2-macos-arm-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python 'cpython-3.12-macos-aarch64-none' --group 'ci-llvm-main' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM paths
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-macos-arm-64-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          restore-keys: |
+            vcpkg-archives-v2-macos-arm-64-
+
+      - name: Configure CMake
+        run: >-
+          cmake --preset ci-macos-arm-64
+          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
+          -DHalide_CCACHE_BUILD=ON
+
+      - name: Initial build
+        run: |
+          cmake --build build --target install
+          ccache --show-stats
+
+      # --- host: internal, correctness, generator, error, warning,
+      # tutorial, python, autoschedulers_cpu ---
+
+      - name: Test (host)
+        run: |
+          cmake -S . -B build -DHalide_TARGET=host
+          cmake --build build --target install
+          ctest --preset ci-host-macos -j "$(sysctl -n hw.logicalcpu)"
+          ctest --preset ci-host-serial
+
+      # Intentionally run the full fuzz suite (including front-end fuzzers)
+      # across all primary 64-bit platforms for extra PR fuzzing budget until
+      # OSS-Fuzz integration is revived.
+      - name: Test (fuzz)
+        run: ctest --preset ci-fuzz -j "$(sysctl -n hw.logicalcpu)"
+
+      - name: Configure apps (host)
+        run: >-
+          cmake -S apps --preset ci-host-macos
+          -DENABLE_APPS_HANNK=ON
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build apps (host)
+        run: cmake --build apps-build
+
+      - name: Test apps (host)
+        working-directory: apps
+        run: ctest --preset ci-host-macos
+
+      - name: Test iOS runtime symbol loaders
+        run: >-
+          python3 test/integration/ios_runtime_symbols/run.py
+          --halide-root "${{ github.workspace }}/install"
+          --build-dir "${{ github.workspace }}/build-ios-runtime-symbols"
+
+      - name: Configure HelloiOS
+        run: ./setup.sh
+        working-directory: apps/HelloiOS
+        env:
+          Halide_ROOT: ${{ github.workspace }}/install
+
+      - name: Build HelloiOS (iOS Simulator)
+        run: >-
+          xcodebuild -workspace HelloiOS.xcworkspace
+          -scheme HelloiOS
+          -configuration Debug
+          -destination 'generic/platform=iOS Simulator'
+          build
+        working-directory: apps/HelloiOS
+
+      - name: Build HelloiOS (iOS device, arm64 + arm64e)
+        run: |
+          xcodebuild -workspace HelloiOS.xcworkspace \
+            -scheme HelloiOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build-device \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+          archs="$(lipo -archs build-device/Build/Products/Release-iphoneos/HelloiOS.app/HelloiOS)"
+          echo "HelloiOS.app architectures: ${archs}"
+          [[ " ${archs} " == *" arm64 "* && " ${archs} " == *" arm64e "* ]]
+        working-directory: apps/HelloiOS
+
+      - name: Build multi-arch AOT (arm64 + arm64e)
+        run: |
+          cmake -G Ninja -S test/integration/xc -B build-xc-arm64e \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install" \
+            -DCMAKE_DISABLE_FIND_PACKAGE_PNG=TRUE \
+            -DCMAKE_DISABLE_FIND_PACKAGE_JPEG=TRUE \
+            '-DCMAKE_OSX_ARCHITECTURES=arm64;arm64e'
+          cmake --build build-xc-arm64e
+          archs="$(lipo -archs build-xc-arm64e/run_add)"
+          echo "run_add architectures: ${archs}"
+          [[ " ${archs} " == *" arm64 "* && " ${archs} " == *" arm64e "* ]]
+          arch -arm64 build-xc-arm64e/run_add '--output_extents=[10,10]' --benchmarks=all
+
+      # --- host-metal: real GPU testing on hosted Apple Silicon runners. ---
+
+      - name: Test (host-metal)
+        run: |
+          cmake -S . -B build -DHalide_TARGET=host-metal
+          cmake --build build --target install
+          ctest --preset ci-gpu -j "$(sysctl -n hw.logicalcpu)"
+          ctest --preset ci-gpu-serial
+
+      - name: Configure apps (host-metal)
+        run: >-
+          cmake -S apps --preset ci-gpu-macos
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build apps (host-metal)
+        run: cmake --build apps-build-metal
+
+      - name: Test apps (host-metal)
+        working-directory: apps
+        run: ctest --preset ci-gpu-macos
+
+  build-macos-x86-64:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: build x86-64 / ci-llvm-main
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       # AppleClang on Intel unconditionally injects /usr/local/include and
       # /usr/local/lib into every compile/link, below CMake's control.
@@ -94,160 +229,349 @@ jobs:
       # "Wrong JPEG library version: library is 62, caller expects 80" at
       # runtime. Remove it so vcpkg's copy is the only one AppleClang can see.
       - name: Remove Homebrew libjpeg-turbo
-        if: matrix.arch == 'x86-64'
         run: |
           brew uninstall --ignore-dependencies --force jpeg-turbo || true
           brew uninstall --ignore-dependencies --force jpeg || true
 
+      - name: Set up ccache
+        run: |
+          .github/scripts/install-ccache-macos.sh "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p "${HOME}/.cache/ccache"
+          echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2-macos-x86-64-${{ github.sha }}
+          restore-keys: |
+            ccache-v2-macos-x86-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
+
       - name: Sync CI environment
         run: |
-          uv sync --frozen --python '${{ matrix.python }}' --group '${{ matrix.uv_group }}' --no-install-workspace
+          # uv doesn't provide macos-x86_64 builds; use a preinstalled one.
+          .github/scripts/retry.sh uv sync --frozen --python '3.12' --group 'ci-llvm-main' --no-install-workspace
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
       - name: Configure LLVM paths
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+
       - name: Configure CMake
-        run: >-
-          cmake --preset ci-macos-${{ matrix.arch }}
-          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
+        run: cmake --preset ci-macos-x86-64-install -DHalide_CCACHE_BUILD=ON
 
-      - name: Initial build
-        run: cmake --build build --target install
+      - name: Build and install Halide
+        run: |
+          cmake --build build --target install
+          ccache --show-stats
 
-      # --- host: internal, correctness, generator, error, warning,
-      # tutorial, python, autoschedulers_cpu ---
+      - name: Package Halide install
+        run: tar -czf halide-install.tar.gz -C install .
+
+      - name: Upload Halide install
+        uses: actions/upload-artifact@v7
+        with:
+          name: halide-macos-x86-64-ci-llvm-main
+          path: halide-install.tar.gz
+          retention-days: 3
+          compression-level: 0
+
+  macos-x86-64-tests:
+    needs: build-macos-x86-64
+    name: x86-64 tests / ci-llvm-main
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+
+      - name: Remove Homebrew libjpeg-turbo
+        run: |
+          brew uninstall --ignore-dependencies --force jpeg-turbo || true
+          brew uninstall --ignore-dependencies --force jpeg || true
+
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-macos-x86-64-ci-llvm-main
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar -xzf halide-install.tar.gz -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.gz
+
+      - name: Set up ccache
+        run: |
+          .github/scripts/install-ccache-macos.sh "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p "${HOME}/.cache/ccache"
+          echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2-macos-x86-64-${{ github.sha }}
+          restore-keys: |
+            ccache-v2-macos-x86-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python '3.12' --group 'ci-base' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+
+      - name: Configure and build tests (host)
+        run: |
+          cmake -S test --preset ci-host \
+            -DHalide_CCACHE_BUILD=ON \
+            "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${GITHUB_WORKSPACE}/cmake/toolchain.ci-macos-x86-64.cmake"
+          cmake --build build-test
+          ccache --show-stats
 
       - name: Test (host)
+        working-directory: test
         run: |
-          cmake -S . -B build -DHalide_TARGET=host
-          cmake --build build --target install
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -LE "performance|autoschedulers|fuzz" -j "$(sysctl -n hw.logicalcpu)" \
-            -E tutorial_lesson_19
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "performance|autoschedulers" --repeat until-pass:5
+          ctest --preset ci-host -j "$(sysctl -n hw.logicalcpu)"
+          ctest --preset ci-host-serial
+          ctest --preset ci-host-autoschedulers-cuda-cpu -j "$(sysctl -n hw.logicalcpu)"
 
-      - name: Configure apps (host)
-        run: >-
-          cmake -S apps -B apps-build
-          -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
-          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DHalide_TARGET=host
-          -DENABLE_APPS_HANNK=${{ matrix.arch == 'arm-64' && 'ON' || 'OFF' }}
-
-      - name: Build apps (host)
-        run: cmake --build apps-build
-
-      - name: Test apps (host)
-        run: >-
-          ctest --test-dir apps-build --build-config RelWithDebInfo
-          --output-on-failure -LE slow_tests --timeout 3600
-
-      - name: Configure HelloiOS
-        if: matrix.arch == 'arm-64'
-        run: ./setup.sh
-        working-directory: apps/HelloiOS
-        env:
-          Halide_ROOT: ${{ github.workspace }}/install
-
-      - name: Build HelloiOS
-        if: matrix.arch == 'arm-64'
-        run: >-
-          xcodebuild -workspace HelloiOS.xcworkspace
-          -scheme HelloiOS
-          -configuration Debug
-          -destination 'generic/platform=iOS Simulator'
-          build
-        working-directory: apps/HelloiOS
+      # Intentionally run the full fuzz suite (including front-end fuzzers)
+      # across all primary 64-bit platforms for extra PR fuzzing budget until
+      # OSS-Fuzz integration is revived.
+      - name: Test (fuzz)
+        working-directory: test
+        run: ctest --preset ci-fuzz -j "$(sysctl -n hw.logicalcpu)"
 
       # --- x86-64-macos correctness. No no-SSE4.1 variant: no real Intel Mac
       # lacks SSE4.1, and that hypothetical baseline is already exercised by
       # Linux/Windows CI, where it's an actually reachable target. ---
 
       - name: Test (x86-64-macos, SSE4.1)
-        if: matrix.arch == 'x86-64'
         run: |
-          cmake -S . -B build -DHalide_TARGET=x86-64-macos-sse41
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L correctness -j "$(sysctl -n hw.logicalcpu)"
+          cmake -S test -B build-test -DHalide_TARGET=x86-64-macos-sse41
+          cmake --build build-test --target build_correctness
+          (cd test && ctest --preset ci-secondary-target -j "$(sysctl -n hw.logicalcpu)")
 
-      # --- host-metal: real GPU testing on hosted Apple Silicon runners.
-      # arm-64 only -- GitHub's Intel macOS runners have a GPU too weak to
-      # sustain this workload; once it hangs once, the driver cascades into
-      # rejecting further submissions for the rest of the job, so reduced
-      # concurrency and retries don't help. ---
+  macos-x86-64-apps:
+    needs: build-macos-x86-64
+    name: x86-64 apps & python / ci-llvm-main
+    runs-on: macos-26-intel
+    timeout-minutes: 180
 
-      - name: Test (host-metal)
-        if: matrix.arch == 'arm-64'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+
+      - name: Remove Homebrew libjpeg-turbo
         run: |
-          cmake -S . -B build -DHalide_TARGET=host-metal
-          cmake --build build --target install
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "correctness|generator" -R "gpu|metal" -j "$(sysctl -n hw.logicalcpu)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "performance|autoschedulers_gpu" -R "gpu|metal" --repeat until-pass:5
+          brew uninstall --ignore-dependencies --force jpeg-turbo || true
+          brew uninstall --ignore-dependencies --force jpeg || true
 
-      - name: Configure apps (host-metal)
-        if: matrix.arch == 'arm-64'
+      - name: Download Halide install
+        uses: actions/download-artifact@v8
+        with:
+          name: halide-macos-x86-64-ci-llvm-main
+
+      - name: Extract Halide install
+        run: |
+          mkdir -p "${GITHUB_WORKSPACE}/install"
+          tar -xzf halide-install.tar.gz -C "${GITHUB_WORKSPACE}/install"
+          rm -f halide-install.tar.gz
+
+      - name: Set up ccache
+        run: |
+          .github/scripts/install-ccache-macos.sh "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p "${HOME}/.cache/ccache"
+          echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2-macos-x86-64-${{ github.sha }}
+          restore-keys: |
+            ccache-v2-macos-x86-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python '3.12' --group 'ci-base' --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-macos-x86-64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          restore-keys: |
+            vcpkg-archives-v2-macos-x86-64-apps-
+            vcpkg-archives-v2-macos-x86-64-
+
+      - name: Build and test Python bindings
+        run: |
+          cmake -S python_bindings --preset ci \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-python
+          (cd python_bindings && ctest --preset ci -j "$(sysctl -n hw.logicalcpu)")
+
+      - name: Build and test tutorials
+        run: |
+          cmake -S tutorial --preset ci \
+            -DHalide_CCACHE_BUILD=ON \
+            "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${GITHUB_WORKSPACE}/cmake/toolchain.ci-macos-x86-64.cmake"
+          cmake --build build-tutorial
+          (cd tutorial && ctest --preset ci-macos -j "$(sysctl -n hw.logicalcpu)")
+
+      - name: Configure apps (host)
         run: >-
-          cmake -S apps -B apps-build
-          -G Ninja
-          -DCMAKE_BUILD_TYPE=RelWithDebInfo
-          -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
-          -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DHalide_TARGET=host-metal
-          -DENABLE_APPS_HANNK=ON
+          cmake -S apps --preset ci-host-macos
+          -DENABLE_APPS_HANNK=OFF
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
-      - name: Build apps (host-metal)
-        if: matrix.arch == 'arm-64'
-        run: cmake --build apps-build
+      - name: Build apps (host)
+        run: |
+          cmake --build apps-build
+          ccache --show-stats
 
-      - name: Test apps (host-metal)
-        if: matrix.arch == 'arm-64'
+      - name: Test apps (host)
+        working-directory: apps
+        run: ctest --preset ci-host-macos
+
+  webgpu:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: arm-64 / host-webgpu
+    runs-on: macos-26
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
+
+      - name: Set up ccache
+        run: |
+          .github/scripts/install-ccache-macos.sh "${HOME}/.local/bin"
+          echo "${HOME}/.local/bin" >> "$GITHUB_PATH"
+          mkdir -p "${HOME}/.cache/ccache"
+          echo "CCACHE_DIR=${HOME}/.cache/ccache" >> "$GITHUB_ENV"
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-v2-macos-arm-64-${{ github.sha }}
+          restore-keys: |
+            ccache-v2-macos-arm-64-
+
+      - name: Zero ccache stats
+        run: ccache --zero-stats
+
+      - name: Sync CI environment
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python 'cpython-3.12-macos-aarch64-none' --group ci-llvm-main --no-install-workspace
+          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure LLVM paths
+        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
+
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-macos-arm64-webgpu-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-triplets-ci/**', 'cmake/vcpkg-ports/**') }}
+
+      - name: Check vendored WebGPU header matches the Dawn pin
+        run: python3 tools/mini-webgpu-tool.py check
+
+      # Advisory signal, never a gate: says when this runner's own vcpkg snapshot
+      # offers a newer Dawn than our pin (so the pin can move), or when the pin is
+      # newer than the snapshot (which is what would break resolution here). The
+      # correctness gate is the check step below, after Configure.
+      - name: Report whether the Dawn pin can be updated
+        continue-on-error: true
+        run: |
+          out="${RUNNER_TEMP:-/tmp}/dawn-pinstatus.txt"
+          python3 tools/mini-webgpu-tool.py pinstatus --remote | tee "$out"
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo '### Dawn pin availability'
+              echo
+              echo '```text'
+              cat "$out"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Configure CMake
         run: >-
-          ctest --test-dir apps-build --build-config RelWithDebInfo
-          --output-on-failure -LE slow_tests --timeout 3600
+          cmake --preset ci-macos-arm-64-webgpu
+          -DHalide_TARGET=host-webgpu
+          -DHalide_CCACHE_BUILD=ON
 
-      # --- wasm (wabt JIT), Apple Silicon only ---
-
-      - name: Test (wasm_simd128, wabt JIT)
-        if: matrix.arch == 'arm-64'
+      # The pre-Configure check above can only compare the version marker; the
+      # struct/enum/entry-point comparison needs the vcpkg-installed Dawn header,
+      # which only exists after Configure. That comparison is the one that catches
+      # the dangerous drift (Dawn inserting fields mid-descriptor), so run it here
+      # too and don't let it pass on an absent build tree.
+      - name: Check vendored WebGPU header against the configured Dawn
         run: |
-          cmake -S . -B build -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(sysctl -n hw.logicalcpu)"
+          set -o pipefail
+          python3 tools/mini-webgpu-tool.py check build | tee /tmp/mini-webgpu-check.log
+          if grep -q 'no Dawn-generated webgpu.h' /tmp/mini-webgpu-check.log; then
+            echo "FAIL: struct/enum/symbol comparison did not run (no build tree?)"
+            exit 1
+          fi
+          grep -q '^PASS$' /tmp/mini-webgpu-check.log
 
-      - name: Test (wasm_mvponly, wabt JIT)
-        if: matrix.arch == 'arm-64'
+      - name: Test the vendored WebGPU header guard
+        run: python3 tools/mini-webgpu-tool.py selftest
+
+      - name: Build GPU tests
         run: |
-          cmake -S . -B build -DHalide_TARGET=wasm-32-wasmrt-wasm_mvponly
-          cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure \
-            -L "internal|correctness|generator|error|warning" -j "$(sysctl -n hw.logicalcpu)"
+          cmake --build build --target build_gpu
+          ccache --show-stats
 
-      - name: Build (wasm_simd128 + wasm_threads, generator only)
-        if: matrix.arch == 'arm-64'
-        run: |
-          cmake -S . -B build -DHalide_TARGET=wasm-32-wasmrt-wasm_simd128-wasm_threads
-          cmake --build build --target build_generator
-
-      # HelloWasm is a super-build (not add_subdirectory()'d from apps/), so
-      # it needs its own configure/build/test rather than riding along with
-      # the "Configure/Build/Test apps" steps above.
-      - name: Configure HelloWasm
-        if: matrix.arch == 'arm-64'
-        run: cmake -S . -B build -DCMAKE_PREFIX_PATH="${{ github.workspace }}/install"
-        working-directory: apps/HelloWasm
-
-      - name: Build and test HelloWasm
-        if: matrix.arch == 'arm-64'
-        run: |
-          cmake --build build
-          ctest --test-dir build --output-on-failure
-        working-directory: apps/HelloWasm
+      - name: Test (host-webgpu)
+        run: ctest --preset ci-gpu -j "$(sysctl -n hw.ncpu)"
+        env:
+          # CMake's find_package resolves Dawn fine at configure/build time, but the
+          # JIT's runtime dlopen (JITModule.cpp's load_webgpu) is a separate lookup
+          # that needs to be told explicitly where the vcpkg-installed dylib lives.
+          HL_WEBGPU_NATIVE_LIB: ${{ github.workspace }}/build/vcpkg_installed/arm64-osx-halide/lib/libwebgpu_dawn.dylib

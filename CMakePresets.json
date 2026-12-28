@@ -24,13 +24,65 @@
         "CMAKE_COMPILE_WARNING_AS_ERROR": "ON",
         "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.${presetName}.cmake",
         "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/cmake/vcpkg-triplets-ci",
         "VCPKG_USE_LEGACY_APPLOCAL": "ON",
         "Halide_BUILDING_IN_CI": "ON"
       }
     },
     {
+      "name": "ci-install-only",
+      "hidden": true,
+      "installDir": "${sourceDir}/install",
+      "cacheVariables": {
+        "WITH_TESTS": "OFF",
+        "WITH_TUTORIALS": "OFF",
+        "WITH_UTILS": "OFF"
+      }
+    },
+    {
       "name": "ci-linux-x86-64",
-      "inherits": "ci"
+      "inherits": "ci",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-linux-x86-64.cmake"
+      }
+    },
+    {
+      "name": "ci-linux-x86-64-install",
+      "inherits": [
+        "ci-install-only",
+        "ci-linux-x86-64"
+      ]
+    },
+    {
+      "name": "ci-linux-x86-64-wasm-v8",
+      "inherits": "ci-linux-x86-64",
+      "cacheVariables": {
+        "Halide_WASM_BACKEND": "V8",
+        "V8_ROOT": "$env{V8_ROOT}",
+        "Halide_TARGET": "wasm-32-wasmrt-wasm_simd128",
+        "WITH_PYTHON_BINDINGS": "OFF",
+        "WITH_TUTORIALS": "OFF",
+        "WITH_UTILS": "OFF",
+        "WITH_TEST_AUTO_SCHEDULE": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
+    },
+    {
+      "name": "ci-linux-x86-64-serialization",
+      "inherits": "ci-linux-x86-64",
+      "cacheVariables": {
+        "WITH_SERIALIZATION_JIT_ROUNDTRIP_TESTING": "ON",
+        "Halide_TARGET": "host",
+        "WITH_UTILS": "OFF",
+        "WITH_TEST_GENERATOR": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_WARNING": "OFF",
+        "WITH_TEST_RUNTIME": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
     },
     {
       "name": "ci-linux-x86-32",
@@ -47,30 +99,72 @@
       }
     },
     {
-      "name": "ci-linux-arm-32",
+      "name": "ci-macos-arm-64",
       "inherits": "ci",
       "cacheVariables": {
-        "WITH_PYTHON_BINDINGS": "NO"
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-macos-arm-64.cmake"
       }
     },
     {
-      "name": "ci-macos-arm-64",
-      "inherits": "ci"
+      "name": "ci-macos-arm-64-webgpu",
+      "inherits": "ci-macos-arm-64",
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "arm64-osx-halide",
+        "VCPKG_MANIFEST_FEATURES": "developer;webgpu-native",
+        "WITH_PYTHON_BINDINGS": "OFF",
+        "WITH_TUTORIALS": "OFF",
+        "WITH_UTILS": "OFF",
+        "WITH_TEST_AUTO_SCHEDULE": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_GENERATOR": "OFF",
+        "WITH_TEST_WARNING": "OFF",
+        "WITH_TEST_RUNTIME": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
     },
     {
       "name": "ci-macos-x86-64",
-      "inherits": "ci"
+      "inherits": "ci",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-macos-x86-64.cmake"
+      }
+    },
+    {
+      "name": "ci-macos-x86-64-install",
+      "inherits": [
+        "ci-install-only",
+        "ci-macos-x86-64"
+      ]
     },
     {
       "name": "ci-windows-x86-64",
-      "inherits": "ci"
+      "inherits": "ci",
+      "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-windows-x86-64.cmake"
+      }
+    },
+    {
+      "name": "ci-windows-x86-64-install",
+      "inherits": [
+        "ci-install-only",
+        "ci-windows-x86-64"
+      ]
     },
     {
       "name": "ci-windows-x86-32",
       "inherits": "ci",
       "cacheVariables": {
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchain.ci-windows-x86-32.cmake",
         "WITH_PYTHON_BINDINGS": "NO"
       }
+    },
+    {
+      "name": "ci-windows-x86-32-install",
+      "inherits": [
+        "ci-install-only",
+        "ci-windows-x86-32"
+      ]
     },
     {
       "name": "vcpkg",
@@ -331,6 +425,174 @@
     }
   ],
   "testPresets": [
+    {
+      "name": "ci-test-base",
+      "hidden": true,
+      "configuration": "RelWithDebInfo",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 1200
+      }
+    },
+    {
+      "name": "ci-host",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64",
+      "displayName": "CI host tests",
+      "description": "Run host CPU tests excluding performance, autoschedulers, and fuzz suites",
+      "filter": {
+        "exclude": {
+          "label": "performance|autoschedulers|fuzz"
+        }
+      }
+    },
+    {
+      "name": "ci-host-macos",
+      "inherits": "ci-host",
+      "configurePreset": "ci-macos-arm-64",
+      "displayName": "CI host tests (macOS)",
+      "description": "Run host CPU tests on macOS (excluding tutorial_lesson_19 which unconditionally targets Metal)",
+      "filter": {
+        "exclude": {
+          "label": "performance|autoschedulers|fuzz",
+          "name": "tutorial_lesson_19"
+        }
+      }
+    },
+    {
+      "name": "ci-host-serial",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64",
+      "displayName": "CI performance and autoscheduler tests",
+      "description": "Run performance and autoscheduler tests serially with up to 5 attempts",
+      "filter": {
+        "include": {
+          "label": "performance|autoschedulers"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 1200,
+        "repeat": {
+          "mode": "until-pass",
+          "count": 5
+        }
+      }
+    },
+    {
+      "name": "ci-fuzz",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64",
+      "displayName": "CI fuzz tests",
+      "description": "Run the fuzz test suite",
+      "filter": {
+        "include": {
+          "label": "^fuzz$"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
+      }
+    },
+    {
+      "name": "ci-secondary-target",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64",
+      "displayName": "CI secondary ISA target tests",
+      "description": "Run target-dependent correctness tests for secondary ISA variants (e.g. NEON, SSE4.1, no extensions)",
+      "filter": {
+        "include": {
+          "name": "^correctness_",
+          "label": "^target_from_environment$"
+        },
+        "exclude": {
+          "label": "^correctness_multi_gpu$"
+        }
+      }
+    },
+    {
+      "name": "ci-gpu",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-macos-arm-64",
+      "displayName": "CI GPU tests",
+      "description": "Run all non-serial GPU tests labeled gpu",
+      "filter": {
+        "include": {
+          "label": "^gpu$"
+        },
+        "exclude": {
+          "label": "performance|autoschedulers"
+        }
+      }
+    },
+    {
+      "name": "ci-gpu-serial",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-macos-arm-64",
+      "displayName": "CI GPU performance and autoscheduler tests",
+      "description": "Run GPU performance and autoscheduler tests serially with up to 5 attempts",
+      "filter": {
+        "include": {
+          "label": "^gpu$"
+        },
+        "exclude": {
+          "label": "correctness|generator|warning|tutorial|fuzz|runtime|cmake|python"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 1200,
+        "repeat": {
+          "mode": "until-pass",
+          "count": 5
+        }
+      }
+    },
+    {
+      "name": "ci-wasm-v8",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64-wasm-v8",
+      "displayName": "CI Wasm (V8) tests",
+      "filter": {
+        "include": {
+          "label": "internal|correctness|generator|error|warning"
+        }
+      }
+    },
+    {
+      "name": "ci-serialization",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64-serialization",
+      "displayName": "CI serialization tests",
+      "filter": {
+        "include": {
+          "label": "correctness|error|python|tutorial"
+        }
+      }
+    },
+    {
+      "name": "ci-serialization-autoschedulers",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-linux-x86-64-serialization",
+      "displayName": "CI serialization autoscheduler tests",
+      "filter": {
+        "include": {
+          "label": "autoschedulers_cpu"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 1200,
+        "repeat": {
+          "mode": "until-pass",
+          "count": 5
+        }
+      }
+    },
     {
       "name": "valgrind",
       "configurePreset": "valgrind",

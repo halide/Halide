@@ -148,6 +148,14 @@ int RegionAllocator::initialize(void *user_context, BlockResource *mb, const Mem
     block_request.dedicated = block->memory.dedicated;
     block->allocator = this;
     block->regions = create_block_region(user_context, block_request);
+    if (block->regions != nullptr) {
+        // conform() only ever rounds a request up, and the block size is not
+        // required to satisfy the region constraints, so conforming the whole
+        // block can describe more memory than the block owns. Every other
+        // region is derived from this one by splitting or coalescing, so it
+        // has to span exactly the block.
+        block->regions->memory.allocation.size = block->memory.size;
+    }
     return 0;
 }
 

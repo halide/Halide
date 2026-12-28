@@ -45,14 +45,7 @@ target_link_libraries(gaussian_blur PRIVATE Halide::ImageIO ${VARIANTS})
 target_include_directories(gaussian_blur PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/gray.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME gaussian_blur_filter COMMAND gaussian_blur ${IMAGE} 10)
-    set_tests_properties(
-        gaussian_blur_filter
-        PROPERTIES
-        LABELS gaussian_blur
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME gaussian_blur_filter
+    COMMAND gaussian_blur "${CMAKE_CURRENT_SOURCE_DIR}/../images/gray.png" 10
+)

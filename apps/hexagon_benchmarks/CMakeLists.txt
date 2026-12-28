@@ -38,11 +38,4 @@ if (Halide_TARGET MATCHES "hvx")
 endif ()
 
 # Test that the app actually works!
-add_test(NAME hexagon_benchmarks COMMAND hexagon_benchmarks -n 1)
-set_tests_properties(
-    hexagon_benchmarks
-    PROPERTIES
-    LABELS hexagon_benchmarks
-    PASS_REGULAR_EXPRESSION "Success!"
-    SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-)
+add_test(NAME hexagon_benchmarks COMMAND hexagon_benchmarks)

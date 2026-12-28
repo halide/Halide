@@ -1,3 +1,11 @@
+cmake_minimum_required(VERSION 3.28)
+project(Halide_hexagon_remote LANGUAGES C CXX)
+
+if (PROJECT_IS_TOP_LEVEL)
+    cmake_path(SET _Halide_cmake_dir NORMALIZE "${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake")
+    list(PREPEND CMAKE_MODULE_PATH "${_Halide_cmake_dir}")
+endif ()
+
 include(ExternalProject)
 include(GNUInstallDirs)
 
@@ -49,10 +57,15 @@ endif ()
 # install(DIRECTORY) rule near the end of this file.
 set(HEXAGON_REMOTE_STAGE "${CMAKE_CURRENT_BINARY_DIR}/stage")
 
+set(qurt_cache_args ${common_cache_args})
+if (DEFINED DSP_VERSION)
+    list(APPEND qurt_cache_args "-DDSP_VERSION:STRING=${DSP_VERSION}")
+endif ()
+
 ExternalProject_Add(
     hexagon_remote-qurt
     SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/qurt"
-    CMAKE_CACHE_ARGS "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${HEXAGON_TOOLCHAIN}" ${common_cache_args}
+    CMAKE_CACHE_ARGS "-DCMAKE_TOOLCHAIN_FILE:FILEPATH=${HEXAGON_TOOLCHAIN}" ${qurt_cache_args}
     PREFIX hexagon
     INSTALL_DIR "${HEXAGON_REMOTE_STAGE}"
     DEPENDS halide_hexagon_remote_idl

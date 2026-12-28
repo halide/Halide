@@ -18,6 +18,11 @@ def test_type_struct_basics():
     assert block_a.is_struct()
     assert block_b.is_struct()
     assert block_a.bytes() == 4 + 8
+    assert block_a.alignment() == 4
+    assert block_a.struct_type.alignment() == 4
+    assert hl.Int(32).alignment() == 4
+    assert hl.Int(32, 8).alignment() == 4
+    assert hl.UInt(8).alignment() == 1
     assert block_a.code() == hl.TypeCode.Struct
     assert not block_a.is_uint()
     assert block_a.lanes() == 1

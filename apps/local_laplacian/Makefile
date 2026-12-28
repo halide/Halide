@@ -23,11 +23,11 @@ $(BIN)/%/process: process.cpp $(BIN)/%/local_laplacian.a $(BIN)/%/local_laplacia
 
 $(BIN)/%/out.png: $(BIN)/%/process
 	@mkdir -p $(@D)
-	$< $(IMAGES)/rgb.png 8 1 1 10 $@
+	$< $(IMAGES)/rgb.png 8 1 1 $@
 
 $(BIN)/%/out.tiff: $(BIN)/%/process
 	@mkdir -p $(@D)
-	$< $(IMAGES)/rgb.png 8 1 1 10 $@
+	$< $(IMAGES)/rgb.png 8 1 1 $@
 
 clean:
 	rm -rf $(BIN)

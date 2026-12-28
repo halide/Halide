@@ -1,4 +1,6 @@
 #include "HalideRuntime.h"
+#include "runtime_atomics.h"
+#include "runtime_internal.h"
 
 struct mach_timebase_info {
     uint32_t numer;  // codespell:ignore numer
@@ -13,9 +15,13 @@ typedef int kern_return_t;
 namespace Halide {
 namespace Runtime {
 namespace Internal {
-WEAK bool halide_reference_clock_inited = false;
-WEAK uint64_t halide_reference_clock = 0;
-WEAK mach_timebase_info_data_t halide_timebase_info;
+// Lazily initialized mach_timebase_info fields. Both are constant for the
+// lifetime of the process; denom is published with release/acquire ordering
+// after the numerator so halide_current_time_ns() is lock-free and race-free
+// on both 32-bit and 64-bit Darwin targets without requiring
+// halide_start_clock().
+WEAK uint32_t halide_timebase_numer = 0;  // codespell:ignore numer
+WEAK uint32_t halide_timebase_denom = 0;
 }  // namespace Internal
 }  // namespace Runtime
 }  // namespace Halide
@@ -25,23 +31,37 @@ extern "C" {
 extern uint64_t mach_absolute_time(void);
 extern kern_return_t mach_timebase_info(mach_timebase_info_t info);
 
-WEAK int halide_start_clock(void *user_context) {
-    // Guard against multiple calls
-    if (!halide_reference_clock_inited) {
-        mach_timebase_info(&halide_timebase_info);
-        halide_reference_clock = mach_absolute_time();
-        halide_reference_clock_inited = true;
+namespace {
+ALWAYS_INLINE void get_timebase(uint32_t &numer, uint32_t &denom) {  // codespell:ignore numer
+    using namespace Halide::Runtime::Internal;
+    Synchronization::atomic_load_acquire(&halide_timebase_denom, &denom);
+    if (denom == 0) {
+        mach_timebase_info_data_t info;
+        mach_timebase_info(&info);
+        Synchronization::atomic_store_relaxed(&halide_timebase_numer, &info.numer);  // codespell:ignore numer
+        Synchronization::atomic_store_release(&halide_timebase_denom, &info.denom);
+        numer = info.numer;  // codespell:ignore numer
+        denom = info.denom;
+        return;
     }
+    Synchronization::atomic_load_relaxed(&halide_timebase_numer, &numer);  // codespell:ignore numer
+}
+}  // namespace
 
+WEAK int halide_start_clock(void *user_context) {
+    uint32_t numer, denom;       // codespell:ignore numer
+    get_timebase(numer, denom);  // codespell:ignore numer
     return 0;
 }
 
 WEAK int64_t halide_current_time_ns(void *user_context) {
-    // It is an error to call halide_current_time_ns() if halide_start_clock() has never been called
-    halide_debug_assert(user_context, halide_reference_clock_inited);
-
+    uint32_t numer, denom;       // codespell:ignore numer
+    get_timebase(numer, denom);  // codespell:ignore numer
     uint64_t now = mach_absolute_time();
-    return (now - halide_reference_clock) * halide_timebase_info.numer / halide_timebase_info.denom;  // codespell:ignore numer
+    if (numer == denom) {  // codespell:ignore numer
+        return (int64_t)now;
+    }
+    return (int64_t)((now / denom) * numer + ((now % denom) * numer) / denom);  // codespell:ignore numer
 }
 
 extern int usleep(int);

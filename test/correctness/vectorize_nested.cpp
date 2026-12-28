@@ -229,7 +229,8 @@ int vectorize_inner_of_scalarization() {
         .vectorize(x)
         .vectorize(y);
 
-    // We are looking for a specific loop, which shouldn't have been scalarized.
+    // The guard on y is around the serial loop over xo, which is around the
+    // vectorized loop over x. Neither x nor y should be scalarized.
     class CheckForScalarizedLoop : public Internal::IRMutator {
         using IRMutator::visit;
 
@@ -257,7 +258,8 @@ int vectorize_inner_of_scalarization() {
     bool is_x_loop_found = false;
     bool is_y_loop_found = false;
 
-    out.add_custom_lowering_pass(new CheckForScalarizedLoop(&is_x_loop_found, &is_y_loop_found));
+    CheckForScalarizedLoop checker(&is_x_loop_found, &is_y_loop_found);
+    out.add_custom_lowering_pass(&checker, nullptr);
 
     out.compile_jit();
 
@@ -267,10 +269,144 @@ int vectorize_inner_of_scalarization() {
         return 1;
     }
 
-    if (!is_y_loop_found) {
-        std::cerr << "Expected to find scalarized loop for " << y << "\n";
+    if (is_y_loop_found) {
+        std::cerr << "Found scalarized loop for " << y << "\n";
 
         return 1;
+    }
+
+    Buffer<uint8_t> input(32, 29);
+    input.for_each_element([&](int x, int y) {
+        input(x, y) = (uint8_t)(x * 3 + y * 5);
+    });
+    in.set(input);
+    Buffer<uint8_t> result = out.realize({32, 29});
+    auto cmp_func = [](int x, int y) {
+        return (uint8_t)(x * 3 + y * 5);
+    };
+    if (check_image(result, cmp_func)) {
+        return 1;
+    }
+
+    return 0;
+}
+
+int vectorize_2d_guard_with_if_on_outer_loop() {
+    // Guarding the outer vectorized loop puts a vector condition around the
+    // inner vectorized loop. That should become a predicate on the 2D vector
+    // store, not serialize the outer loop.
+    const int width = 32;
+    const int height = 24;
+
+    Func f("f"), g("guarded_producer");
+    Var x("x"), y("y"), xi("xi"), yi("yi");
+
+    g(x, y) = 3 * x + y;
+    f(x, y) = g(x, y) + g(x + 1, y);
+
+    f.compute_root()
+        .tile(x, y, xi, yi, 8, 4, TailStrategy::RoundUp);
+    g.compute_at(f, x)
+        .vectorize(x, 16, TailStrategy::GuardWithIf)
+        .vectorize(y, 8, TailStrategy::GuardWithIf);
+
+    class CheckForScalarizedLoop : public Internal::IRMutator {
+        using IRMutator::visit;
+
+        Internal::Stmt visit(const Internal::For *op) override {
+            if (Internal::starts_with(op->name, "guarded_producer")) {
+                *found = true;
+            }
+            return IRMutator::visit(op);
+        }
+
+    public:
+        explicit CheckForScalarizedLoop(bool *f)
+            : found(f) {
+        }
+
+        bool *found;
+    };
+
+    bool scalarized_loop_found = false;
+    CheckForScalarizedLoop checker(&scalarized_loop_found);
+    f.add_custom_lowering_pass(&checker, nullptr);
+
+    Buffer<int> result = f.realize({width, height});
+
+    if (scalarized_loop_found) {
+        printf("Found scalarized loop for guarded_producer\n");
+        return 1;
+    }
+
+    auto cmp_func = [](int x, int y) {
+        return 6 * x + 2 * y + 3;
+    };
+    if (check_image(result, cmp_func)) {
+        return 1;
+    }
+
+    return 0;
+}
+
+int vectorize_scalar_store_under_vector_if() {
+    // The store doesn't depend on the vectorized variable, so under the
+    // vector condition it should happen once if any lane is true.
+    Func f("f");
+    Var x("x");
+    RVar ryo("ryo"), ryi("ryi");
+    Param<int> p;
+
+    RDom r(0, 4, 0, 32);
+    r.where(r.y * r.y > p);
+
+    f(x) = 0;
+    f(r.x) = 7;
+    f.update()
+        .allow_race_conditions()
+        .split(r.y, ryo, ryi, 16)
+        .vectorize(ryi);
+
+    class CheckForScalarizedLoop : public Internal::IRMutator {
+        using IRMutator::visit;
+
+        Internal::Stmt visit(const Internal::For *op) override {
+            if (Internal::ends_with(op->name, ".ryi")) {
+                *found = true;
+            }
+            return IRMutator::visit(op);
+        }
+
+    public:
+        explicit CheckForScalarizedLoop(bool *f)
+            : found(f) {
+        }
+
+        bool *found;
+    };
+
+    bool scalarized_loop_found = false;
+    CheckForScalarizedLoop checker(&scalarized_loop_found);
+    f.add_custom_lowering_pass(&checker, nullptr);
+    f.compile_jit();
+
+    if (scalarized_loop_found) {
+        printf("Found scalarized loop for ryi\n");
+        return 1;
+    }
+
+    // Some lanes are true, then none are.
+    for (int threshold : {300, 10000}) {
+        p.set(threshold);
+        Buffer<int> result = f.realize({4});
+        const int expected = threshold < 31 * 31 ? 7 : 0;
+        for (int i = 0; i < 4; i++) {
+            if (result(i) != expected) {
+                printf("result(%d) = %d instead of %d for threshold %d\n",
+                       i, result(i), expected, threshold);
+                return 1;
+            }
+        }
     }
 
     return 0;
@@ -319,6 +455,16 @@ int main(int argc, char **argv) {
 
     if (vectorize_inner_of_scalarization()) {
         printf("vectorize_inner_of_scalarization failed\n");
+        return 1;
+    }
+
+    if (vectorize_2d_guard_with_if_on_outer_loop()) {
+        printf("vectorize_2d_guard_with_if_on_outer_loop failed\n");
+        return 1;
+    }
+
+    if (vectorize_scalar_store_under_vector_if()) {
+        printf("vectorize_scalar_store_under_vector_if failed\n");
         return 1;
     }
 

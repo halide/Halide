@@ -1264,7 +1264,7 @@ public:
         }
     }
 
-    void run_for_benchmark(double benchmark_min_time) {
+    void run_for_benchmark(const Halide::Tools::BenchmarkConfig &config) {
         std::vector<void *> filter_argv = build_filter_argv();
 
         const auto benchmark_inner = [this, &filter_argv]() {
@@ -1277,9 +1277,6 @@ public:
 
         info() << "Benchmarking filter...";
 
-        Halide::Tools::BenchmarkConfig config;
-        config.min_time = benchmark_min_time;
-        config.max_time = benchmark_min_time * 4;
         auto result = Halide::Tools::benchmark(benchmark_inner, config);
 
         if (!parsable_output) {

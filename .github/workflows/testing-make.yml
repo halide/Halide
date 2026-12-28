@@ -4,21 +4,23 @@ env:
   LLVM_VERSION: '22'
 
 on:
+  workflow_dispatch:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
       - ".github/**"
       - "!.github/workflows/testing-make.yml"
 
-      - "CMakeLists.txt"
-      - "CMakePresets.json"
+      - "**/CMakeLists.txt"
+      - "**/CMakePresets.json"
       - "**.cmake"
-      - "vcpkg.json"
-      - "vcpkg-configuration.json"
+      - "**/vcpkg.json"
+      - "**/vcpkg-configuration.json"
 
       - "doc/**"
       - "packaging/**"
       - "python_bindings/**"
+      - "tools/halidoscope/**"
 
       - "pyproject.toml"
       - "uv.lock"
@@ -36,7 +38,11 @@ on:
       - "**.py"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Route skipped runs (draft or ci:skip) into a separate group so a
+  # delayed fork-approval draft run can never cancel a ready_for_review run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -44,8 +50,9 @@ permissions:
 
 jobs:
   build_make:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: build on ${{ matrix.os }}
+    timeout-minutes: 120
 
     strategy:
       fail-fast: false

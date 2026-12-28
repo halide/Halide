@@ -113,15 +113,21 @@ protected:
 
         std::string get_memory_space(const std::string &);
 
-        // Whether a dense vector access of type t to the buffer 'name', at an
-        // index with the given alignment, may go through a pointer to an
-        // OpenCL vector type, which must be aligned to the vector's size.
-        bool is_vector_aligned(const std::string &name, Type t, const ModulusRemainder &alignment);
+        // Whether a dense vector access of type t, at an index with the given
+        // alignment, may go through a pointer to an OpenCL vector type, which
+        // must be aligned to the vector's size. The buffer's param and image
+        // are those of the Load or Store.
+        static bool is_vector_aligned(Type t, const ModulusRemainder &alignment,
+                                      const Parameter &param, const Buffer<> &image);
 
         std::string shared_name;
 
-        // The DeviceArgument::base_alignment of the kernel's buffer arguments.
-        std::map<std::string, int> base_alignment;
+        struct ActiveCAS {
+            std::string buffer;
+            Expr index;
+            std::string old_val;
+        };
+        ActiveCAS active_cas;
 
         void visit(const For *) override;
         void visit(const Ramp *op) override;
@@ -520,8 +526,8 @@ string CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::print_array_access(const string &na
     return rhs.str();
 }
 
-bool CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::is_vector_aligned(const string &name, Type t,
-                                                             const ModulusRemainder &alignment) {
+bool CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::is_vector_aligned(Type t, const ModulusRemainder &alignment,
+                                                             const Parameter &param, const Buffer<> &image) {
     // OpenCL C pads a 3-component vector to the size and alignment of a
     // 4-component one, so ((T3 *)p)[i] is at p + 4 * i and spans 4
     // elements. Packed 3-lane data must go through vload3/vstore3.
@@ -529,13 +535,14 @@ bool CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::is_vector_aligned(const string &name,
         return false;
     }
     // The alignment of the index is relative to the first element of the
-    // buffer. Buffer arguments can be crops starting at any element (see
-    // add_kernel), so add what's known about the alignment of their first
-    // element.
+    // buffer. The pipeline's own allocations start at the start of a device
+    // allocation, but external buffers can be crops that start at any element,
+    // so all that's known about those is their device_alignment.
     ModulusRemainder a = alignment;
-    auto it = base_alignment.find(name);
-    if (it != base_alignment.end() && it->second != 0) {
-        a = a + ModulusRemainder(std::max(1, it->second / t.bytes()), 0);
+    if (param.defined()) {
+        a = a + ModulusRemainder(std::max(1, param.device_alignment() / t.bytes()), 0);
+    } else if (image.defined()) {
+        a = a + ModulusRemainder(1, 0);
     }
     return (a.modulus % t.lanes() == 0) && (a.remainder % t.lanes() == 0);
 }
@@ -543,13 +550,26 @@ bool CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::is_vector_aligned(const string &name,
 void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Load *op) {
     user_assert(is_const_one(op->predicate)) << "Predicated load is not supported inside OpenCL kernel.\n";
 
+    // Inside a compare-and-swap loop, any load from the buffer being updated
+    // must reuse the compared value rather than reloading from memory. See
+    // CodeGen_LLVM::visit(const Load *) for why earlier lowering passes are
+    // relied upon to guarantee same-site loads and we only assert that the
+    // indices are not provably distinct.
+    if (!active_cas.old_val.empty() && op->name == active_cas.buffer) {
+        internal_assert(op->type.is_scalar());
+        internal_assert(op->index.type() == active_cas.index.type());
+        internal_assert(!is_const_zero(simplify(op->index == active_cas.index)));
+        id = active_cas.old_val;
+        return;
+    }
+
     // If we're loading a contiguous ramp into a vector, use vload instead.
     Expr ramp_base = strided_ramp_base(op->index);
     if (ramp_base.defined()) {
         internal_assert(op->type.is_vector());
 
         ostringstream rhs;
-        if (is_vector_aligned(op->name, op->type, op->alignment)) {
+        if (is_vector_aligned(op->type, op->alignment, op->param, op->image)) {
             // Get the rhs just for the cache.
             string id_ramp_base = print_expr(ramp_base / op->type.lanes());
             string array_indexing = print_array_access(op->name, op->type, id_ramp_base);
@@ -622,86 +642,74 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Store *op) {
         // For atomicAdd, we check if op->value - store[index] is independent of store.
         // The atomicAdd operations in OpenCL only supports integers so we also check that.
         bool is_atomic_add = t.is_int_or_uint() && !expr_uses_var(delta, op->name);
-        const auto *alloc = allocations.find(op->name);
-        bool type_cast_needed = !(alloc && alloc->type == t);
-        auto print_store_var = [&]() {
-            if (type_cast_needed) {
-                stream << "(("
-                       << get_memory_space(op->name) << " "
-                       << print_type(t)
-                       << " *)"
-                       << print_name(op->name)
-                       << ")";
-            } else {
-                stream << print_name(op->name);
-            }
-        };
         if (is_atomic_add) {
             string id_index = print_expr(op->index);
             string id_delta = print_expr(delta);
+            string array_access = print_array_access(op->name, t, id_index);
             stream << get_indent();
             // atomic_add(&x[i], delta);
             if (t.bits() == 32) {
-                stream << "atomic_add(&";
+                stream << "atomic_add(&(";
             } else {
-                stream << "atom_add(&";
+                stream << "atom_add(&(";
             }
-
-            print_store_var();
-            stream << "[" << id_index << "]";
-            stream << "," << id_delta << ");\n";
+            stream << array_access << "), " << id_delta << ");\n";
         } else {
-            // CmpXchg loop
-            // {
-            //   union {unsigned int i; float f;} old_val;
-            //   union {unsigned int i; float f;} new_val;
-            //   do {
-            //     old_val.f = x[id_index];
-            //     new_val.f = ...
-            //   } while(atomic_cmpxchg((volatile address_space unsigned int*)&x[id_index], old_val.i, new_val.i) != old_val.i);
-            // }
+            // Compare-and-swap loop: seed old_val atomically and feed back the
+            // value returned by cmpxchg on failure. Any self-load of op->name
+            // inside op->value reads old_val via active_cas rather than
+            // reloading non-atomically from memory.
+            string id_index = print_expr(op->index);
+            const char *cmpxchg_fn = (t.bits() == 32) ? "atomic_cmpxchg" : "atom_cmpxchg";
+            string int_type = print_type((t.is_float() || t.is_uint()) ? UInt(t.bits()) : Int(t.bits()));
+            string array_access = print_array_access(op->name, t, id_index);
+
             stream << get_indent() << "{\n";
             indent += 2;
-            string id_index = print_expr(op->index);
-            std::string int_type = t.bits() == 32 ? "int" : "long";
-            if (t.is_float() || t.is_uint()) {
-                int_type = "unsigned " + int_type;
-            }
+            stream << get_indent() << "volatile " << get_memory_space(op->name) << " "
+                   << int_type << " *cas_ptr = (volatile " << get_memory_space(op->name) << " "
+                   << int_type << " *)&(" << array_access << ");\n";
             if (t.is_float()) {
-                stream << get_indent() << "union {" << int_type << " i; " << print_type(t) << " f;} old_val;\n";
-                stream << get_indent() << "union {" << int_type << " i; " << print_type(t) << " f;} new_val;\n";
+                stream << get_indent() << int_type << " old_bits = " << cmpxchg_fn
+                       << "(cas_ptr, (" << int_type << ")0, (" << int_type << ")0);\n";
+                stream << get_indent() << "for (;;) {\n";
+                indent += 2;
+                stream << get_indent() << print_type(t) << " _old_val = as_" << print_type(t) << "(old_bits);\n";
+                cache.clear();
+                string id_value;
+                {
+                    // Prefix with '_' so CodeGen_C::print_name (via Let) keeps the identifier unchanged.
+                    ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, op->index, "_old_val"});
+                    id_value = print_expr(op->value);
+                }
+                stream << get_indent() << int_type << " new_bits = as_" << int_type << "(" << id_value << ");\n";
+                stream << get_indent() << int_type << " prev_bits = " << cmpxchg_fn
+                       << "(cas_ptr, old_bits, new_bits);\n";
+                stream << get_indent() << "if (prev_bits == old_bits) break;\n";
+                stream << get_indent() << "old_bits = prev_bits;\n";
+                indent -= 2;
+                stream << get_indent() << "}\n";
             } else {
-                stream << get_indent() << int_type << " old_val;\n";
-                stream << get_indent() << int_type << " new_val;\n";
+                stream << get_indent() << int_type << " _old_val = " << cmpxchg_fn
+                       << "(cas_ptr, (" << int_type << ")0, (" << int_type << ")0);\n";
+                stream << get_indent() << "for (;;) {\n";
+                indent += 2;
+                cache.clear();
+                string id_value;
+                {
+                    // Prefix with '_' so CodeGen_C::print_name (via Let) keeps the identifier unchanged.
+                    ScopedValue<ActiveCAS> old_cas(active_cas, {op->name, op->index, "_old_val"});
+                    id_value = print_expr(op->value);
+                }
+                stream << get_indent() << int_type << " prev_val = " << cmpxchg_fn
+                       << "(cas_ptr, _old_val, " << id_value << ");\n";
+                stream << get_indent() << "if (prev_val == _old_val) break;\n";
+                stream << get_indent() << "_old_val = prev_val;\n";
+                indent -= 2;
+                stream << get_indent() << "}\n";
             }
-            stream << get_indent() << "do {\n";
-            indent += 2;
-            stream << get_indent();
-            if (t.is_float()) {
-                stream << "old_val.f = ";
-            } else {
-                stream << "old_val = ";
-            }
-            print_store_var();
-            stream << "[" << id_index << "];\n";
-            string id_value = print_expr(op->value);
-            stream << get_indent();
-            if (t.is_float()) {
-                stream << "new_val.f = ";
-            } else {
-                stream << "new_val = ";
-            }
-            stream << id_value << ";\n";
             indent -= 2;
-            std::string old_val = t.is_float() ? "old_val.i" : "old_val";
-            std::string new_val = t.is_float() ? "new_val.i" : "new_val";
-            stream << get_indent()
-                   << "} while(atomic_cmpxchg((volatile "
-                   << get_memory_space(op->name) << " " << int_type << "*)&"
-                   << print_name(op->name) << "[" << id_index << "], "
-                   << old_val << ", " << new_val << ") != " << old_val << ");\n"
-                   << get_indent() << "}\n";
-            indent -= 2;
+            stream << get_indent() << "}\n";
         }
         cache.clear();
         return;
@@ -715,7 +723,7 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Store *op) {
     if (ramp_base.defined()) {
         internal_assert(op->value.type().is_vector());
 
-        if (is_vector_aligned(op->name, t, op->alignment)) {
+        if (is_vector_aligned(t, op->alignment, op->param, Buffer<>())) {
             string id_ramp_base = print_expr(ramp_base / op->value.type().lanes());
             string array_indexing = print_array_access(op->name, t, id_ramp_base);
             stream << get_indent() << array_indexing << " = " << id_value << ";\n";
@@ -1063,22 +1071,15 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::add_kernel(Stmt s,
                     internal_error << "CL Image argument " << args[i].name
                                    << " is neither read nor write";
                 }
-                stream << "image" << dims << "d_t ";
-                stream << print_name(args[i].name);
+                stream << "image" << dims << "d_t " << print_name(args[i].name);
             } else {
-                // A crop is passed as its parent's cl_mem and the byte
-                // offset of the crop in it, which the kernel adds below:
-                // a sub-buffer would have to start at a multiple of
-                // CL_DEVICE_MEM_BASE_ADDR_ALIGN.
                 stream << " " << get_memory_space(args[i].name) << " ";
                 if (!args[i].write) {
                     stream << "const ";
                 }
-                stream << print_type(args[i].type) << " *"
-                       << "restrict " << print_name(args[i].name + "$raw") << ",\n"
-                       << " const ulong " << print_name(args[i].name + "$offset");
-                base_alignment[args[i].name] = args[i].base_alignment;
+                stream << "uchar *restrict __cl_raw_" << print_name(args[i].name);
             }
+            stream << ",\n const ulong __cl_offset_" << print_name(args[i].name);
             Allocation alloc;
             alloc.type = args[i].type;
             allocations.push(args[i].name, alloc);
@@ -1125,14 +1126,17 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::add_kernel(Stmt s,
 
     open_scope();
 
-    // Offset the buffer arguments to the first element of their crops.
+    // Apply per-buffer byte offsets (from device_crop / device_slice) in the
+    // kernel so crops do not depend on clCreateSubBuffer alignment limits.
     for (const auto &arg : args) {
         if (arg.is_buffer && arg.memory_type != MemoryType::GPUTexture) {
-            string ptr_type = get_memory_space(arg.name) + (arg.write ? " " : " const ");
-            stream << get_indent() << ptr_type << print_type(arg.type) << " *restrict "
-                   << print_name(arg.name) << " = (" << ptr_type << print_type(arg.type) << " *)(("
-                   << ptr_type << "char *)" << print_name(arg.name + "$raw") << " + "
-                   << print_name(arg.name + "$offset") << ");\n";
+            const string space = get_memory_space(arg.name);
+            const string qual = arg.write ? "" : "const ";
+            const string type = print_type(arg.type);
+            const string pname = print_name(arg.name);
+            stream << get_indent() << space << " " << qual << type << " *restrict " << pname
+                   << " = (" << space << " " << qual << type << " *)(__cl_raw_" << pname
+                   << " + __cl_offset_" << pname << ");\n";
         }
     }
 
@@ -1156,7 +1160,6 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::add_kernel(Stmt s,
             allocations.pop(arg.name);
         }
     }
-    base_alignment.clear();
 
     // Undef all the buffer address spaces, in case they're different in another kernel.
     for (const auto &arg : args) {

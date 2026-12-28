@@ -266,6 +266,22 @@ int main(int argc, char **argv) {
         {"x86-64-windows-d3d12compute-hlsl_sm62", "x86-64-windows-d3d12compute-hlsl_sm62", "x86-64-windows-d3d12compute-hlsl_sm62"},
         {"x86-64-windows-d3d12compute-hlsl_sm69", "x86-64-windows-d3d12compute", "x86-64-windows-d3d12compute"},
         {"x86-64-windows-d3d12compute-hlsl_sm69", "x86-64-windows-d3d12compute-hlsl_sm60", "x86-64-windows-d3d12compute-hlsl_sm60"},
+        {"arm-64-ios-arm64e-arm_fp16", "arm-64-ios-arm64e", "arm-64-ios-arm64e"},
+        {"arm-64-ios-arm64e-armv84a", "arm-64-ios-arm64e", "arm-64-ios-arm64e"},
+        {"arm-64-ios-arm64e-armv85a", "arm-64-ios-arm64e-armv84a", "arm-64-ios-arm64e-armv84a"},
+        {"arm-64-ios-arm64e", "arm-64-ios", ""},
+        {"arm-64-ios-arm64e_x1-armv88a", "arm-64-ios-arm64e_x1", "arm-64-ios-arm64e_x1"},
+        {"arm-64-ios-arm64e_x1-armv89a", "arm-64-ios-arm64e_x1-armv88a", "arm-64-ios-arm64e_x1-armv88a"},
+        {"arm-64-ios-arm64e_x1", "arm-64-ios-arm64e", ""},
+        {"arm-64-ios-arm64e_x1", "arm-64-ios-arm64e-armv87a", ""},
+        {"arm-64-ios14.0", "arm-64-ios16.0", "arm-64-ios14.0"},
+        {"arm-64-ios16.0", "arm-64-ios14.0", "arm-64-ios14.0"},
+        {"arm-64-ios14.0", "arm-64-ios", "arm-64-ios14.0"},
+        {"arm-64-ios", "arm-64-ios14.0", "arm-64-ios14.0"},
+        {"arm-64-ios17.0", "arm-64-ios", "arm-64-ios"},
+        {"arm-64-ios15.0", "arm-64-ios", "arm-64-ios"},
+        {"arm-64-ios15.0", "arm-64-ios15.0", "arm-64-ios15.0"},
+        {"x86-64-macos10.15", "x86-64-macos", "x86-64-macos10.15"},
     };
     for (const auto &test : gcd_tests) {
         Target result{};
@@ -283,6 +299,35 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+
+    for (const char *s : {"arm-64-ios-arm64e", "arm-64-macos-arm64e",
+                          "arm-64-ios-arm64e_x1", "arm-64-macos-arm64e_x1"}) {
+        Target raw{s};
+        Target implied = raw.with_implied_features();
+        Target gcd{};
+        if (!raw.get_runtime_compatible_target(implied, gcd) || gcd != raw) {
+            printf("Expected gcd(%s, %s) == %s, got %s\n",
+                   raw.to_string().c_str(), implied.to_string().c_str(),
+                   raw.to_string().c_str(), gcd.to_string().c_str());
+            return 1;
+        }
+    }
+
+#ifdef HALIDE_WITH_EXCEPTIONS
+    for (const char *bad_sim : {"arm-64-ios-arm64e-simulator",
+                                "arm-64-ios-arm64e_x1-simulator"}) {
+        bool threw = false;
+        try {
+            (void)Target(bad_sim);
+        } catch (const Halide::Error &) {
+            threw = true;
+        }
+        if (!threw) {
+            printf("Expected Target(\"%s\") to fail validation.\n", bad_sim);
+            return 1;
+        }
+    }
+#endif
 
     if (Target().vector_bits != 0) {
         printf("Default Target vector_bits not 0.\n");
@@ -320,6 +365,88 @@ int main(int argc, char **argv) {
     if (with_sme_svl.sme_streaming_vector_bits() != 1024) {
         printf("SME SVL not populated in constructor.\n");
         return 1;
+    }
+
+    // Minimum OS deployment target version (e.g. ios14.0, macos13.5)
+    if (!Target().min_os_version.empty() ||
+        Target::OSVersion().to_string() != "" ||
+        Target::OSVersion(15).to_string() != "15.0" ||
+        Target::OSVersion(15, 2, 1).to_string() != "15.2.1" ||
+        !(Target::OSVersion(14, 0) < Target::OSVersion(14, 1)) ||
+        !(Target::OSVersion(14, 1) < Target::OSVersion(14, 1, 1)) ||
+        !(Target::OSVersion(14, 9, 9) < Target::OSVersion(15, 0, 0)) ||
+        !(Target::OSVersion(15) == Target::OSVersion(15, 0, 0))) {
+        printf("OSVersion basics failure.\n");
+        return 1;
+    }
+    {
+        Target t_ios_14("arm-64-ios14");
+        if (t_ios_14.min_os_version != Target::OSVersion(14, 0, 0) ||
+            t_ios_14.to_string() != "arm-64-ios14.0" ||
+            Target(t_ios_14.to_string()) != t_ios_14) {
+            printf("ios14 parse/roundtrip failure: %s\n", t_ios_14.to_string().c_str());
+            return 1;
+        }
+        Target t_ios_patch("arm-64-ios15.2.1-simulator");
+        if (t_ios_patch.min_os_version != Target::OSVersion(15, 2, 1) ||
+            !t_ios_patch.has_feature(Target::Simulator) ||
+            t_ios_patch.to_string() != "arm-64-ios15.2.1-simulator" ||
+            Target(t_ios_patch.to_string()) != t_ios_patch) {
+            printf("ios15.2.1 parse/roundtrip failure: %s\n", t_ios_patch.to_string().c_str());
+            return 1;
+        }
+        if (Target("x86-64-osx10.15").to_string() != "x86-64-macos10.15") {
+            printf("osx10.15 alias failure\n");
+            return 1;
+        }
+        if (get_host_target().os == Target::MacOS &&
+            Target("host-macos14.0") != get_host_target().with_min_os_version(Target::OSVersion(14, 0))) {
+            printf("host-macos14.0 failure\n");
+            return 1;
+        }
+        if (Target(Target::IOS, Target::ARM, 64, Target::ProcessorGeneric, {}, 0, Target::OSVersion(16, 4)) !=
+                Target("arm-64-ios16.4") ||
+            Target("arm-64-macos").with_min_os_version(Target::OSVersion(13, 5)) !=
+                Target("arm-64-macos13.5")) {
+            printf("Target min_os_version constructor/setter failure\n");
+            return 1;
+        }
+
+        const char *bad_min_os_syntax[] = {
+            "arm-64-ios0.1",
+            "arm-64-ios15.",
+            "arm-64-ios.15",
+            "arm-64-ios15.0.0.1",
+            "arm-64-ios15.256",
+            "arm-64-ios65536",
+            "arm-64-ios15a",
+            "arm-64-ios-14",
+            "arm-64-ios14.0-ios15.0",
+            "0-arch_unknown-os_unknown15.0",
+        };
+        for (const char *bad : bad_min_os_syntax) {
+            if (Target::validate_target_string(bad)) {
+                printf("Expected validate_target_string(\"%s\") to return false.\n", bad);
+                return 1;
+            }
+        }
+#ifdef HALIDE_WITH_EXCEPTIONS
+        auto expect_invalid = [](const char *label, auto &&fn) -> bool {
+            try {
+                fn();
+            } catch (const Halide::Error &) {
+                return true;
+            }
+            printf("Expected %s to fail validation.\n", label);
+            return false;
+        };
+        if (!expect_invalid("arm-64-linux15.0", []() { (void)Target("arm-64-linux15.0"); }) ||
+            !expect_invalid("OSVersion(0, 1, 0)", []() {
+                (void)Target(Target::IOS, Target::ARM, 64, Target::ProcessorGeneric, {}, 0, Target::OSVersion(0, 1, 0));
+            })) {
+            return 1;
+        }
+#endif
     }
 
     // Feature implications. Each entry is {input, set_implied_features result,
@@ -365,6 +492,20 @@ int main(int argc, char **argv) {
         {"arm-64-osx",
          "arm-64-osx-armv8a-armv81a-armv82a-armv83a-armv84a",
          "arm-64-osx"},
+        // Apple arm64e implies ARM v8.3a and fp16 (plus v8.4a on macOS).
+        {"arm-64-ios-arm64e",
+         "arm-64-ios-armv8a-armv81a-armv82a-armv83a-arm_fp16-arm64e",
+         "arm-64-ios-arm64e"},
+        {"arm-64-macos-arm64e",
+         "arm-64-macos-armv8a-armv81a-armv82a-armv83a-armv84a-arm_fp16-arm64e",
+         "arm-64-macos-arm64e"},
+        // Apple arm64e.x1 implies arm64e, ARM v8.7a, fp16, and dotprod.
+        {"arm-64-ios-arm64e_x1",
+         "arm-64-ios-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-armv87a-arm_fp16-arm_dot_prod-arm64e-arm64e_x1",
+         "arm-64-ios-arm64e_x1"},
+        {"arm-64-macos-arm64e_x1",
+         "arm-64-macos-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-armv87a-arm_fp16-arm_dot_prod-arm64e-arm64e_x1",
+         "arm-64-macos-arm64e_x1"},
         // Tracing loads/stores implies tracing realizations.
         {"x86-64-linux-trace_loads",
          "x86-64-linux-trace_loads-trace_realizations",

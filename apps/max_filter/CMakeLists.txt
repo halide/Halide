@@ -39,14 +39,7 @@ target_link_libraries(
 add_custom_target(max_filter DEPENDS max_filter_filter)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgba.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME max_filter_filter COMMAND max_filter_filter ${IMAGE} out.png)
-    set_tests_properties(
-        max_filter_filter
-        PROPERTIES
-        LABELS max_filter
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME max_filter_filter
+    COMMAND max_filter_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out-max-filter.png
+)

@@ -9,6 +9,7 @@
 #include "CodeGen_PTX_Dev.h"
 #include "CodeGen_Vulkan_Dev.h"
 #include "CodeGen_WebGPU_Dev.h"
+#include "Debug.h"
 #include "ExprUsesVar.h"
 #include "IRMutator.h"
 #include "IROperator.h"
@@ -98,9 +99,6 @@ protected:
     const Target &target;
     const std::map<std::string, Function> &env;
 
-    /** The buffers allocated by the pipeline itself, in scope. */
-    Scope<> allocations;
-
     Expr get_state_var(const string &name) {
         // Expr v = Variable::make(type_of<void *>(), name);
         state_needed[name] = true;
@@ -124,39 +122,6 @@ protected:
     }
 
     using IRMutator::visit;
-
-    Stmt visit(const Allocate *op) override {
-        ScopedBinding<> bind(allocations, op->name);
-        return IRMutator::visit(op);
-    }
-
-    // Tell the device code generators how aligned the first element of each
-    // buffer argument is: see DeviceArgument::base_alignment.
-    void set_base_alignments(const Stmt &kernel, vector<DeviceArgument> &args) {
-        map<string, int> host_alignment;
-        auto record = [&](const string &name, const Parameter &param) {
-            if (param.defined()) {
-                host_alignment[name] = param.host_alignment();
-            }
-        };
-        visit_with(
-            kernel,
-            [&](auto *self, const Load *op) {
-                record(op->name, op->param);
-                self->visit_base(op);
-            },
-            [&](auto *self, const Store *op) {
-                record(op->name, op->param);
-                self->visit_base(op);
-            });
-        for (DeviceArgument &arg : args) {
-            if (!arg.is_buffer || allocations.contains(arg.name)) {
-                continue;
-            }
-            auto it = host_alignment.find(arg.name);
-            arg.base_alignment = it != host_alignment.end() ? it->second : arg.type.bytes();
-        }
-    }
 
     Stmt visit(const For *loop) override {
         if (!is_gpu(loop->for_type)) {
@@ -206,15 +171,14 @@ protected:
                  }
              });
 
-        set_base_alignments(loop, closure_args);
-
         // compile the kernel
         string kernel_name = c_print_name(unique_name("kernel_" + loop->name));
 
         // The loop the kernel is made from is named after the Func it came
-        // from, so the schedule that asked for a register cap can be found
-        // again here, where the kernel is handed to the backend.
+        // from, so the schedule that asked for per-kernel resource limits can
+        // be found again here, where the kernel is handed to the backend.
         int max_registers = 0;
+        int min_resident_blocks = 0;
         {
             const std::string &n = loop->name;
             for (size_t i = 0; i + 2 < n.size(); i++) {
@@ -222,6 +186,7 @@ protected:
                     auto it = env.find(n.substr(0, i));
                     if (it != env.end()) {
                         max_registers = it->second.schedule().gpu_max_registers();
+                        min_resident_blocks = it->second.schedule().gpu_min_resident_blocks();
                     }
                     break;
                 }
@@ -232,7 +197,9 @@ protected:
         user_assert(gpu_codegen != nullptr)
             << "Loop is scheduled on device " << loop->device_api
             << " which does not appear in target " << target.to_string() << "\n";
+        debug(4, "gpu-entry") << "Compiling GPU kernel: " << kernel_name << "\n";
         gpu_codegen->set_kernel_max_registers(max_registers);
+        gpu_codegen->set_kernel_min_resident_blocks(min_resident_blocks);
         gpu_codegen->add_kernel(loop, kernel_name, closure_args);
 
         // get the actual name of the generated kernel for this loop

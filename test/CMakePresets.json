@@ -1,0 +1,286 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "ci-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "toolchainFile": "$env{VCPKG_INSTALLATION_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../install",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}/..",
+        "VCPKG_MANIFEST_FEATURES": "developer",
+        "VCPKG_OVERLAY_TRIPLETS": "${sourceDir}/../cmake/vcpkg-triplets-ci",
+        "VCPKG_USE_LEGACY_APPLOCAL": "ON",
+        "Halide_BUILDING_IN_CI": "ON"
+      }
+    },
+    {
+      "name": "ci-minimal",
+      "hidden": true,
+      "cacheVariables": {
+        "WITH_TEST_AUTO_SCHEDULE": "OFF",
+        "WITH_TEST_CORRECTNESS": "OFF",
+        "WITH_TEST_WARNING": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_GENERATOR": "OFF",
+        "WITH_TEST_RUNTIME": "OFF",
+        "WITH_TEST_FUZZ": "OFF",
+        "WITH_TEST_DEBUGGER": "OFF"
+      }
+    },
+    {
+      "name": "ci-host",
+      "inherits": "ci-base",
+      "binaryDir": "${sourceDir}/../build-test",
+      "cacheVariables": {
+        "Halide_TARGET": "host"
+      }
+    },
+    {
+      "name": "ci-host-correctness",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-test",
+      "cacheVariables": {
+        "Halide_TARGET": "host",
+        "WITH_TEST_CORRECTNESS": "ON"
+      }
+    },
+    {
+      "name": "ci-hvx",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-test-hvx",
+      "cacheVariables": {
+        "Halide_TARGET": "host-hvx",
+        "WITH_TEST_CORRECTNESS": "ON",
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    },
+    {
+      "name": "ci-wasm",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-test-wasm",
+      "cacheVariables": {
+        "Halide_TARGET": "wasm-32-wasmrt-wasm_simd128",
+        "WITH_TEST_CORRECTNESS": "ON",
+        "WITH_TEST_WARNING": "ON",
+        "WITH_TEST_GENERATOR": "ON",
+        "WITH_TEST_RUNTIME": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-jit",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-gpu-jit",
+      "cacheVariables": {
+        "Halide_TARGET": "cmake",
+        "WITH_TEST_CORRECTNESS": "ON",
+        "WITH_TEST_PERFORMANCE": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-jit-windows",
+      "inherits": "ci-gpu-jit",
+      "cacheVariables": {
+        "Halide_BUNDLE_DXCOMPILER": "ON"
+      }
+    },
+    {
+      "name": "ci-gpu-aot",
+      "inherits": [
+        "ci-base",
+        "ci-minimal"
+      ],
+      "binaryDir": "${sourceDir}/../build-gpu-aot-test",
+      "cacheVariables": {
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    },
+    {
+      "name": "ci-arm-32-host-generators",
+      "inherits": "ci-minimal",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-generator-host",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../local",
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    },
+    {
+      "name": "ci-arm-32-cross",
+      "inherits": "ci-minimal",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/../build-generator-arm-32",
+      "toolchainFile": "${sourceDir}/../cmake/toolchain.ci-linux-arm-32.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "${sourceDir}/../local;${sourceDir}/../build-generator-host",
+        "WITH_TEST_GENERATOR": "ON"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "ci-test-base",
+      "hidden": true,
+      "configuration": "RelWithDebInfo",
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 1200
+      }
+    },
+    {
+      "name": "ci-host",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI host tests",
+      "description": "Run host CPU tests excluding performance, autoschedulers, and fuzz suites",
+      "filter": {
+        "exclude": {
+          "label": "performance|autoschedulers|fuzz"
+        }
+      }
+    },
+    {
+      "name": "ci-host-serial",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI performance and CPU autoscheduler tests",
+      "description": "Run performance and CPU autoscheduler tests serially with up to 5 attempts",
+      "filter": {
+        "include": {
+          "label": "performance|autoschedulers_cpu"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 1200,
+        "repeat": {
+          "mode": "until-pass",
+          "count": 5
+        }
+      }
+    },
+    {
+      "name": "ci-host-autoschedulers-cuda-cpu",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI Anderson2021 CPU unit tests",
+      "description": "Run Anderson2021 unit and API tests that do not require a CUDA GPU",
+      "filter": {
+        "include": {
+          "label": "^autoschedulers_cuda$"
+        },
+        "exclude": {
+          "name": "^anderson2021_demo_"
+        }
+      }
+    },
+    {
+      "name": "ci-fuzz",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI fuzz tests",
+      "description": "Run the fuzz test suite",
+      "filter": {
+        "include": {
+          "label": "^fuzz$"
+        }
+      },
+      "execution": {
+        "noTestsAction": "error",
+        "timeout": 600
+      }
+    },
+    {
+      "name": "ci-secondary-target",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-host",
+      "displayName": "CI secondary ISA target tests",
+      "description": "Run target-dependent correctness tests for secondary ISA variants",
+      "filter": {
+        "include": {
+          "name": "^correctness_",
+          "label": "^target_from_environment$"
+        },
+        "exclude": {
+          "label": "^correctness_multi_gpu$"
+        }
+      }
+    },
+    {
+      "name": "ci-hvx",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-hvx",
+      "displayName": "CI Hexagon HVX tests",
+      "filter": {
+        "include": {
+          "label": "^(correctness|generator)$"
+        }
+      }
+    },
+    {
+      "name": "ci-wasm",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-wasm",
+      "displayName": "CI Wasm tests",
+      "filter": {
+        "include": {
+          "label": "internal|correctness|generator|error|warning"
+        }
+      }
+    },
+    {
+      "name": "ci-wasm-secondary",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-wasm",
+      "displayName": "CI Wasm secondary target tests",
+      "description": "Run generator and target-dependent tests for secondary Wasm targets (e.g. wasm_mvponly)",
+      "filter": {
+        "include": {
+          "label": "^(generator|target_from_environment)$"
+        }
+      }
+    },
+    {
+      "name": "ci-wasm-threads",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-wasm",
+      "displayName": "CI Wasm threads generator tests",
+      "filter": {
+        "include": {
+          "label": "^generator$"
+        }
+      }
+    },
+    {
+      "name": "ci-arm-32-cross",
+      "inherits": "ci-test-base",
+      "configurePreset": "ci-arm-32-cross",
+      "configuration": "Release",
+      "displayName": "CI ARM 32-bit QEMU generator tests"
+    }
+  ]
+}

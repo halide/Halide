@@ -1,11 +1,16 @@
 #include "CodeGen_Internal.h"
+
+#include <mutex>
+
 #include "CSE.h"
+#include "CodeGen_LLVM.h"
 #include "Debug.h"
 #include "IRMutator.h"
 #include "IROperator.h"
 #include "IntegerDivisionTable.h"
 #include "LLVM_Headers.h"
 #include "Simplify.h"
+#include "Util.h"
 #include "runtime/constants.h"
 
 namespace Halide {
@@ -39,6 +44,7 @@ bool function_takes_user_context(const std::string &name) {
         "halide_device_and_host_free_as_destructor",
         "halide_device_malloc",
         "halide_device_and_host_malloc",
+        "halide_device_check_alignment",
         "halide_device_sync",
         "halide_device_sync_global",
         "halide_do_par_for",
@@ -611,7 +617,42 @@ std::string get_modflag_string(const llvm::Module &mod, const char *flag, const 
     return get_md_string(mod.getModuleFlag(flag)).value_or(or_default);
 }
 
+#if defined(WITH_AARCH64) && LLVM_VERSION >= 240
+const llvm::cl::LibraryOptionsContext *get_arm64e_x1_library_options() {
+    static llvm::cl::LibraryOptionsContext ctx;
+    static std::once_flag init_once;
+    std::call_once(init_once, []() {
+        CodeGen_LLVM::initialize_llvm();
+        const llvm::cl::LibraryOptionsContext &base = get_llvm_library_options();
+        // In LLVM 24+, target backend flags migrated from cl::opt to per-context
+        // TableGen LibraryOptions read from TargetOptions::MCOptions::LibraryOptions.
+        // Enable aarch64-use-featcpa-codegen first, then replay any LibraryOptions
+        // parsed from HL_LLVM_ARGS so explicit user overrides still win and other
+        // HL_LLVM_ARGS flags remain active. Pass &llvm::nulls() so this stays
+        // non-fatal if a future LLVM release enables CPA codegen unconditionally
+        // and removes the flag.
+        std::vector<const char *> default_args = {"llc", "-aarch64-use-featcpa-codegen=true"};
+        llvm::cl::parseCommandLineOptions(ctx, default_args, "Halide compiler\n", &llvm::nulls());
+        if (!base.args().empty()) {
+            std::vector<const char *> replay_args;
+            replay_args.reserve(base.args().size() + 1);
+            replay_args.push_back("llc");
+            replay_args.insert(replay_args.end(), base.args().begin(), base.args().end());
+            llvm::cl::parseCommandLineOptions(ctx, replay_args, "Halide compiler\n", &llvm::nulls());
+        }
+    });
+    return &ctx;
+}
+#endif
+
 }  // namespace
+
+#if LLVM_VERSION >= 240
+llvm::cl::LibraryOptionsContext &get_llvm_library_options() {
+    static llvm::cl::LibraryOptionsContext ctx;
+    return ctx;
+}
+#endif
 
 void get_target_options(const llvm::Module &module, llvm::TargetOptions &options) {
     std::string mabi = get_modflag_string(module, "halide_mabi");
@@ -635,6 +676,15 @@ void get_target_options(const llvm::Module &module, llvm::TargetOptions &options
     options.UseInitArray = true;
     options.MCOptions.X86RelaxRelocations = false;
     options.MCOptions.ABIName = mabi;
+#if LLVM_VERSION >= 240
+    CodeGen_LLVM::initialize_llvm();
+    options.MCOptions.LibraryOptions = &get_llvm_library_options();
+#ifdef WITH_AARCH64
+    if (get_modflag_bool(module, "halide_arm64e_x1")) {
+        options.MCOptions.LibraryOptions = get_arm64e_x1_library_options();
+    }
+#endif
+#endif
 }
 
 void clone_target_options(const llvm::Module &from, llvm::Module &to) {
@@ -645,7 +695,8 @@ void clone_target_options(const llvm::Module &from, llvm::Module &to) {
     // Clone bool metadata
     for (const char *s : {"halide_use_soft_float_abi",
                           "halide_use_pic",
-                          "halide_enable_backtraces"}) {
+                          "halide_enable_backtraces",
+                          "halide_arm64e_x1"}) {
         if (auto md = get_md_bool(from.getModuleFlag(s))) {
             to.addModuleFlag(llvm::Module::Warning, s, *md ? 1 : 0);
         }
@@ -734,6 +785,120 @@ void set_function_attributes_from_halide_target_options(llvm::Function &fn) {
         fn.addFnAttr(llvm::Attribute::getWithVScaleRangeArgs(
             module.getContext(), vscale_range, vscale_range));
     }
+
+    if (!fn.isIntrinsic() && module.getTargetTriple().isArm64e()) {
+        fn.addFnAttr("ptrauth-returns");
+        fn.addFnAttr("ptrauth-calls");
+        fn.addFnAttr("ptrauth-auth-traps");
+        fn.addFnAttr("ptrauth-indirect-gotos");
+        fn.addFnAttr("aarch64-jump-table-hardening");
+        if (get_modflag_bool(module, "halide_arm64e_x1")) {
+            fn.addFnAttr("branch-protection-pauth-lr");
+        }
+    }
+}
+
+void apply_arm64e_pointer_authentication(llvm::Module &module, const Target &target) {
+    if (!target.has_feature(Target::ARM64e) && !target.has_feature(Target::ARM64eX1)) {
+        return;
+    }
+
+    llvm::LLVMContext &ctx = module.getContext();
+    llvm::ConstantInt *ptrauth_key = llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 0);
+    llvm::ConstantInt *ptrauth_disc = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx), 0);
+    llvm::Constant *null_ptr = llvm::Constant::getNullValue(llvm::PointerType::get(ctx, 0));
+
+    auto is_in_llvm_intrinsic_global = [](const llvm::User *u, auto &self) -> bool {
+        if (const auto *gv = llvm::dyn_cast<llvm::GlobalVariable>(u)) {
+            return gv->getName() == "llvm.used" ||
+                   gv->getName() == "llvm.compiler.used" ||
+                   gv->getName() == "llvm.global_ctors" ||
+                   gv->getName() == "llvm.global_dtors";
+        }
+        if (llvm::isa<llvm::Constant>(u) && !llvm::isa<llvm::GlobalValue>(u)) {
+            for (const llvm::User *parent : u->users()) {
+                if (self(parent, self)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    auto should_sign_use = [&](llvm::Use &u) -> bool {
+        llvm::User *user = u.getUser();
+        if (auto *cb = llvm::dyn_cast<llvm::CallBase>(user)) {
+            if (cb->isCallee(&u)) {
+                return false;
+            }
+        }
+        if (llvm::isa<llvm::ConstantPtrAuth>(user) ||
+            llvm::isa<llvm::GlobalAlias>(user) ||
+            llvm::isa<llvm::Function>(user) ||
+            llvm::isa<llvm::BlockAddress>(user)) {
+            return false;
+        }
+        if (is_in_llvm_intrinsic_global(user, is_in_llvm_intrinsic_global)) {
+            return false;
+        }
+        return true;
+    };
+
+    for (llvm::Function &fn : module) {
+        if (fn.isIntrinsic()) {
+            continue;
+        }
+        bool has_signable_use = false;
+        for (llvm::Use &u : fn.uses()) {
+            if (should_sign_use(u)) {
+                has_signable_use = true;
+                break;
+            }
+        }
+        if (has_signable_use) {
+            llvm::Constant *signed_fn = llvm::ConstantPtrAuth::get(
+                &fn, ptrauth_key, ptrauth_disc, null_ptr, null_ptr);
+            fn.replaceUsesWithIf(signed_fn, should_sign_use);
+        }
+    }
+
+    auto clear_opportunistic_tail_call = [&](llvm::CallBase *call) {
+        // LLVM's AArch64 AUTH_TCRETURN lowering does not yet support
+        // branch-protection-pauth-lr; clear opportunistic tail markers.
+        if (target.has_feature(Target::ARM64eX1)) {
+            if (auto *ci = llvm::dyn_cast<llvm::CallInst>(call)) {
+                if (ci->isTailCall() && !ci->isMustTailCall()) {
+                    ci->setTailCall(false);
+                }
+            }
+        }
+    };
+
+    llvm::OperandBundleDef ptrauth_bundle(
+        "ptrauth", std::vector<llvm::Value *>{ptrauth_key, ptrauth_disc});
+    for (llvm::Function &fn : module) {
+        for (llvm::BasicBlock &bb : fn) {
+            for (llvm::Instruction &inst : llvm::make_early_inc_range(bb)) {
+                auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+                if (!cb || cb->isInlineAsm() ||
+                    cb->getCalledFunction() != nullptr ||
+                    llvm::isa<llvm::Constant>(cb->getCalledOperand())) {
+                    continue;
+                }
+                if (cb->getOperandBundle(llvm::LLVMContext::OB_ptrauth).has_value()) {
+                    clear_opportunistic_tail_call(cb);
+                    continue;
+                }
+                llvm::CallBase *signed_cb =
+                    llvm::CallBase::Create(cb, ptrauth_bundle, cb->getIterator());
+                clear_opportunistic_tail_call(signed_cb);
+                cb->replaceAllUsesWith(signed_cb);
+                cb->eraseFromParent();
+            }
+        }
+    }
+
+    internal_assert(!verifyModule(module, &llvm::errs()));
 }
 
 void embed_bitcode(llvm::Module *M, const string &halide_command) {

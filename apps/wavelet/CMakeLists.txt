@@ -41,14 +41,4 @@ target_link_libraries(
 )
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/gray.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME wavelet COMMAND wavelet ${IMAGE} .)
-    set_tests_properties(
-        wavelet
-        PROPERTIES
-        LABELS wavelet
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(NAME wavelet COMMAND wavelet "${CMAKE_CURRENT_SOURCE_DIR}/../images/gray.png" .)

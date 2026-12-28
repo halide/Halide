@@ -6,9 +6,21 @@ on:
     branches: [ main ]
   release:
     types: [ published ]
+  pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review, labeled ]
 
 concurrency:
-  group: '${{ github.workflow }}-${{ github.event.pull_request.head.label || github.head_ref || github.ref }}'
+  # Route skipped runs (draft, ci:skip, missing ci:pip, or unrelated
+  # labeled events) into a separate group so they can never cancel a real
+  # wheel-build run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.head_ref || github.ref }}${{
+    (github.event_name == 'pull_request' && (
+      github.event.pull_request.draft
+      || contains(github.event.pull_request.labels.*.name, 'ci:skip')
+      || !contains(github.event.pull_request.labels.*.name, 'ci:pip')
+      || (github.event.action == 'labeled' && github.event.label.name != 'ci:pip')
+    )) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -16,9 +28,21 @@ permissions:
 
 jobs:
   build-halide-bin:
+    if: >-
+      github.event_name == 'push'
+      || github.event_name == 'release'
+      || github.event_name == 'workflow_dispatch'
+      || (github.event_name == 'pull_request'
+          && (github.event.action != 'labeled' || github.event.label.name == 'ci:pip')
+          && !github.event.pull_request.draft
+          && !contains(github.event.pull_request.labels.*.name, 'ci:skip')
+          && contains(github.event.pull_request.labels.*.name, 'ci:pip')
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.actor != 'dependabot[bot]')
     name: Build halide-bin for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -44,8 +68,10 @@ jobs:
           fetch-tags: true
 
       - uses: astral-sh/setup-uv@v7
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: lukka/get-cmake@v4.4.2
+        with:
+          enable-cache: false
+      - uses: ./.github/actions/setup-msvc
+      - uses: lukka/get-cmake@v4.5.2
         with:
           cmakeVersion: "~3.28.0"
 
@@ -80,7 +106,7 @@ jobs:
       #- uses: mxschmitt/action-tmate@v3
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3.1
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: python_bindings/halide-bin
         env:
@@ -112,12 +138,14 @@ jobs:
         with:
           name: wheels-bin-${{ matrix.platform_tag }}
           path: ./wheelhouse/*.whl
+          retention-days: 7
 
   build-wheels:
     name: Build Halide wheels for ${{ matrix.platform_tag }}
     needs: [build-halide-bin, build-runtime-wheels]
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -142,8 +170,8 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: lukka/get-cmake@v4.4.2
+      - uses: ./.github/actions/setup-msvc
+      - uses: lukka/get-cmake@v4.5.2
         with:
           cmakeVersion: "~3.28.0"
 
@@ -179,7 +207,7 @@ jobs:
       #- uses: mxschmitt/action-tmate@v3
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3.1
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: python_bindings/halide
         env:
@@ -237,12 +265,14 @@ jobs:
         with:
           name: wheels-${{ matrix.platform_tag }}
           path: ./wheelhouse/*.whl
+          retention-days: 7
 
   build-runtime-wheels:
     name: Build halide-runtime wheels for ${{ matrix.platform_tag }}
     needs: build-halide-bin
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -267,8 +297,8 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - uses: ilammy/msvc-dev-cmd@v1
-      - uses: lukka/get-cmake@v4.4.2
+      - uses: ./.github/actions/setup-msvc
+      - uses: lukka/get-cmake@v4.5.2
         with:
           cmakeVersion: "~3.28.0"
 
@@ -291,7 +321,7 @@ jobs:
       ########################################################################
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@v4.3.1
+        uses: pypa/cibuildwheel@v4.4.0
         with:
           package-dir: python_bindings/halide-runtime
         env:
@@ -323,11 +353,13 @@ jobs:
         with:
           name: wheels-runtime-${{ matrix.platform_tag }}
           path: ./wheelhouse/*.whl
+          retention-days: 7
 
   build-abi3-consumers:
     name: Build abi3 consumers on 3.12 (${{ matrix.platform_tag }})
     needs: [build-wheels, build-runtime-wheels]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -348,7 +380,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
-      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          enable-cache: false
+      - uses: ./.github/actions/setup-msvc
       - uses: actions/download-artifact@v8
         with:
           name: wheels-bin-${{ matrix.platform_tag }}
@@ -380,11 +414,13 @@ jobs:
         with:
           name: abi3-consumers-${{ matrix.platform_tag }}
           path: abi3-modules/
+          retention-days: 7
 
   test-abi3:
     name: Test unchanged abi3 artifacts on ${{ matrix.python }} (${{ matrix.platform_tag }})
     needs: build-abi3-consumers
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -419,6 +455,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
       - uses: actions/download-artifact@v8
         with:
           name: wheels-bin-${{ matrix.platform_tag }}
@@ -452,9 +490,10 @@ jobs:
 
   publish:
     name: Publish on PyPI
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'release'
     needs: test-abi3
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       id-token: write
     env:

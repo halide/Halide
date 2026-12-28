@@ -36,14 +36,7 @@ target_link_libraries(harris_filter PRIVATE Halide::ImageIO harris_pipeline harr
 add_custom_target(harris DEPENDS harris_filter)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgba.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME harris_filter COMMAND harris_filter ${IMAGE} out.png)
-    set_tests_properties(
-        harris_filter
-        PROPERTIES
-        LABELS harris
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME harris_filter
+    COMMAND harris_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgba.png" out-harris.png
+)

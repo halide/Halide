@@ -17,7 +17,7 @@ if (NOT DEFINED HEXAGON_TOOLS_VER AND DEFINED ENV{HEXAGON_TOOLS_VER})
     set(HEXAGON_TOOLS_VER "$ENV{HEXAGON_TOOLS_VER}")
 endif ()
 
-if (NOT DEFINED HEXAGON_TOOLS_VER)
+if (NOT DEFINED HEXAGON_TOOLS_VER AND HEXAGON_SDK_ROOT)
     # No other way to list a directory; no need for CONFIGURE_DEPENDS here
     # since this is just used to initialize a cache variable.
     file(GLOB tools_versions  # nolint
@@ -34,13 +34,39 @@ set(HEXAGON_TOOLS_VER "${HEXAGON_TOOLS_VER}" CACHE STRING "Version of the Hexago
 set(HEXAGON_TOOLS_ROOT "${HEXAGON_SDK_ROOT}/tools/HEXAGON_Tools/${HEXAGON_TOOLS_VER}")
 
 ##
-# Set known paths
+# Find Hexagon toolchain and QAIC compiler
 
-set(HEXAGON_TOOLCHAIN ${HEXAGON_SDK_ROOT}/build/cmake/hexagon_toolchain.cmake)
-set(HEXAGON_QAIC ${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic/Ubuntu16/qaic)
+find_file(
+    HEXAGON_TOOLCHAIN
+    NAMES hexagon_toolchain.cmake
+    HINTS "${HEXAGON_SDK_ROOT}/build/cmake"
+    NO_DEFAULT_PATH
+)
 
-set(ANDROID_NDK_ROOT ${HEXAGON_SDK_ROOT}/tools/android-ndk-r19c)
-set(ANDROID_NDK_TOOLCHAIN ${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake)
+find_program(
+    HEXAGON_QAIC
+    NAMES qaic
+    HINTS "${HEXAGON_SDK_ROOT}/ipc/fastrpc/qaic"
+    PATH_SUFFIXES bin Ubuntu Ubuntu16
+)
+
+##
+# Find Android NDK
+
+find_path(
+    ANDROID_NDK_ROOT
+    NAMES build/cmake/android.toolchain.cmake
+    HINTS ENV ANDROID_NDK_ROOT ENV ANDROID_NDK_HOME
+    PATHS "${HEXAGON_SDK_ROOT}/tools/android-ndk-r19c"
+    NO_DEFAULT_PATH
+)
+
+find_file(
+    ANDROID_NDK_TOOLCHAIN
+    NAMES android.toolchain.cmake
+    HINTS "${ANDROID_NDK_ROOT}/build/cmake"
+    NO_DEFAULT_PATH
+)
 
 ##
 # Find ISS wrapper library and headers
@@ -68,8 +94,11 @@ find_package_handle_standard_args(
         HEXAGON_SDK_ROOT
         HEXAGON_TOOLS_ROOT
         HEXAGON_TOOLCHAIN
+        HEXAGON_QAIC
         HEXAGON_ISS_WRAPPER_LIBRARY
         HEXAGON_ISS_WRAPPER_INCLUDE_DIRECTORY
+        ANDROID_NDK_ROOT
+        ANDROID_NDK_TOOLCHAIN
     HANDLE_COMPONENTS
 )
 

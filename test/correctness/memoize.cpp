@@ -747,6 +747,27 @@ int main(int argc, char **argv) {
 
         assert(call_count == 8);
     }
+
+    {
+        // Parameters of different sizes in the cache key
+        Param<uint8_t> a;
+        Param<int32_t> b;
+        Var x;
+        Func f, g;
+        f(x) = cast<int>(a) + b + x;
+        f.compute_root().memoize();
+        g(x) = f(x);
+        b.set(0);
+        for (int i = 0; i < 10; i++) {
+            a.set(i);
+            Buffer<int> out = g.realize({1});
+            if (out(0) != i) {
+                printf("Memoized result for a = %d was %d\n", i, out(0));
+                return 1;
+            }
+        }
+    }
+
     Internal::JITSharedRuntime::release_all();
 
     printf("Success!\n");

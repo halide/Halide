@@ -110,6 +110,14 @@ protected:
     }
 };
 
+string ring_buffer_counter(const string &func) {
+    return func + ".ring_buffer.count";
+}
+
+bool is_ring_buffer_counter(const string &name) {
+    return name.find(".ring_buffer.count") != string::npos;
+}
+
 class GenerateProducerBody : public NoOpCollapsingMutator {
 protected:
     const string &func;
@@ -189,8 +197,8 @@ protected:
         if (starts_with(op->name, func + ".folding_semaphore.") && ends_with(op->name, ".head")) {
             // This is a counter associated with the producer side of a storage-folding semaphore. Keep it.
             return op;
-        } else if (starts_with(op->name, func + ".ring_buffer.")) {
-            // This is a counter associated with the producer side of a ring buffering.
+        } else if (ring_counters.count(op->name)) {
+            // This is a ring buffer counter that the producer reads. Keep it.
             return op;
         } else {
             return Evaluate::make(0);
@@ -268,12 +276,13 @@ protected:
     }
 
     map<string, vector<string>> &cloned_acquires;
+    const set<string> &ring_counters;
     set<string> inner_semaphores;
     set<string> inner_realizes;
 
 public:
-    GenerateProducerBody(const string &f, const vector<Expr> &s, map<string, vector<string>> &a)
-        : func(f), sema(s), cloned_acquires(a) {
+    GenerateProducerBody(const string &f, const vector<Expr> &s, map<string, vector<string>> &a, const set<string> &r)
+        : func(f), sema(s), cloned_acquires(a), ring_counters(r) {
     }
 };
 
@@ -410,8 +419,54 @@ protected:
             sema_vars.push_back(Variable::make(type_of<halide_semaphore_t *>(), sema_names.back()));
         }
 
-        Stmt producer = GenerateProducerBody(name, sema_vars, cloned_acquires)(body);
+        // Find the ring buffer counters the producer reads.
+        set<string> ring_counters, inner_allocations;
+        bool in_producer = false;
+        visit_with(
+            body,
+            [&](auto *self, const ProducerConsumer *op) {
+                ScopedValue<bool> s(in_producer, in_producer || (op->is_producer && op->name == name));
+                self->visit_base(op);
+            },
+            [&](auto *self, const Load *op) {
+                if (in_producer && is_ring_buffer_counter(op->name)) {
+                    ring_counters.insert(op->name);
+                }
+                self->visit_base(op);
+            },
+            [&](auto *self, const Allocate *op) {
+                inner_allocations.insert(op->name);
+                self->visit_base(op);
+            });
+
+        Stmt producer = GenerateProducerBody(name, sema_vars, cloned_acquires, ring_counters)(body);
         Stmt consumer = GenerateConsumerBody(name, sema_vars)(body);
+
+        // The producer gets a private copy of any of those counters that
+        // live outside the fork and that the consumer also updates.
+        map<string, string> private_counters;
+        visit_with(consumer, [&](auto *self, const Store *op) {
+            if (ring_counters.count(op->name) && !inner_allocations.count(op->name)) {
+                private_counters.emplace(op->name, op->name + unique_name('_'));
+            }
+            self->visit_base(op);
+        });
+        producer = mutate_with(
+            producer,
+            [&](auto *self, const Load *op) -> Expr {
+                auto it = private_counters.find(op->name);
+                if (it == private_counters.end()) {
+                    return self->visit_base(op);
+                }
+                return Load::make(op->type, it->second, self->mutate(op->index));
+            },
+            [&](auto *self, const Store *op) -> Stmt {
+                auto it = private_counters.find(op->name);
+                if (it == private_counters.end()) {
+                    return self->visit_base(op);
+                }
+                return Store::make(it->second, self->mutate(op->value), self->mutate(op->index));
+            });
 
         // Recurse on both sides
         producer = mutate(producer);
@@ -420,24 +475,41 @@ protected:
         // Run them concurrently
         body = Fork::make(producer, consumer);
 
+        for (const auto &[c, private_c] : private_counters) {
+            body = Block::make(Store::make(private_c, Load::make(Int(32), c, 0), 0), body);
+            body = Allocate::make(private_c, Int(32), MemoryType::Stack, {}, const_true(), body);
+        }
+
         for (const string &sema_name : sema_names) {
             // Make a semaphore on the stack
             Expr sema_space = Call::make(type_of<halide_semaphore_t *>(), "halide_make_semaphore",
                                          {0}, Call::Extern);
-
-            // If there's a nested async producer, we may have
-            // recursively cloned this semaphore inside the mutation
-            // of the producer and consumer.
-            const vector<string> &clones = cloned_acquires[sema_name];
-            for (const auto &i : clones) {
-                body = CloneAcquire(sema_name, i)(body);
-                body = LetStmt::make(i, sema_space, body);
-            }
-
-            body = LetStmt::make(sema_name, sema_space, body);
+            body = define_semaphore(sema_name, sema_space, body);
         }
 
         return body;
+    }
+
+    Stmt define_semaphore(const string &name, const Expr &value, Stmt body) {
+        // If there's a nested async producer, we may have recursively cloned
+        // this semaphore inside the mutation of the body.
+        auto it = cloned_acquires.find(name);
+        if (it != cloned_acquires.end()) {
+            for (const auto &clone : it->second) {
+                body = CloneAcquire(name, clone)(body);
+                body = LetStmt::make(clone, value, body);
+            }
+            cloned_acquires.erase(it);
+        }
+        return LetStmt::make(name, value, body);
+    }
+
+    Stmt visit(const LetStmt *op) override {
+        const Call *call = op->value.as<Call>();
+        if (call && call->name == "halide_make_semaphore") {
+            return define_semaphore(op->name, op->value, mutate(op->body));
+        }
+        return IRMutator::visit(op);
     }
 
     Stmt visit(const HoistedStorage *op) override {
@@ -637,11 +709,12 @@ protected:
             }
 
             return body;
+        } else if (is_producer && (body.as<Block>() || body.as<Realize>())) {
+            // We don't push produce nodes into blocks or realizations. Work
+            // inside a realization (e.g. releasing a ring buffer slot) may
+            // be part of the producer's work.
+            return ProducerConsumer::make(name, is_producer, body);
         } else if (body.as<Block>()) {
-            if (is_producer) {
-                // We don't push produce nodes into blocks
-                return ProducerConsumer::make(name, is_producer, body);
-            }
             vector<Stmt> sub_stmts = Block::to_vector(body);
             for (Stmt &s : sub_stmts) {
                 if (uses_vars.check_stmt(s)) {
@@ -690,6 +763,8 @@ protected:
 
     Stmt visit(const Provide *op) override {
         if (op->name == func_name) {
+            Stmt s = IRMutator::visit(op);
+            op = s.as<Provide>();
             std::vector<Expr> args = op->args;
             args.push_back(ring_buffer_index);
             return op->with(op->values, args, op->predicate);
@@ -720,18 +795,7 @@ class InjectRingBuffering : public IRMutator {
 protected:
     using IRMutator::visit;
 
-    struct Loop {
-        std::string name;
-        Expr extent;
-
-        Loop(std::string n, Expr e)
-            : name(std::move(n)), extent(std::move(e)) {
-        }
-    };
-
     const map<string, Function> &env;
-    std::vector<Loop> loops;
-    std::map<std::string, int> hoist_storage_loop_index;
 
     Stmt visit(const Realize *op) override {
         Stmt body = mutate(op->body);
@@ -741,18 +805,16 @@ protected:
             // For the ring buffering we expand the storage by adding another dimension of
             // the range of [0, ring_buffer.extent].
             bounds.emplace_back(0, f.schedule().ring_buffer());
-            // Build an index for accessing ring buffer as a linear combination of all
-            // loop variables between the storage location (defined by the HoistStorage loop level)
-            // and corresponding Realize node.
-            int loop_index = hoist_storage_loop_index[op->name] + 1;
-            Expr current_index = Variable::make(Int(32), loops[loop_index].name);
-            while (++loop_index < (int)loops.size()) {
-                current_index = current_index * loops[loop_index].extent +
-                                Variable::make(Int(32), loops[loop_index].name);
-            }
-            current_index = current_index % f.schedule().ring_buffer();
+            // Index the ring buffer by the number of realizations so far, so
+            // that consecutive realizations use distinct slots even when
+            // some loop iterations skip the realization. Each side of an
+            // async fork gets its own copy of the counter.
+            string counter = ring_buffer_counter(f.name());
+            Expr count = Load::make(Int(32), counter, 0);
+            Expr current_index = count % f.schedule().ring_buffer();
             // Adds an extra index for to the all of the references of f.
             body = UpdateIndices(op->name, current_index)(body);
+            body = Block::make(body, Store::make(counter, count + 1, 0));
 
             if (f.schedule().async()) {
                 Expr sema_var = Variable::make(type_of<halide_semaphore_t *>(), f.name() + ".folding_semaphore.ring_buffer");
@@ -767,27 +829,24 @@ protected:
     }
 
     Stmt visit(const HoistedStorage *op) override {
-        // Store the index of the last loop we encountered.
-        hoist_storage_loop_index[op->name] = loops.size() - 1;
         Function f = env.find(op->name)->second;
 
-        Stmt mutated = mutate(op->body);
-        mutated = op->with(mutated);
+        Stmt body = mutate(op->body);
+
+        if (f.schedule().ring_buffer().defined()) {
+            string counter = ring_buffer_counter(f.name());
+            body = Block::make(Store::make(counter, 0, 0), body);
+            body = Allocate::make(counter, Int(32), MemoryType::Stack, {}, const_true(), body);
+        }
+
+        Stmt mutated = op->with(body);
 
         if (f.schedule().async() && f.schedule().ring_buffer().defined()) {
             // Make a semaphore on the stack
             Expr sema_space = Call::make(type_of<halide_semaphore_t *>(), "halide_make_semaphore",
-                                         {2}, Call::Extern);
+                                         {f.schedule().ring_buffer()}, Call::Extern);
             mutated = LetStmt::make(f.name() + std::string(".folding_semaphore.ring_buffer"), sema_space, mutated);
         }
-        hoist_storage_loop_index.erase(op->name);
-        return mutated;
-    }
-
-    Stmt visit(const For *op) override {
-        loops.emplace_back(op->name, op->extent());
-        Stmt mutated = IRMutator::visit(op);
-        loops.pop_back();
         return mutated;
     }
 

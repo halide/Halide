@@ -17,10 +17,7 @@ license = "MIT"
 readme = "README.md"
 requires-python = ">=3.12"
 dynamic = ['version', 'dependencies']
-dependencies = [
-  "imageio>=2",
-  "pillow; platform_machine == 'armv8l' or platform_machine == 'armv7l'",
-]
+dependencies = ["imageio>=2"]
 keywords = [
   "array",
   "compiler",

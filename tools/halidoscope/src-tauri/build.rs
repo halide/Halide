@@ -45,9 +45,11 @@ fn generate_trace_packet_bindings() -> Result<(), Box<dyn std::error::Error>> {
     // Flag to cargo that we only need to rerun bindgen if HalideRuntime.h's contents have changed.
     println!("cargo:rerun-if-changed={}", header.display());
 
+    // Leave bindgen in its default C mode rather than passing `-x c++`: we only need
+    // `halide_trace_packet_t`'s C data layout, and C++ mode pulls in MSVC's STL headers
+    // (`yvals_core.h`) on Windows, which reject older libclang versions with STL1000.
     let bindings = bindgen::Builder::default()
         .header(header.to_string_lossy())
-        .clang_args(["-x", "c++", "-std=c++17"])
         .allowlist_type("halide_trace_packet_t")
         .with_codegen_config(bindgen::CodegenConfig::TYPES | bindgen::CodegenConfig::VARS)
         .derive_default(true)

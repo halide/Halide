@@ -982,6 +982,10 @@ WEAK int unwrap_buffer(struct halide_buffer_t *buf) {
     return halide_error_code_success;
 }
 
+extern "C" {
+WEAK void halide_internal_register_ucrt_stdio_flush();
+}
+
 WEAK void D3D12LoadDependencies(void *user_context) {
     TRACELOG;
 
@@ -3416,6 +3420,8 @@ WEAK int halide_d3d12compute_device_free(void *user_context, halide_buffer_t *bu
 WEAK int halide_d3d12compute_initialize_kernels(void *user_context, void **state_ptr, const char *source, int source_size) {
     TRACELOG;
 
+    halide_internal_register_ucrt_stdio_flush();
+
     D3D12ContextHolder d3d12_context(user_context, true);
 
     int error = halide_error_code_generic_error;
@@ -4452,7 +4458,9 @@ WEAK halide_device_interface_impl_t d3d12compute_device_interface_impl = {
     halide_d3d12compute_device_slice,
     halide_d3d12compute_device_release_crop,
     halide_d3d12compute_wrap_buffer,
-    halide_d3d12compute_detach_buffer};
+    halide_d3d12compute_detach_buffer,
+    nullptr,
+};
 
 WEAK halide_device_interface_t d3d12compute_device_interface = {
     halide_device_malloc,
@@ -4488,7 +4496,9 @@ WEAK halide_device_interface_impl_t d3d12compute_image_device_interface_impl = {
     halide_d3d12compute_device_slice,
     halide_d3d12compute_device_release_crop,
     halide_d3d12compute_wrap_buffer,
-    halide_d3d12compute_detach_buffer};
+    halide_d3d12compute_detach_buffer,
+    nullptr,
+};
 
 WEAK halide_device_interface_t d3d12compute_image_device_interface = {
     halide_device_malloc,

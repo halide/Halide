@@ -4,7 +4,6 @@ include ../support/Makefile.inc
 
 build: $(BIN)/$(HL_TARGET)/process
 
-TIMING_ITERATIONS ?= 5
 
 $(GENERATOR_BIN)/camera_pipe.generator: camera_pipe_generator.cpp $(GENERATOR_DEPS)
 	@mkdir -p $(@D)
@@ -24,7 +23,7 @@ $(BIN)/%/process: process.cpp $(BIN)/%/camera_pipe.a $(BIN)/%/camera_pipe_auto_s
 
 $(BIN)/%/out.png: $(BIN)/%/process
 	@mkdir -p $(@D)
-	$(BIN)/$*/process $(IMAGES)/bayer_raw.png 3700 2.0 50 1.0 $(TIMING_ITERATIONS) $@ $(BIN)/$*/h_auto.png
+	$(BIN)/$*/process $(IMAGES)/bayer_raw.png 3700 2.0 50 1.0 $@
 
 clean:
 	rm -rf $(BIN)

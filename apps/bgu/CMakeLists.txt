@@ -44,14 +44,7 @@ target_link_libraries(bgu_filter PRIVATE Halide::ImageIO bgu_pipeline bgu_auto_s
 add_custom_target(bgu DEPENDS bgu_filter)
 
 # Test that the app actually works!
-set(IMAGE ${CMAKE_CURRENT_LIST_DIR}/../images/rgb.png)
-if (EXISTS ${IMAGE})
-    add_test(NAME bgu_filter COMMAND bgu_filter ${IMAGE} out.png)
-    set_tests_properties(
-        bgu_filter
-        PROPERTIES
-        LABELS bgu
-        PASS_REGULAR_EXPRESSION "Success!"
-        SKIP_REGULAR_EXPRESSION "\\[SKIP\\]"
-    )
-endif ()
+add_test(
+    NAME bgu_filter
+    COMMAND bgu_filter "${CMAKE_CURRENT_SOURCE_DIR}/../images/rgb.png" out-bgu.png
+)

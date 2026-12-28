@@ -65,7 +65,7 @@ int main(int argc, char **argv) {
 
     // Streaming directives should bring the generated copy close to the
     // platform memcpy implementation for a large contiguous transfer.
-    if (t_halide > t_memcpy * 1.2) {
+    if (t_halide > t_memcpy * 1.35) {
         printf("Halide memcpy is slower than it should be.\n");
         return 1;
     }

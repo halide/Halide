@@ -251,6 +251,24 @@ public:
     std::set<size_t> conditionally_used_funcs;
 };
 
+class CollectVars : public IRGraphVisitor {
+    using IRGraphVisitor::visit;
+
+    const Scope<> &candidates;
+    std::set<std::string> &found;
+
+    void visit(const Variable *op) override {
+        if (candidates.contains(op->name)) {
+            found.insert(op->name);
+        }
+    }
+
+public:
+    CollectVars(const Scope<> &candidates, std::set<std::string> &found)
+        : candidates(candidates), found(found) {
+    }
+};
+
 class SkipStages : public IRMutator {
 public:
     SkipStages(const SkipStagesAnalysis &analysis, const std::vector<std::string> &name_for_id)
@@ -283,29 +301,53 @@ protected:
         Expr loaded;
     };
 
+    struct FuncKey {
+        size_t id;
+        // 0 for the live realization of Func `id`; > 0 for a lifted
+        // branch-local flag helper shared by outer-realized Funcs.
+        size_t instance = 0;
+
+        bool operator<(const FuncKey &other) const {
+            if (id != other.id) {
+                return id < other.id;
+            }
+            return instance < other.instance;
+        }
+    };
+
+    size_t next_branch_instance = 0;
+
     // Conditions for each Func that describe how it is used in the Stmt just
     // mutated, and any Stmts that come after it in the same enclosing loop
     // body. (TODO: worry about fork)
-    std::map<size_t, FuncInfo> func_info;
+    std::map<FuncKey, FuncInfo> func_info;
 
     // Might there be nested lets with the same name? Set to true if we ever
     // stamp down a .used let more than once for the same Func.
     bool need_uniquify = false;
 
-    // Func ids for which we have ever stamped down a .used or .loaded let.
-    std::set<size_t> lets_emitted;
+    // Func keys for which we have ever stamped down a .used or .loaded let.
+    std::set<FuncKey> lets_emitted;
 
     // Have we made use of .used or .loaded vars that haven't been wrapped in a
     // LetStmt yet (while iterating from inside out)?
     bool inner_unbound_use_of_used_or_loaded_vars = false;
 
     // Information about called funcs in the value field of let nodes
-    std::map<std::string, std::map<size_t, FuncInfo>> let_value_func_info;
+    std::map<std::string, std::map<FuncKey, FuncInfo>> let_value_func_info;
 
     Stmt emit_defs(Stmt stmt) {
-        for (auto &p : func_info) {
-            stmt = LetStmt::make(used_var_name(p.first), simplify(p.second.used), stmt);
-            stmt = LetStmt::make(loaded_var_name(p.first), simplify(p.second.loaded), stmt);
+        return emit_defs(std::move(stmt), func_info);
+    }
+
+    Stmt emit_defs(Stmt stmt, const std::map<FuncKey, FuncInfo> &info) {
+        for (const auto &p : info) {
+            if (p.second.used.defined()) {
+                stmt = LetStmt::make(used_var_name(p.first), simplify(p.second.used), stmt);
+            }
+            if (p.second.loaded.defined()) {
+                stmt = LetStmt::make(loaded_var_name(p.first), simplify(p.second.loaded), stmt);
+            }
             need_uniquify |= !lets_emitted.insert(p.first).second;
         }
         return stmt;
@@ -340,8 +382,9 @@ protected:
             auto it = analysis.func_id.find(v->name);
             internal_assert(it != analysis.func_id.end());
             size_t func = it->second;
-            if (func_info.find(func) != func_info.end()) {
-                return Call::make(op->type, Call::if_then_else, {loaded_var(func), Expr(op), make_zero(op->type)}, Call::PureIntrinsic);
+            FuncKey key{func};
+            if (func_info.find(key) != func_info.end()) {
+                return Call::make(op->type, Call::if_then_else, {loaded_var(key), Expr(op), make_zero(op->type)}, Call::PureIntrinsic);
             } else {
                 // Not in the func info map, so it must be unconditionally used.
                 return op;
@@ -353,7 +396,7 @@ protected:
             size_t id = analysis.func_id.at(op->name);
             if (!analysis.unconditionally_used_funcs.count(id)) {
                 // We're unconditionally used. Clobber any existing info.
-                func_info[id] = FuncInfo{const_true(), const_true()};
+                func_info[{id}] = FuncInfo{const_true(), const_true()};
             }
         }
         return e;
@@ -366,7 +409,7 @@ protected:
                 !analysis.unconditionally_used_funcs.count(it->second)) {
                 // Conservatively assume any use of a .buffer symbol depends on
                 // the Func being allocated and the values being correct.
-                func_info[it->second] = FuncInfo{const_true(), const_true()};
+                func_info[{it->second}] = FuncInfo{const_true(), const_true()};
             }
         }
         if (auto it = let_value_func_info.find(op->name);
@@ -412,11 +455,19 @@ protected:
         return select(c, t, f);
     }
 
-    void merge_func_info(std::map<size_t, FuncInfo> *old,
-                         const std::map<size_t, FuncInfo> &new_info,
+    void merge_func_info(std::map<FuncKey, FuncInfo> *old,
+                         const std::map<FuncKey, FuncInfo> &new_info,
                          const Expr &used = Expr{},
                          const Expr &evaluated = Expr{}) {
         for (const auto &it : new_info) {
+            if (it.first.instance != 0) {
+                // Lifted branch-flag helpers have globally unique keys and
+                // represent branch-local predicates; enclosing conditions are
+                // ANDed into the outer-realized Funcs that reference them.
+                auto [p, inserted] = old->try_emplace(it.first, it.second);
+                internal_assert(inserted);
+                continue;
+            }
             FuncInfo fi = it.second;
             if (used.defined()) {
                 fi.used = make_and(fi.used, used);
@@ -482,16 +533,16 @@ protected:
             return IRMutator::visit(op);
         }
 
-        std::map<size_t, FuncInfo> old;
+        std::map<FuncKey, FuncInfo> old;
         old.swap(func_info);
         mutate(op->true_value);
-        std::map<size_t, FuncInfo> true_info;
+        std::map<FuncKey, FuncInfo> true_info;
         true_info.swap(func_info);
         mutate(op->false_value);
         // func_info now holds the false-branch info.
 
-        auto merge_into_old = [&](size_t id, const Expr &u, const Expr &l) {
-            auto [q, inserted] = old.try_emplace(id, FuncInfo{u, l});
+        auto merge_into_old = [&](FuncKey key, const Expr &u, const Expr &l) {
+            auto [q, inserted] = old.try_emplace(key, FuncInfo{u, l});
             if (!inserted) {
                 q->second.used = make_or(q->second.used, u);
                 q->second.loaded = make_or(q->second.loaded, l);
@@ -499,8 +550,8 @@ protected:
         };
 
         for (auto &p : func_info) {
-            size_t id = p.first;
-            auto it_t = true_info.find(id);
+            FuncKey key = p.first;
+            auto it_t = true_info.find(key);
             Expr u, l;
             // Select evaluates both sides but only uses one, so `loaded` is
             // the unconditional OR of the two branches while `used` is gated
@@ -513,16 +564,16 @@ protected:
                 u = make_and(p.second.used, !op->condition);
                 l = p.second.loaded;
             }
-            merge_into_old(id, u, l);
+            merge_into_old(key, u, l);
         }
-        // The ids left in true_info are the ones that were only touched
+        // The keys left in true_info are the ones that were only touched
         // on the true branch (the ones present in both branches were
         // combined and erased in the loop above).
         for (auto &p : true_info) {
-            size_t id = p.first;
+            FuncKey key = p.first;
             Expr u = make_and(p.second.used, op->condition);
             Expr l = p.second.loaded;
-            merge_into_old(id, u, l);
+            merge_into_old(key, u, l);
         }
         func_info.clear();
         old.swap(func_info);
@@ -531,10 +582,132 @@ protected:
         return op;
     }
 
-    Stmt mutate_conditional_stmt(const Stmt &s, const Expr &condition) {
-        std::map<size_t, FuncInfo> old;
+    Stmt mutate_conditional_stmt(const Stmt &s, const Expr &condition, bool is_branch = false) {
+        std::map<FuncKey, FuncInfo> old;
         old.swap(func_info);
         Stmt stmt = mutate(s);
+        if (is_branch && !in_vector_loop && !in_sliding_loop()) {
+            // For Funcs realized inside this branch (instance == 0 and not in
+            // ids_in_realize), their Realize and Produce nodes live strictly
+            // inside the branch, so define their .used and .loaded vars at the
+            // branch's top. Lifting them out instead would AND in the enclosing
+            // branch condition (e.g. negations of earlier specializations) and
+            // merge them with realizations in other branches, preventing dead
+            // realizations in a branch from being skipped. Funcs realized
+            // outside the branch (and any lifted helpers from nested branches)
+            // stay in func_info so outer-realized Funcs still get the branch
+            // condition ANDed in by merge_func_info below.
+            std::map<FuncKey, FuncInfo> inner;
+            Scope<> inner_vars;
+            for (auto it = func_info.begin(); it != func_info.end();) {
+                if (it->first.instance == 0 && !ids_in_realize.count(it->first.id)) {
+                    // Realized inside this branch: emit locally at branch top.
+                    it->second.used = simplify(it->second.used);
+                    it->second.loaded = simplify(it->second.loaded);
+                    inner_vars.push(used_var_name(it->first));
+                    inner_vars.push(loaded_var_name(it->first));
+                    inner.insert(*it);
+                    it = func_info.erase(it);
+                } else {
+                    // Realized outside this branch (or a lifted helper from a
+                    // nested branch): keep in func_info to lift out.
+                    ++it;
+                }
+            }
+            if (!inner.empty()) {
+                stmt = emit_defs(stmt, inner);
+                if (!func_info.empty()) {
+                    // inner's defs may reference outer vars still in func_info
+                    // (e.g. a consumer or lifted helper from a nested branch).
+                    inner_unbound_use_of_used_or_loaded_vars = true;
+                }
+                // Outer-realized Funcs (and nested-branch helpers) remaining in
+                // func_info may refer to the branch-local vars just emitted.
+                // Lift only the transitively needed inner flags as shared
+                // LetStmt entries under fresh branch instance keys rather than
+                // substituting their bodies into each outer Func, which would
+                // blow up on diamond DAGs or when many outer Funcs share inner
+                // stages.
+                std::set<std::string> needed;
+                CollectVars collector(inner_vars, needed);
+                for (const auto &p : func_info) {
+                    if (p.second.used.defined()) {
+                        collector(p.second.used);
+                    }
+                    if (p.second.loaded.defined()) {
+                        collector(p.second.loaded);
+                    }
+                }
+                if (!needed.empty()) {
+                    // Ascending id order (producers before consumers) discovers
+                    // all transitive dependencies in a single pass.
+                    for (const auto &in : inner) {
+                        if (needed.count(used_var_name(in.first))) {
+                            collector(in.second.used);
+                        }
+                        if (needed.count(loaded_var_name(in.first))) {
+                            collector(in.second.loaded);
+                        }
+                    }
+
+                    // Descending id order (consumers before producers) lets us
+                    // fold constants and bare variable aliases inline while
+                    // lifting compound predicates as shared FuncKey LetStmts.
+                    // Every entry in renames is a 1-node Expr (const or
+                    // Variable), so substitute(renames, ...) cannot grow IR.
+                    const size_t first_new_instance = next_branch_instance + 1;
+                    std::map<std::string, Expr> renames;
+                    auto lift_flag = [&](size_t id, const std::string &orig_name, const Expr &expr, bool is_used) {
+                        Expr val = expr;
+                        if (expr_uses_vars(val, inner_vars)) {
+                            val = substitute(renames, common_subexpression_elimination(val));
+                            val = simplify(val);
+                        }
+                        if (is_const(val) || val.as<Variable>()) {
+                            renames.emplace(orig_name, std::move(val));
+                        } else {
+                            FuncKey key{id, ++next_branch_instance};
+                            if (is_used) {
+                                func_info[key].used = std::move(val);
+                                renames.emplace(orig_name, used_var(key));
+                            } else {
+                                func_info[key].loaded = std::move(val);
+                                renames.emplace(orig_name, loaded_var(key));
+                            }
+                            inner_unbound_use_of_used_or_loaded_vars = true;
+                        }
+                    };
+                    for (auto it = inner.rbegin(); it != inner.rend(); ++it) {
+                        const std::string l_name = loaded_var_name(it->first);
+                        if (needed.count(l_name)) {
+                            lift_flag(it->first.id, l_name, it->second.loaded, false);
+                        }
+                        const std::string u_name = used_var_name(it->first);
+                        if (needed.count(u_name)) {
+                            lift_flag(it->first.id, u_name, it->second.used, true);
+                        }
+                    }
+
+                    for (auto &p : func_info) {
+                        if (p.first.instance >= first_new_instance) {
+                            continue;
+                        }
+                        for (Expr *e : {&p.second.used, &p.second.loaded}) {
+                            if (!e->defined() || !expr_uses_vars(*e, inner_vars)) {
+                                continue;
+                            }
+                            Expr orig = *e;
+                            *e = substitute(renames, common_subexpression_elimination(*e));
+                            if (!e->same_as(orig)) {
+                                *e = simplify(*e);
+                            }
+                            internal_assert(!expr_uses_vars(*e, inner_vars))
+                                << "Unbound branch-local skip-stages var in: " << *e << "\n";
+                        }
+                    }
+                }
+            }
+        }
         merge_func_info(&old, func_info, condition, condition);
         old.swap(func_info);
         return stmt;
@@ -546,10 +719,10 @@ protected:
             return IRMutator::visit(op);
         }
 
-        Stmt then_case = mutate_conditional_stmt(op->then_case, op->condition);
+        Stmt then_case = mutate_conditional_stmt(op->then_case, op->condition, true);
         Stmt else_case;
         if (op->else_case.defined()) {
-            else_case = mutate_conditional_stmt(op->else_case, !op->condition);
+            else_case = mutate_conditional_stmt(op->else_case, !op->condition, true);
         }
         mutate(op->condition);
         if (then_case.same_as(op->then_case) &&
@@ -576,7 +749,7 @@ protected:
 
         bool changed = false;
         if (op) {
-            std::map<size_t, FuncInfo> old;
+            std::map<FuncKey, FuncInfo> old;
             old.swap(func_info);
             // Use a separate sub func_info map while visiting the value, as
             // uses of Funcs in a let value don't necessarily mean direct
@@ -600,20 +773,20 @@ protected:
             internal_assert(body.defined());
             if (may_lift(op->value)) {
                 for (auto &it : func_info) {
-                    if (expr_uses_var(it.second.used, op->name)) {
+                    if (it.second.used.defined() && expr_uses_var(it.second.used, op->name)) {
                         it.second.used = Let::make(op->name, op->value, it.second.used);
                     }
-                    if (expr_uses_var(it.second.loaded, op->name)) {
+                    if (it.second.loaded.defined() && expr_uses_var(it.second.loaded, op->name)) {
                         it.second.loaded = Let::make(op->name, op->value, it.second.loaded);
                     }
                 }
             } else {
                 // Treat the let value as an unknown
                 for (auto &it : func_info) {
-                    if (expr_uses_var(it.second.used, op->name)) {
+                    if (it.second.used.defined() && expr_uses_var(it.second.used, op->name)) {
                         it.second.used = relax_over_var(it.second.used, op->name);
                     }
-                    if (expr_uses_var(it.second.loaded, op->name)) {
+                    if (it.second.loaded.defined() && expr_uses_var(it.second.loaded, op->name)) {
                         it.second.loaded = relax_over_var(it.second.loaded, op->name);
                     }
                 }
@@ -667,24 +840,40 @@ protected:
         return visit_let(op);
     }
 
-    std::string used_var_name(size_t id) {
-        return name_for_id[id] + ".used";
+    std::string used_var_name(FuncKey key) const {
+        if (key.instance == 0) {
+            return name_for_id[key.id] + ".used";
+        }
+        return name_for_id[key.id] + ".b" + std::to_string(key.instance) + ".used";
     }
 
-    Expr used_var(size_t id) {
-        return Variable::make(Bool(), used_var_name(id));
+    Expr used_var(FuncKey key) const {
+        return Variable::make(Bool(), used_var_name(key));
     }
 
-    std::string loaded_var_name(size_t id) {
-        return name_for_id[id] + ".loaded";
+    std::string loaded_var_name(FuncKey key) const {
+        if (key.instance == 0) {
+            return name_for_id[key.id] + ".loaded";
+        }
+        return name_for_id[key.id] + ".b" + std::to_string(key.instance) + ".loaded";
     }
 
-    Expr loaded_var(size_t id) {
-        return Variable::make(Bool(), loaded_var_name(id));
+    Expr loaded_var(FuncKey key) const {
+        return Variable::make(Bool(), loaded_var_name(key));
     }
 
     Scope<> in_realize;
     Scope<> in_realize_and_produce_or_consume;
+
+    // The ids of Funcs with a Realize node enclosing the current Stmt.
+    // A multiset because Funcs in a compute_with group share an id.
+    std::multiset<size_t> ids_in_realize;
+
+    // Are we inside a Func's realization outside its produce and consume nodes
+    // (e.g. a sliding window loop)?
+    bool in_sliding_loop() const {
+        return in_realize_and_produce_or_consume.size() < in_realize.size();
+    }
 
     Stmt visit(const ProducerConsumer *op) override {
         size_t id = analysis.func_id.at(op->name);
@@ -692,10 +881,11 @@ protected:
 
         if (op->is_producer && !unconditionally_used) {
             // The body of this is conditional, based on a yet-to-be defined symbolic value.
-            Expr used = used_var(id);
+            FuncKey key{id};
+            Expr used = used_var(key);
             Stmt body;
 
-            auto it = func_info.try_emplace(id, FuncInfo{const_false(), const_false()}).first;
+            auto it = func_info.try_emplace(key, FuncInfo{const_false(), const_false()}).first;
 
             // Save the info about how this Func is called. We don't
             // care about self-calls in the produce node.
@@ -721,8 +911,12 @@ protected:
 
             if (analysis.interesting_vars.count(op->name)) {
                 for (auto &p : func_info) {
-                    p.second.used = relax_over_calls(p.second.used, op->name);
-                    p.second.loaded = relax_over_calls(p.second.loaded, op->name);
+                    if (p.second.used.defined()) {
+                        p.second.used = relax_over_calls(p.second.used, op->name);
+                    }
+                    if (p.second.loaded.defined()) {
+                        p.second.loaded = relax_over_calls(p.second.loaded, op->name);
+                    }
                 }
             }
 
@@ -739,14 +933,17 @@ protected:
         Stmt body;
         {
             ScopedBinding<> bind(in_realize, op->name);
+            auto pos = ids_in_realize.insert(id);
             body = mutate(op->body);
+            ids_in_realize.erase(pos);
         }
         Expr condition = mutate(op->condition);
-        auto it = func_info.find(id);
+        FuncKey key{id};
+        auto it = func_info.find(key);
         if (it != func_info.end()) {
             if (!is_const_one(it->second.loaded)) {
                 inner_unbound_use_of_used_or_loaded_vars = true;
-                condition = condition && loaded_var(id);
+                condition = condition && loaded_var(key);
             }
         }
 
@@ -763,7 +960,7 @@ protected:
         bool old_inner_unbound_uses = inner_unbound_use_of_used_or_loaded_vars;
         inner_unbound_use_of_used_or_loaded_vars = false;
 
-        std::map<size_t, FuncInfo> old;
+        std::map<FuncKey, FuncInfo> old;
         old.swap(func_info);
 
         Stmt body;
@@ -771,10 +968,9 @@ protected:
         // There can't be calls in the min and extent, so no need to visit;
         // those.
 
-        const bool in_sliding_loop = in_realize_and_produce_or_consume.size() < in_realize.size();
         bool may_emit =
             !in_vector_loop &&
-            !in_sliding_loop &&
+            !in_sliding_loop() &&
             inner_unbound_use_of_used_or_loaded_vars;
 
         Stmt body_before = body;
@@ -785,11 +981,11 @@ protected:
         // Now relax all the conditions that depend on this loop variable.
         bool anything_depended_on_loop_var = false;
         for (auto &p : func_info) {
-            if (expr_uses_var(p.second.used, op->name)) {
+            if (p.second.used.defined() && expr_uses_var(p.second.used, op->name)) {
                 p.second.used = relax_over_var(p.second.used, op->name);
                 anything_depended_on_loop_var = true;
             }
-            if (expr_uses_var(p.second.loaded, op->name)) {
+            if (p.second.loaded.defined() && expr_uses_var(p.second.loaded, op->name)) {
                 p.second.loaded = relax_over_var(p.second.loaded, op->name);
                 anything_depended_on_loop_var = true;
             }

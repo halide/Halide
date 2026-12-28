@@ -182,3 +182,17 @@ define weak_odr <16 x i32> @hadd_pmadd_i16_avx512(<32 x i16> %a) nounwind always
   ret <16 x i32> %res
 }
 declare <16 x i32> @llvm.x86.avx512.pmaddw.d.512(<32 x i16>, <32 x i16>) nounwind readnone
+
+declare <16 x float> @llvm.x86.avx512.rcp14.ps.512(<16 x float>, <16 x float>, i16) nounwind readnone
+
+define weak_odr <16 x float> @fast_inverse_f32x16(<16 x float> %x) nounwind uwtable readnone alwaysinline {
+  %approx = tail call <16 x float> @llvm.x86.avx512.rcp14.ps.512(<16 x float> %x, <16 x float> poison, i16 -1)
+  ret <16 x float> %approx
+}
+
+declare <16 x float> @llvm.x86.avx512.rsqrt14.ps.512(<16 x float>, <16 x float>, i16) nounwind readnone
+
+define weak_odr <16 x float> @fast_inverse_sqrt_f32x16(<16 x float> %x) nounwind uwtable readnone alwaysinline {
+  %approx = tail call <16 x float> @llvm.x86.avx512.rsqrt14.ps.512(<16 x float> %x, <16 x float> poison, i16 -1)
+  ret <16 x float> %approx
+}
