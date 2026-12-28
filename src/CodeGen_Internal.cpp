@@ -1,6 +1,7 @@
 #include "CodeGen_Internal.h"
 
 #include <mutex>
+#include <set>
 
 #include "CSE.h"
 #include "CodeGen_LLVM.h"
@@ -899,6 +900,127 @@ void apply_arm64e_pointer_authentication(llvm::Module &module, const Target &tar
     }
 
     internal_assert(!verifyModule(module, &llvm::errs()));
+}
+
+void workaround_aarch64_sve_bitcast_i1_extract(llvm::Module &module, const Target &target) {
+    // Workaround for https://github.com/llvm/llvm-project/issues/257039:
+    // On AArch64 SVE/SVE2/SME, InstCombine canonicalizes
+    //   trunc (extractelement <vscale x N x iM> %v, C) to i1
+    // into
+    //   extractelement (bitcast <vscale x N x iM> %v to <vscale x (N*M) x i1>), C*M.
+    // SelectionDAG then silently miscompiles i8/i16 (spilling and loading a
+    // full byte with ldrb without masking bit 0) and asserts on i32/i64
+    // ("Splitting vector, but not in half!").
+    if (target.arch != Target::ARM || target.bits != 64 ||
+        !(target.has_feature(Target::SVE) || target.has_feature(Target::SVE2) ||
+          target.has_feature(Target::SME2))) {
+        return;
+    }
+    // Escape hatch for the expect-fail sentinel test
+    // (correctness_sve2_bool_extract_llvm_bug_sentinel) that alerts us once
+    // upstream LLVM fixes #257039 so this workaround can be removed.
+    if (!get_env_variable("HL_DISABLE_LLVM_SVE_I1_WORKAROUND").empty()) {
+        return;
+    }
+
+    LLVMContext &ctx = module.getContext();
+    const bool is_little_endian = module.getDataLayout().isLittleEndian();
+    llvm::Type *i1_ty = llvm::Type::getInt1Ty(ctx);
+
+    std::set<llvm::BitCastInst *> maybe_dead_bitcasts;
+    bool modified = false;
+
+    for (llvm::Function &fn : module) {
+        if (fn.isDeclaration()) {
+            continue;
+        }
+        for (llvm::BasicBlock &bb : fn) {
+            for (llvm::Instruction &inst : llvm::make_early_inc_range(bb)) {
+                auto *ee = llvm::dyn_cast<llvm::ExtractElementInst>(&inst);
+                if (!ee) {
+                    continue;
+                }
+                auto *dst_vty = llvm::dyn_cast<llvm::ScalableVectorType>(ee->getVectorOperandType());
+                if (!dst_vty || !dst_vty->getElementType()->isIntegerTy(1)) {
+                    continue;
+                }
+                auto *bc = llvm::dyn_cast<llvm::BitCastInst>(ee->getVectorOperand());
+                if (!bc) {
+                    continue;
+                }
+                auto *src_vty = llvm::dyn_cast<llvm::ScalableVectorType>(bc->getSrcTy());
+                if (!src_vty) {
+                    continue;
+                }
+                llvm::Type *src_elem_ty = src_vty->getElementType();
+                if (src_elem_ty->isIntegerTy(1) || !src_elem_ty->isSized()) {
+                    continue;
+                }
+                const uint64_t elem_bits = src_elem_ty->getPrimitiveSizeInBits().getFixedValue();
+                if (elem_bits <= 1 || (elem_bits & (elem_bits - 1)) != 0) {
+                    continue;
+                }
+
+                llvm::IRBuilder<> builder(ee);
+                llvm::Value *src_vec = bc->getOperand(0);
+                llvm::Type *elem_int_ty = llvm::Type::getIntNTy(ctx, static_cast<unsigned>(elem_bits));
+                if (!src_elem_ty->isIntegerTy()) {
+                    auto *int_vty = llvm::ScalableVectorType::get(
+                        elem_int_ty, src_vty->getMinNumElements());
+                    src_vec = builder.CreateBitCast(src_vec, int_vty);
+                }
+
+                llvm::Value *bit_idx = ee->getIndexOperand();
+                llvm::Type *idx_ty = bit_idx->getType();
+                llvm::Value *shifted = nullptr;
+                if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bit_idx)) {
+                    const uint64_t raw_idx = ci->getZExtValue();
+                    const uint64_t lane = raw_idx / elem_bits;
+                    uint64_t bit_off = raw_idx % elem_bits;
+                    if (!is_little_endian) {
+                        bit_off = (elem_bits - 1) - bit_off;
+                    }
+                    llvm::Value *elem = builder.CreateExtractElement(
+                        src_vec, llvm::ConstantInt::get(idx_ty, lane));
+                    shifted = (bit_off == 0) ?
+                                  elem :
+                                  builder.CreateLShr(elem, llvm::ConstantInt::get(elem_int_ty, bit_off));
+                } else {
+                    unsigned shift_amt = 0;
+                    for (uint64_t b = elem_bits; b > 1; b >>= 1) {
+                        shift_amt++;
+                    }
+                    llvm::Value *lane = builder.CreateLShr(
+                        bit_idx, llvm::ConstantInt::get(idx_ty, shift_amt));
+                    llvm::Value *bit_off = builder.CreateAnd(
+                        bit_idx, llvm::ConstantInt::get(idx_ty, elem_bits - 1));
+                    bit_off = builder.CreateZExtOrTrunc(bit_off, elem_int_ty);
+                    if (!is_little_endian) {
+                        bit_off = builder.CreateSub(
+                            llvm::ConstantInt::get(elem_int_ty, elem_bits - 1), bit_off);
+                    }
+                    llvm::Value *elem = builder.CreateExtractElement(src_vec, lane);
+                    shifted = builder.CreateLShr(elem, bit_off);
+                }
+
+                llvm::Value *res = builder.CreateTrunc(shifted, i1_ty);
+                ee->replaceAllUsesWith(res);
+                ee->eraseFromParent();
+                maybe_dead_bitcasts.insert(bc);
+                modified = true;
+            }
+        }
+    }
+
+    for (llvm::BitCastInst *bc : maybe_dead_bitcasts) {
+        if (bc->use_empty()) {
+            bc->eraseFromParent();
+        }
+    }
+
+    if (modified) {
+        internal_assert(!verifyModule(module, &llvm::errs()));
+    }
 }
 
 void embed_bitcode(llvm::Module *M, const string &halide_command) {

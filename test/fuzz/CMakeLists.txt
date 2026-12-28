@@ -17,6 +17,7 @@ set(FUZZ_ARGS -runs=1000 -timeout=120 -max_total_time=300)
 tests(
     GROUPS fuzz target_from_environment
     SOURCES
+        codegen.cpp
         in_clone.cpp
         lossless_cast.cpp
         sliding_window.cpp

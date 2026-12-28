@@ -1042,13 +1042,73 @@ class SolveForInterval : public IRVisitor {
         }
     }
 
+    // When decomposing expressions, we may end up with a condition
+    // that doesn't depend on the variable (directly or via scoped lets).
+    // In these cases, we still need to return a sensible interval, e.g. in
+    // `x <= 16 && -1 <= 16`, the second condition should return everything,
+    // rather than fail, and the rule for && will intersect the LHS with
+    // everything, leaving the LHS as the final result.
+    bool try_solve_invariant(const Expr &cond) {
+        if (expr_uses_var(cond, var, scope)) {
+            return false;
+        }
+        // Respect the polarity we're solving for: under a negation we want
+        // the region where the condition is false.
+        if (can_prove(cond)) {
+            result = target ? Interval::everything() : Interval::nothing();
+        } else if (can_prove(!cond)) {
+            result = target ? Interval::nothing() : Interval::everything();
+        } else {
+            fail();
+        }
+        return true;
+    }
+
     void visit(const LT *lt) override {
+        if (try_solve_invariant(lt)) {
+            return;
+        }
+        if (lt->a.type().is_bool()) {
+            // Boolean (A < B) <=> (!A && B)
+            (!lt->a && lt->b).accept(this);
+            return;
+        }
+        if (!no_overflow_int(lt->a.type())) {
+            // Rewriting a < b to a <= b - 1 is unsound for types that wrap
+            // (unsigned and narrow signed) and for floating-point types.
+            fail();
+            return;
+        }
+        if (auto b = as_const_int(lt->b); b && lt->a.type().is_min(*b)) {
+            // a < INT_MIN is always false, and b - 1 would overflow.
+            result = target ? Interval::nothing() : Interval::everything();
+            return;
+        }
         // Normalize to le
         Expr cond = lt->a <= (lt->b - 1);
         cond.accept(this);
     }
 
     void visit(const GT *gt) override {
+        if (try_solve_invariant(gt)) {
+            return;
+        }
+        if (gt->a.type().is_bool()) {
+            // Boolean (A > B) <=> (A && !B)
+            (gt->a && !gt->b).accept(this);
+            return;
+        }
+        if (!no_overflow_int(gt->a.type())) {
+            // Rewriting a > b to a >= b + 1 is unsound for types that wrap
+            // (unsigned and narrow signed) and for floating-point types.
+            fail();
+            return;
+        }
+        if (auto b = as_const_int(gt->b); b && gt->a.type().is_max(*b)) {
+            // a > INT_MAX is always false, and b + 1 would overflow.
+            result = target ? Interval::nothing() : Interval::everything();
+            return;
+        }
         // Normalize to ge
         Expr cond = gt->a >= (gt->b + 1);
         cond.accept(this);
@@ -1083,22 +1143,16 @@ class SolveForInterval : public IRVisitor {
         static string b_name = unique_name('b');
         static string c_name = unique_name('c');
 
-        // When decomposing expressions, we may end up with a condition
-        // that doesn't depend on the variable. In these cases, we still
-        // need to return a sensible interval, e.g. in `x <= 16 && -1 <= 16`,
-        // the second condition should return everything, rather than fail,
-        // and the rule for && will intersect the LHS with everything,
-        // leaving the LHS as the final result.
-        if (Expr cond = le; !expr_uses_var(cond, var)) {
-            // Respect the polarity we're solving for: under a negation we want
-            // the region where the condition is false.
-            if (can_prove(cond)) {
-                result = target ? Interval::everything() : Interval::nothing();
-            } else if (can_prove(!cond)) {
-                result = target ? Interval::nothing() : Interval::everything();
-            } else {
-                fail();
-            }
+        if (try_solve_invariant(le)) {
+            return;
+        }
+        if (le->a.type().is_bool()) {
+            // Boolean (A <= B) <=> (!A || B)
+            (!le->a || le->b).accept(this);
+            return;
+        }
+        if (!no_overflow_int(le->a.type())) {
+            fail();
             return;
         }
 
@@ -1149,6 +1203,8 @@ class SolveForInterval : public IRVisitor {
         } else if (v && v->name == var) {
             if (target) {
                 result = Interval(Interval::neg_inf(), le->b);
+            } else if (auto b = as_const_int(le->b); b && le->a.type().is_max(*b)) {
+                result = Interval::nothing();
             } else {
                 result = Interval(le->b + 1, Interval::pos_inf());
             }
@@ -1193,15 +1249,16 @@ class SolveForInterval : public IRVisitor {
         static string b_name = unique_name('b');
         static string c_name = unique_name('c');
 
-        // See the analogous check in visit(const LE *).
-        if (Expr cond = ge; !expr_uses_var(ge, var)) {
-            if (can_prove(cond)) {
-                result = target ? Interval::everything() : Interval::nothing();
-            } else if (can_prove(!cond)) {
-                result = target ? Interval::nothing() : Interval::everything();
-            } else {
-                fail();
-            }
+        if (try_solve_invariant(ge)) {
+            return;
+        }
+        if (ge->a.type().is_bool()) {
+            // Boolean (A >= B) <=> (A || !B)
+            (ge->a || !ge->b).accept(this);
+            return;
+        }
+        if (!no_overflow_int(ge->a.type())) {
+            fail();
             return;
         }
 
@@ -1252,6 +1309,8 @@ class SolveForInterval : public IRVisitor {
         } else if (v && v->name == var) {
             if (target) {
                 result = Interval(ge->b, Interval::pos_inf());
+            } else if (auto b = as_const_int(ge->b); b && ge->a.type().is_min(*b)) {
+                result = Interval::nothing();
             } else {
                 result = Interval(Interval::neg_inf(), ge->b - 1);
             }
@@ -1290,11 +1349,14 @@ class SolveForInterval : public IRVisitor {
     }
 
     void visit(const EQ *op) override {
+        if (try_solve_invariant(op)) {
+            return;
+        }
         Expr cond;
         if (op->a.type().is_bool()) {
             internal_assert(op->a.type().is_bool() == op->b.type().is_bool());
             // Boolean (A == B) <=> (A and B) || (~A and ~B)
-            cond = (op->a && op->b) && (!op->a && !op->b);
+            cond = (op->a && op->b) || (!op->a && !op->b);
         } else {
             // Normalize to le and ge
             cond = (op->a <= op->b) && (op->a >= op->b);
@@ -1303,11 +1365,14 @@ class SolveForInterval : public IRVisitor {
     }
 
     void visit(const NE *op) override {
+        if (try_solve_invariant(op)) {
+            return;
+        }
         Expr cond;
         if (op->a.type().is_bool()) {
             internal_assert(op->a.type().is_bool() == op->b.type().is_bool());
             // Boolean (A != B) <=> (A and ~B) || (~A and B)
-            cond = (op->a && !op->b) && (!op->a && op->b);
+            cond = (op->a && !op->b) || (!op->a && op->b);
         } else {
             // Normalize to lt and gt
             cond = (op->a < op->b) || (op->a > op->b);
@@ -1315,7 +1380,29 @@ class SolveForInterval : public IRVisitor {
         cond.accept(this);
     }
 
-    // Other unhandled sources of bools
+    // Other unhandled sources of bools. Override every remaining Expr node
+    // so IRVisitor's default traversal never visits children and clobbers
+    // `result` (e.g. for uint1 arithmetic like `uint1(x) + true`).
+    void visit(const IntImm *op) override {
+        fail();
+    }
+
+    void visit(const FloatImm *op) override {
+        fail();
+    }
+
+    void visit(const StringImm *op) override {
+        fail();
+    }
+
+    void visit(const Broadcast *op) override {
+        fail();
+    }
+
+    void visit(const Ramp *op) override {
+        fail();
+    }
+
     void visit(const Cast *op) override {
         fail();
     }
@@ -1324,11 +1411,39 @@ class SolveForInterval : public IRVisitor {
         fail();
     }
 
+    void visit(const Add *op) override {
+        fail();
+    }
+
+    void visit(const Sub *op) override {
+        fail();
+    }
+
+    void visit(const Mul *op) override {
+        fail();
+    }
+
+    void visit(const Div *op) override {
+        fail();
+    }
+
+    void visit(const Mod *op) override {
+        fail();
+    }
+
     void visit(const Load *op) override {
         fail();
     }
 
     void visit(const Call *op) override {
+        fail();
+    }
+
+    void visit(const Shuffle *op) override {
+        fail();
+    }
+
+    void visit(const VectorReduce *op) override {
         fail();
     }
 

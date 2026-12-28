@@ -38,13 +38,16 @@ Expr float_to_bfloat16(Expr e) {
     // We want to round ties to even, so if we have no error recorded above,
     // before truncating either add 0x8000 (0.5) to odd numbers or 0x7fff
     // (0.499999) to even numbers. If we have error, break ties using that
-    // instead.
+    // instead. Preserve NaNs explicitly so high-payload NaNs don't overflow
+    // into -0.0 and low-payload NaNs don't truncate to inf.
+    Expr is_nan = (e & make_const(UInt(32, lanes), 0x7fffffff)) > make_const(UInt(32, lanes), 0x7f800000);
+    Expr nan_bits = (e >> 16) | make_const(UInt(32, lanes), 0x0040);
     Expr tie_breaker = (e >> 16) & 1;  // 1 when rounding down would go to odd
     if (err.defined()) {
         tie_breaker = ((err == 0) & tie_breaker) | (err > 0);
     }
-    e += tie_breaker + 0x7fff;
-    e = (e >> 16);
+    Expr rounded = (e + tie_breaker + 0x7fff) >> 16;
+    e = select(is_nan, nan_bits, rounded);
     e = cast(UInt(16, lanes), e);
     e = reinterpret(BFloat(16, lanes), e);
     return e;
@@ -144,8 +147,8 @@ Expr float_to_float16(Expr value) {
     // Truncate the top bits of the exponent
     bits = bits & 0x7fff;
     bits = select(is_denorm, denorm_bits,
-                  is_inf, inf_bits,
                   is_nan, nan_bits,
+                  is_inf, inf_bits,
                   cast(u16_t, bits));
     // Recover the sign bit
     bits = bits | cast(u16_t, sign >> (src_bits - 16));

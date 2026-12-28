@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 
@@ -671,6 +672,98 @@ void test_solve_no_var_polarity() {
                          Interval::neg_inf(), Interval::pos_inf());
 }
 
+void test_solve_interval_bool_wrapping_and_float() {
+    // Regression tests for SolveForInterval on non-no_overflow_int types:
+    //   1. LT/GT used to rewrite a < b -> a <= b - 1 and a > b -> a >= b + 1
+    //      unconditionally, which wrapped for uint1/uintN/int8/int16 and
+    //      corrupted floats.
+    //   2. Boolean EQ/NE had `&&` instead of `||` between their two clauses,
+    //      causing !(a == b) and !(a != b) to solve to everything.
+    //   3. Unhandled uint1 arithmetic nodes (Add/Sub/Mul/...) fell through to
+    //      IRVisitor and returned their last child's interval.
+    Expr by = Cast::make(UInt(1), y);
+    Expr bz = Cast::make(UInt(1), z);
+    Expr bx = Cast::make(UInt(1), x);
+    Expr b_false = UIntImm::make(UInt(1), 0);
+    Expr b_true = UIntImm::make(UInt(1), 1);
+
+    // false < by depends on y (not x), so inner interval must be empty (not
+    // everything, which false <= (by - true) previously proved).
+    check_inner_interval(b_false < by, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(b_false < by, Interval::neg_inf(), Interval::pos_inf());
+    check_inner_interval(by > b_false, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(by > b_false, Interval::neg_inf(), Interval::pos_inf());
+    check_inner_interval(b_true > by, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(b_true > by, Interval::neg_inf(), Interval::pos_inf());
+
+    // Variable-dependent boolean comparisons solve exactly via boolean algebra.
+    // (x < 5) < (x < 10)  <=>  !(x < 5) && (x < 10)  <=>  5 <= x <= 9
+    check_inner_interval((x < 5) < (x < 10), 5, 9);
+    check_outer_interval((x < 5) < (x < 10), 5, 9);
+    // (x < 10) > (x < 5)  <=>  (x < 10) && !(x < 5)  <=>  5 <= x <= 9
+    check_inner_interval((x < 10) > (x < 5), 5, 9);
+    check_outer_interval((x < 10) > (x < 5), 5, 9);
+    // !((x < 5) == (x < 10))  <=>  5 <= x <= 9
+    check_inner_interval(!((x < 5) == (x < 10)), 5, 9);
+    check_outer_interval(!((x < 5) == (x < 10)), 5, 9);
+    // (x < 5) != (x < 10)  <=>  5 <= x <= 9 (outer is tight; inner may conservatively drop one disjunct)
+    check_outer_interval((x < 5) != (x < 10), 5, 9);
+    // !((x < 5) != (x < 10)) is true for x < 5 or x >= 10 (not everywhere)
+    check_outer_interval(!((x < 5) != (x < 10)), Interval::neg_inf(), Interval::pos_inf());
+    // Negated invariant boolean EQ/NE must NOT prove everything.
+    check_inner_interval(!(by == bz), Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(!(by != bz), Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(by == bz, Interval::neg_inf(), Interval::pos_inf());
+    check_outer_interval(by != bz, Interval::neg_inf(), Interval::pos_inf());
+
+    // Wrapping unsigned and narrow signed comparisons must not wrap b - 1 / b + 1.
+    Expr u8_0 = UIntImm::make(UInt(8), 0);
+    Expr u8_255 = UIntImm::make(UInt(8), 255);
+    Expr u8_y = Cast::make(UInt(8), y);
+    Expr u8_x = Cast::make(UInt(8), x);
+    check_inner_interval(u8_0 < u8_y, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(u8_0 < u8_y, Interval::neg_inf(), Interval::pos_inf());
+    check_inner_interval(u8_y > u8_255, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(u8_y > u8_255, Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(u8_x < UIntImm::make(UInt(8), 10), Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(u8_x < UIntImm::make(UInt(8), 10), Interval::neg_inf(), Interval::pos_inf());
+
+    Expr i8_min = IntImm::make(Int(8), -128);
+    Expr i8_max = IntImm::make(Int(8), 127);
+    Expr i8_y = Cast::make(Int(8), y);
+    check_inner_interval(i8_y < i8_min, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(i8_y < i8_min, Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(i8_y > i8_max, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(i8_y > i8_max, Interval::pos_inf(), Interval::neg_inf());
+
+    // Float comparisons must not rewrite a < b to a <= b - 1.
+    Expr f0 = FloatImm::make(Float(32), 0.0);
+    Expr f_half = FloatImm::make(Float(32), 0.5);
+    check_inner_interval(f0 < f_half, Interval::neg_inf(), Interval::pos_inf());
+    check_outer_interval(f0 < f_half, Interval::neg_inf(), Interval::pos_inf());
+    check_inner_interval(f_half > f0, Interval::neg_inf(), Interval::pos_inf());
+    check_outer_interval(f_half > f0, Interval::neg_inf(), Interval::pos_inf());
+
+    // Int(32) boundary constants must not overflow b - 1 / b + 1.
+    Expr i32_min = IntImm::make(Int(32), std::numeric_limits<int32_t>::min());
+    Expr i32_max = IntImm::make(Int(32), std::numeric_limits<int32_t>::max());
+    check_inner_interval(x < i32_min, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(x < i32_min, Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(x > i32_max, Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(x > i32_max, Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(!(x <= i32_max), Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(!(x <= i32_max), Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(!(x >= i32_min), Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(!(x >= i32_min), Interval::pos_inf(), Interval::neg_inf());
+
+    // Unhandled uint1 arithmetic must fail conservatively rather than falling
+    // through IRVisitor and picking up the RHS child's interval (`true`).
+    check_inner_interval(Add::make(bx, b_true), Interval::pos_inf(), Interval::neg_inf());
+    check_outer_interval(Add::make(bx, b_true), Interval::neg_inf(), Interval::pos_inf());
+    check_inner_interval(Sub::make(bx, b_true), Interval::pos_inf(), Interval::neg_inf());
+    check_inner_interval(Mul::make(bx, b_true), Interval::pos_inf(), Interval::neg_inf());
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -706,6 +799,7 @@ int main(int argc, char **argv) {
     test_outer_interval_max_min();
     test_solve_far_side_min_max();
     test_solve_no_var_polarity();
+    test_solve_interval_bool_wrapping_and_float();
     std::printf("Success!\n");
     return 0;
 }

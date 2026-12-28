@@ -1,9 +1,11 @@
 #include "Halide.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <ios>
 #include <iostream>
+#include <limits>
 
 using namespace Halide;
 
@@ -256,7 +258,113 @@ Buffer<float> block_transposed_by_n(Buffer<float> &buf, int vectorize) {
     return result;
 }
 
+template<typename T>
+void test_nan_comparisons_for_type(const Target &loose, const Target &strict) {
+    constexpr int N = 16;
+    const float f_nan = std::numeric_limits<float>::quiet_NaN();
+    const float f_inf = std::numeric_limits<float>::infinity();
+
+    Buffer<T> a(N), b(N);
+    const std::pair<float, float> pairs[N] = {
+        {f_nan, 0.0f},
+        {0.0f, f_nan},
+        {f_nan, f_nan},
+        {f_nan, 1.0f},
+        {-1.0f, f_nan},
+        {-1.0f, 0.0f},
+        {0.0f, 0.0f},
+        {1.0f, 0.0f},
+        {-0.0f, 0.0f},
+        {0.0f, -0.0f},
+        {-f_inf, f_inf},
+        {f_inf, -f_inf},
+        {f_inf, f_nan},
+        {f_nan, -f_inf},
+        {2.0f, 2.0f},
+        {-2.0f, 3.0f},
+    };
+    for (int i = 0; i < N; i++) {
+        a(i) = T(pairs[i].first);
+        b(i) = T(pairs[i].second);
+    }
+
+    for (bool target_strict : {true, false}) {
+        const Target &t = target_strict ? strict : loose;
+        auto wrap = [&](Expr e) {
+            return target_strict ? std::move(e) : strict_float(std::move(e));
+        };
+
+        for (int vec : {1, 4, 8, 16}) {
+            Var x("x");
+            Func f("nan_cmp");
+            Expr av = a(x);
+            Expr bv = b(x);
+            Expr div_nan = wrap(av / bv);
+            Expr zero = Expr(T(0.0f));
+            f(x) = Tuple(
+                cast<uint8_t>(wrap(av < bv)),
+                cast<uint8_t>(wrap(av <= bv)),
+                cast<uint8_t>(wrap(av > bv)),
+                cast<uint8_t>(wrap(av >= bv)),
+                cast<uint8_t>(wrap(av == bv)),
+                cast<uint8_t>(wrap(av != bv)),
+                cast<uint8_t>(wrap(div_nan <= zero)),
+                cast<uint8_t>(wrap(zero <= div_nan)));
+            if (vec > 1) {
+                f.vectorize(x, vec);
+            }
+
+            Realization r = f.realize({N}, t);
+            Buffer<uint8_t> r_lt = r[0];
+            Buffer<uint8_t> r_le = r[1];
+            Buffer<uint8_t> r_gt = r[2];
+            Buffer<uint8_t> r_ge = r[3];
+            Buffer<uint8_t> r_eq = r[4];
+            Buffer<uint8_t> r_ne = r[5];
+            Buffer<uint8_t> r_div_le0 = r[6];
+            Buffer<uint8_t> r_0_le_div = r[7];
+
+            for (int i = 0; i < N; i++) {
+                double da = (double)a(i);
+                double db = (double)b(i);
+                auto check = [&](const char *op, uint8_t got, bool expected) {
+                    if (got != (uint8_t)expected) {
+                        std::cerr << "StrictFloat comparison mismatch (" << type_of<T>()
+                                  << ", vec=" << vec << ", target_strict=" << target_strict
+                                  << ", i=" << i << ", a=" << da << ", b=" << db << ", op=" << op
+                                  << "): got " << (int)got << ", expected " << (int)expected << "\n";
+                        exit(1);
+                    }
+                };
+                check("<", r_lt(i), da < db);
+                check("<=", r_le(i), da <= db);
+                check(">", r_gt(i), da > db);
+                check(">=", r_ge(i), da >= db);
+                check("==", r_eq(i), da == db);
+                check("!=", r_ne(i), da != db);
+                if (i == 6) {
+                    // 0.0 / 0.0 == NaN: both (NaN <= 0) and (0 <= NaN) must be false.
+                    check("(0/0)<=0", r_div_le0(i), false);
+                    check("0<=(0/0)", r_0_le_div(i), false);
+                }
+            }
+        }
+    }
+}
+
+void test_nan_comparisons() {
+    Target loose{get_jit_target_from_environment().without_feature(Target::StrictFloat)};
+    Target strict{loose.with_feature(Target::StrictFloat)};
+
+    test_nan_comparisons_for_type<float16_t>(loose, strict);
+    test_nan_comparisons_for_type<bfloat16_t>(loose, strict);
+    test_nan_comparisons_for_type<float>(loose, strict);
+    test_nan_comparisons_for_type<double>(loose, strict);
+}
+
 int main(int argc, char **argv) {
+    test_nan_comparisons();
+
     std::cout << std::setprecision(10);
     Buffer<float> vals = one_million_rando_floats();
     Buffer<float> transposed;

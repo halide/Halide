@@ -507,6 +507,77 @@ int main(int argc, char **argv) {
     printf("[Compiler does not support _Float16, skipping]\n");
 #endif
 
+    // Regression tests for NaN preservation in float_to_bfloat16 (host) and
+    // emulated float_to_float16 / float_to_bfloat16 + StrictFloat Mod (JIT).
+    {
+        // Host bfloat16_t must preserve high- and low-payload NaNs without
+        // overflowing into -0.0 or truncating into +inf.
+        const float hi_nan_f = (float)float16_t::make_from_bits(0x7fff);
+        const uint32_t lo_nan_bits = 0x7f800001u;
+        float lo_nan_f = 0.0f;
+        memcpy(&lo_nan_f, &lo_nan_bits, sizeof(float));
+        if (!bfloat16_t(hi_nan_f).is_nan() || !bfloat16_t((double)hi_nan_f).is_nan() ||
+            !bfloat16_t(lo_nan_f).is_nan() || !bfloat16_t((double)lo_nan_f).is_nan()) {
+            fprintf(stderr, "Host bfloat16_t failed to preserve NaN!\n");
+            return 1;
+        }
+
+        Target emu_target = target.with_feature(Target::StrictFloat)
+                                .without_feature(Target::ARMFp16)
+                                .without_feature(Target::F16C);
+
+        // Emulated float_to_float16 must map NaN to NaN, not infinity.
+        {
+            Param<float> p;
+            Func f("emu_f16_nan");
+            Var x("x");
+            f(x) = cast<float16_t>(p);
+            p.set(hi_nan_f);
+            Buffer<float16_t> out = f.realize({4}, emu_target);
+            for (int i = 0; i < 4; i++) {
+                if (!out(i).is_nan()) {
+                    fprintf(stderr, "Emulated float_to_float16 turned NaN into %f (bits=0x%x)\n",
+                            (float)out(i), out(i).to_bits());
+                    return 1;
+                }
+            }
+        }
+
+        // Emulated float_to_bfloat16 must map high/low-payload NaNs to NaN.
+        {
+            Param<float> p;
+            Func f("emu_bf16_nan");
+            Var x("x");
+            f(x) = cast<bfloat16_t>(p);
+            for (float nan_val : {hi_nan_f, lo_nan_f}) {
+                p.set(nan_val);
+                Buffer<bfloat16_t> out = f.realize({4}, emu_target);
+                for (int i = 0; i < 4; i++) {
+                    if (!out(i).is_nan()) {
+                        fprintf(stderr, "Emulated float_to_bfloat16 turned NaN into %f (bits=0x%x)\n",
+                                (float)out(i), out(i).to_bits());
+                        return 1;
+                    }
+                }
+            }
+        }
+
+        // StrictFloat Mod must preserve 0.0 % 0.0 == NaN rather than folding to 0.
+        {
+            Func f("strict_fmod_zero");
+            Var x("x");
+            f(x) = cast<bfloat16_t>(0.0f) % cast<bfloat16_t>(0.0f);
+            Buffer<bfloat16_t> out = f.realize({4}, emu_target);
+            for (int i = 0; i < 4; i++) {
+                if (!out(i).is_nan()) {
+                    fprintf(stderr, "StrictFloat bfloat16 0 %% 0 returned %f instead of NaN\n",
+                            (float)out(i));
+                    return 1;
+                }
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }

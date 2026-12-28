@@ -40,6 +40,33 @@ class Strictify : public IRMutator {
         return visit_binop(op, Call::strict_mul);
     }
 
+    Expr visit(const Mod *op) override {
+        if (op->a.type().is_float()) {
+            Expr a = mutate(op->a);
+            Expr b = mutate(op->b);
+            Type t = op->type;
+            const bool promote = t.is_bfloat();
+            Type work_t = promote ? Float(32, t.lanes()) : t;
+            if (promote) {
+                a = Call::make(work_t, Call::strict_cast, {std::move(a)}, Call::PureIntrinsic);
+                b = Call::make(work_t, Call::strict_cast, {std::move(b)}, Call::PureIntrinsic);
+            }
+            std::string a_name = unique_name('a');
+            std::string b_name = unique_name('b');
+            Expr a_var = Variable::make(work_t, a_name);
+            Expr b_var = Variable::make(work_t, b_name);
+            Expr q = floor(Call::make(work_t, Call::strict_div, {a_var, b_var}, Call::PureIntrinsic));
+            Expr prod = Call::make(work_t, Call::strict_mul, {b_var, std::move(q)}, Call::PureIntrinsic);
+            Expr res = Call::make(work_t, Call::strict_sub, {a_var, std::move(prod)}, Call::PureIntrinsic);
+            if (promote) {
+                res = Call::make(t, Call::strict_cast, {std::move(res)}, Call::PureIntrinsic);
+            }
+            return Let::make(a_name, std::move(a), Let::make(b_name, std::move(b), std::move(res)));
+        } else {
+            return IRMutator::visit(op);
+        }
+    }
+
     Expr visit(const Min *op) override {
         return visit_binop(op, Call::strict_min);
     }

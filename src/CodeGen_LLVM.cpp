@@ -1174,6 +1174,7 @@ std::unique_ptr<llvm::Module> CodeGen_LLVM::finish_codegen() {
     CodeGen_LLVM::optimize_module();
 
     apply_arm64e_pointer_authentication(*module, target);
+    workaround_aarch64_sve_bitcast_i1_extract(*module, target);
 
     if (target.has_feature(Target::EmbedBitcode)) {
         std::string halide_command = "halide target=" + target.to_string();

@@ -290,6 +290,7 @@ tests(
     struct_nested_field_store.cpp
     struct_type_dot_product.cpp
     struct_type_record_field_reads.cpp
+    sve2_bool_extract.cpp
     target_query.cpp
     tracing.cpp
     tracing_bounds.cpp
@@ -887,3 +888,21 @@ if (WITH_AUTOSCHEDULERS)
         ARGS $<TARGET_FILE:Halide::Mullapudi2016>
     )
 endif ()
+
+# Expect-fail sentinel for upstream LLVM AArch64 SVE bug
+# (https://github.com/llvm/llvm-project/issues/257039).
+# Disables workaround_aarch64_sve_bitcast_i1_extract() and checks whether LLVM
+# still emits an unmasked byte load (or miscompiles at runtime on SVE2). Once
+# upstream LLVM fixes the bug, this test will unexpectedly pass (failing CTest
+# WILL_FAIL) to alert us to remove the workaround and this sentinel.
+add_halide_test(
+    correctness_sve2_bool_extract
+    NAME correctness_sve2_bool_extract_llvm_bug_sentinel
+    GROUPS correctness target_from_environment
+    ARGS --check-upstream-llvm-bug
+    EXPECT_FAILURE
+)
+set_property(TEST correctness_sve2_bool_extract_llvm_bug_sentinel
+    APPEND
+    PROPERTY ENVIRONMENT "HL_DISABLE_LLVM_SVE_I1_WORKAROUND=1"
+)

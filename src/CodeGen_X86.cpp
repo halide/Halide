@@ -457,11 +457,43 @@ void CodeGen_X86::visit(const LT *op) {
 }
 
 void CodeGen_X86::visit(const LE *op) {
-    codegen(!(op->a > op->b));
+    Type t = op->a.type();
+    if (t.is_float()) {
+        // Rewriting a <= b as !(a > b) is invalid for floating-point NaN
+        // values (it evaluates to true instead of false). Emit ordered <=
+        // directly instead.
+        if (t.is_vector() &&
+            upgrade_type_for_arithmetic(t) == t) {
+            // Non-native vector widths get legalized poorly by llvm. We
+            // split it up ourselves.
+            int slice_size = vector_lanes_for_slice(t);
+
+            Value *a = codegen(op->a);
+            Value *b = codegen(op->b);
+            vector<Value *> result;
+            for (int i = 0; i < op->type.lanes(); i += slice_size) {
+                Value *sa = slice_vector(a, i, slice_size);
+                Value *sb = slice_vector(b, i, slice_size);
+                ScopedFastMath guard(this);
+                result.push_back(builder->CreateFCmpOLE(sa, sb));
+            }
+
+            value = concat_vectors(result);
+            value = slice_vector(value, 0, t.lanes());
+        } else {
+            CodeGen_CPU::visit(op);
+        }
+    } else {
+        codegen(!(op->a > op->b));
+    }
 }
 
 void CodeGen_X86::visit(const GE *op) {
-    codegen(!(op->b > op->a));
+    if (op->a.type().is_float()) {
+        codegen(op->b <= op->a);
+    } else {
+        codegen(!(op->b > op->a));
+    }
 }
 
 void CodeGen_X86::visit(const NE *op) {
