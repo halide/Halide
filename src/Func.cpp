@@ -2089,10 +2089,11 @@ Stage &Stage::serial(const VarOrRVar &var) {
 }
 
 Stage &Stage::parallel(const VarOrRVar &var) {
-    if (debug_is_active_impl(4, "parallel-schedule", __FILE__, __FUNCTION__, __LINE__)) {
-        DebugStream().stream() << "Scheduling parallel loop: " << var.name() << "\n";
+    debug(4, "parallel-schedule") << [&]() {
+        debug(0) << "Scheduling parallel loop: " << var.name() << "\n";
         arm_jit_execution_debug();
-    }
+        return "";
+    }();
     set_dim_type(var, ForType::Parallel);
     return *this;
 }
