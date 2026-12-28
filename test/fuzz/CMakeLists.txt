@@ -41,6 +41,7 @@ tests(
     SOURCES
         bounds.cpp
         cse.cpp
+        deinterleave.cpp
         simplify.cpp
         solve.cpp
     ARGS ${FUZZ_ARGS}

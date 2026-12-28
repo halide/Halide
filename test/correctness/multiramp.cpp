@@ -945,6 +945,19 @@ int main(int argc, char **argv) {
     check_load_under_shuffle();
     check_reject_non_load();
 
+    // Wrapping narrow integer types can wrap across a k-bucket boundary, so
+    // MultiRamp::div and MultiRamp::mod must reject them.
+    {
+        Expr u8_ramp = Ramp::make(make_const(UInt(8), 252), make_const(UInt(8), 2), 4);
+        MultiRamp mr;
+        CHECK(!is_multiramp(u8_ramp / Broadcast::make(make_const(UInt(8), 4), 4),
+                            Scope<Expr>::empty_scope(), &mr),
+              "div rejects wrapping uint8 ramp");
+        CHECK(!is_multiramp(u8_ramp % Broadcast::make(make_const(UInt(8), 4), 4),
+                            Scope<Expr>::empty_scope(), &mr),
+              "mod rejects wrapping uint8 ramp");
+    }
+
     if (failures) {
         printf("%d failures\n", failures);
         return 1;

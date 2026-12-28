@@ -151,7 +151,7 @@ std::string split_let_name(const std::string &name, int starting_lane, int lane_
     return name + ".lanes_" + std::to_string(starting_lane) + "_of_" + std::to_string(lane_stride);
 }
 
-class Deinterleaver : public IRGraphMutator {
+class Deinterleaver : public IRMutator {
 public:
     Deinterleaver(int starting_lane, int lane_stride, int new_lanes, const Scope<> &lets)
         : starting_lane(starting_lane),
@@ -168,16 +168,42 @@ private:
     // Vector lets which also have split versions named by split_let_name
     const Scope<> &external_lets;
 
-    using IRGraphMutator::mutate;
+    struct CacheKey {
+        Expr expr;
+        int starting_lane;
+        int lane_stride;
+        int new_lanes;
+
+        bool operator<(const CacheKey &other) const {
+            if (starting_lane != other.starting_lane) {
+                return starting_lane < other.starting_lane;
+            }
+            if (lane_stride != other.lane_stride) {
+                return lane_stride < other.lane_stride;
+            }
+            if (new_lanes != other.new_lanes) {
+                return new_lanes < other.new_lanes;
+            }
+            return ExprCompare()(expr, other.expr);
+        }
+    };
+
+    std::map<CacheKey, Expr> expr_replacements;
+
+    using IRMutator::mutate;
     using IRMutator::visit;
 
     Expr mutate(const Expr &e) override {
         // Scalars are the same in every lane.
-        if (e.type().is_scalar()) {
+        if (!e.defined() || e.type().is_scalar()) {
             return e;
-        } else {
-            return IRGraphMutator::mutate(e);
         }
+        auto [iter, inserted] = expr_replacements.try_emplace(
+            CacheKey{e, starting_lane, lane_stride, new_lanes});
+        if (inserted) {
+            iter->second = IRMutator::mutate(e);
+        }
+        return iter->second;
     }
 
     Expr visit(const VectorReduce *op) override {
@@ -227,13 +253,13 @@ private:
         int base_lanes = op->base.type().lanes();
         if (new_lanes == 1) {
             int index = starting_lane / base_lanes;
-            Expr expr = simplify(op->base + cast(op->base.type(), index) * op->stride);
+            Expr expr = simplify(op->base + make_const(op->base.type(), index) * op->stride);
             ScopedValue<int> old_starting_lane(starting_lane, starting_lane % base_lanes);
             ScopedValue<int> old_lane_stride(lane_stride, base_lanes);
             return mutate(expr);
         } else if (base_lanes == 1) {
-            Expr base = simplify(op->base + cast(op->base.type(), starting_lane) * op->stride);
-            return Ramp::make(base, simplify(op->stride * lane_stride), new_lanes);
+            Expr base = simplify(op->base + make_const(op->base.type(), starting_lane) * op->stride);
+            return Ramp::make(base, simplify(op->stride * make_const(op->stride.type(), lane_stride)), new_lanes);
         } else if (base_lanes == lane_stride &&
                    starting_lane < base_lanes) {
             // Base class mutator actually works fine in this
@@ -299,7 +325,9 @@ private:
     }
 
     Expr visit(const Shuffle *op) override {
-        if (op->is_interleave() && op->vectors.size() % lane_stride == 0) {
+        if (op->is_interleave() &&
+            op->vectors.size() % lane_stride == 0 &&
+            new_lanes * lane_stride == op->type.lanes()) {
             // Special case where we can discard some of the vector arguments
             // entirely by picking up every lane-stride vector.
             internal_assert(starting_lane >= 0 && starting_lane < lane_stride);
@@ -325,6 +353,7 @@ private:
             for (const auto &i : op->vectors) {
                 if (index < i.type().lanes()) {
                     ScopedValue<int> lane(starting_lane, index);
+                    ScopedValue<int> stride(lane_stride, i.type().lanes());
                     return mutate(i);
                 }
                 index -= i.type().lanes();

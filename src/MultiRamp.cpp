@@ -24,7 +24,8 @@ namespace {
 // MultiRamp represents.
 void collapse_adjacent_dims(MultiRamp *m) {
     for (size_t i = 1; i < m->lanes.size();) {
-        Expr want_outer = simplify(m->strides[i - 1] * m->lanes[i - 1]);
+        Type t = m->strides[i - 1].type();
+        Expr want_outer = simplify(m->strides[i - 1] * make_const(t, m->lanes[i - 1]));
         if (equal(m->strides[i], want_outer)) {
             m->lanes[i - 1] *= m->lanes[i];
             m->strides.erase(m->strides.begin() + i);
@@ -195,7 +196,7 @@ bool MultiRamp::strides_for_shape(const std::vector<int> &target_lanes,
             if (needed % n != 0) {
                 return false;
             }
-            out_strides->push_back(simplify(strides[mr_idx] * accumulated));
+            out_strides->push_back(simplify(strides[mr_idx] * make_const(t, accumulated)));
             accumulated *= n;
             needed /= n;
             target_idx++;
@@ -330,6 +331,11 @@ bool div_or_mod_impl(MultiRamp *self, const Expr &k_expr, bool is_div,
     }
     int64_t k = *ck;
     Type t = self->base.type();
+    if (!t.is_int() || t.can_overflow()) {
+        // Wrapping arithmetic can wrap across a k-bucket boundary, so the
+        // quotient/remainder is not guaranteed to be an affine multiramp.
+        return false;
+    }
 
     // We need to know the base's position within its k-bucket.
     int64_t r0 = 0;
@@ -337,8 +343,9 @@ bool div_or_mod_impl(MultiRamp *self, const Expr &k_expr, bool is_div,
         return false;
     }
 
+    Expr k_const = make_const(t, k);
     MultiRamp result;
-    result.base = is_div ? simplify(self->base / (int)k) : make_const(t, r0);
+    result.base = is_div ? simplify(self->base / k_const) : make_const(t, r0);
 
     // Residual budget: how much room is left inside the k-bucket containing
     // the base. Starts at k-1-r0 and shrinks as each non-pure-carry dim
@@ -358,7 +365,7 @@ bool div_or_mod_impl(MultiRamp *self, const Expr &k_expr, bool is_div,
 
         // Case (a): pure carry.
         if (r == 0) {
-            result.strides.push_back(is_div ? simplify(s / (int)k) : make_zero(t));
+            result.strides.push_back(is_div ? simplify(s / k_const) : make_zero(t));
             result.lanes.push_back(n);
             continue;
         }
@@ -368,7 +375,7 @@ bool div_or_mod_impl(MultiRamp *self, const Expr &k_expr, bool is_div,
         // is necessarily ≤ p, which means case (c) couldn't apply anyway.
         // So their order here doesn't matter for which inputs we accept.
         if (r * (n - 1) <= budget) {
-            result.strides.push_back(is_div ? simplify(s / (int)k) : make_const(t, r));
+            result.strides.push_back(is_div ? simplify(s / k_const) : make_const(t, r));
             result.lanes.push_back(n);
             budget -= r * (n - 1);
             continue;
@@ -402,13 +409,13 @@ bool div_or_mod_impl(MultiRamp *self, const Expr &k_expr, bool is_div,
         }
 
         // Inner half: residual fits after shrinking to size p.
-        result.strides.push_back(is_div ? simplify(s / (int)k) : make_const(t, r));
+        result.strides.push_back(is_div ? simplify(s / k_const) : make_const(t, r));
         result.lanes.push_back((int)p);
         budget -= r * (p - 1);
 
         // Outer half: s·p is a multiple of k by construction, so this divides
         // exactly (though Halide's simplifier may or may not fold it).
-        result.strides.push_back(is_div ? simplify((s * (int)p) / (int)k) : make_zero(t));
+        result.strides.push_back(is_div ? simplify((s * make_const(t, p)) / k_const) : make_zero(t));
         result.lanes.push_back((int)(n / p));
     }
 
@@ -511,7 +518,7 @@ bool is_multiramp_impl(const Expr &e, const Scope<Expr> &scope, MultiRamp *resul
         // strided load in, and what a transpose of a tile looks like.
         MultiRamp inner, perm;
         if (is_multiramp(s->vectors[0], scope, &inner, alignment_of) &&
-            multiramp_of_constants(s->indices, inner.base.type(), &perm) &&
+            multiramp_of_constants(s->indices, Int(32), &perm) &&
             inner.shuffle(perm)) {
             *result = inner;
             return true;
@@ -983,7 +990,7 @@ std::vector<Expr> MultiRamp::flatten() const {
     for_each_coordinate(outer_sizes, [&](const std::vector<int> &coord) {
         Expr offset_base = base;
         for (size_t k = 0; k < coord.size(); k++) {
-            offset_base = offset_base + coord[k] * strides[k + 1];
+            offset_base = offset_base + make_const(strides[k + 1].type(), coord[k]) * strides[k + 1];
         }
         result.push_back(Ramp::make(offset_base, strides[0], inner_lanes));
     });

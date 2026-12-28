@@ -184,26 +184,31 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
 
         // Try to collapse an interleave of ramps into a single ramp.
         const Ramp *r = new_vectors[0].as<Ramp>();
-        if (r) {
+        if (r && r->base.type().is_scalar()) {
             bool can_collapse = true;
+            Expr new_stride;
             for (size_t i = 1; i < new_vectors.size() && can_collapse; i++) {
                 // If we collapse these terms into a single ramp,
-                // the new stride is going to be the old stride
-                // divided by the number of terms, so the
-                // difference between two adjacent terms in the
-                // interleave needs to be a broadcast of the new
-                // stride.
+                // the new stride is going to be the difference between
+                // adjacent terms, and terms * new_stride must equal the
+                // original ramp stride.
                 Expr diff = mutate(new_vectors[i] - new_vectors[i - 1], nullptr);
                 const Broadcast *b = diff.as<Broadcast>();
-                if (b) {
-                    Expr check = mutate(b->value * terms - r->stride, nullptr);
+                if (b && b->value.type().is_scalar()) {
+                    if (!new_stride.defined()) {
+                        new_stride = b->value;
+                    } else if (!equal(b->value, new_stride)) {
+                        can_collapse = false;
+                        break;
+                    }
+                    Expr check = mutate(b->value * make_const(b->value.type(), (int64_t)terms, nullptr) - r->stride, nullptr);
                     can_collapse &= is_const_zero(check);
                 } else {
                     can_collapse = false;
                 }
             }
-            if (can_collapse) {
-                return mutate(Ramp::make(r->base, r->stride / terms, r->lanes * terms), info);
+            if (can_collapse && new_stride.defined()) {
+                return mutate(Ramp::make(r->base, new_stride, r->lanes * terms), info);
             }
         }
 
@@ -285,7 +290,7 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
 
         // Try to collapse a concat of ramps into a single ramp.
         const Ramp *r = new_vectors[0].as<Ramp>();
-        if (r) {
+        if (r && r->base.type().is_scalar()) {
             bool can_collapse = true;
             for (size_t i = 1; i < new_vectors.size() && can_collapse; i++) {
                 Expr diff;
@@ -294,8 +299,9 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
                 }
 
                 const Broadcast *b = diff.as<Broadcast>();
-                if (b) {
-                    Expr check = mutate(b->value - r->stride * new_vectors[i - 1].type().lanes(), nullptr);
+                if (b && b->value.type().is_scalar()) {
+                    Expr lanes_const = make_const(r->stride.type(), (int64_t)new_vectors[i - 1].type().lanes(), nullptr);
+                    Expr check = mutate(b->value - r->stride * lanes_const, nullptr);
                     can_collapse &= is_const_zero(check);
                 } else {
                     can_collapse = false;
