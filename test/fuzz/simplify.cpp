@@ -4,6 +4,7 @@
 #include "ExprInterpreter.h"
 #include "IRGraphCXXPrinter.h"
 #include "fuzz_helpers.h"
+#include "fuzz_minimize.h"
 #include "random_expr_generator.h"
 
 // Test the simplifier in Halide by testing for equivalence of randomly generated expressions.
@@ -14,51 +15,27 @@ using std::string;
 using namespace Halide;
 using namespace Halide::Internal;
 
-struct SimplifyResult : std::variant<Expr, InternalError> {
-    using std::variant<Expr, InternalError>::variant;
-    bool ok() const {
-        return index() == 0;
-    }
-    bool failed() const {
-        return index() == 1;
-    }
-    operator Expr() const {
-        return std::get<Expr>(*this);
-    }
-};
-
-SimplifyResult safe_simplify(const Expr &e) {
-    try {
-        return simplify(e);
-    } catch (InternalError &err) {
-        std::cerr << "Simplifier failed to simplify expression:\n"
-                  << e << "\n";
-        std::cerr << err.what() << "\n";
-        return err;
-    }
-}
-
 bool test_idempotency(const Expr &a, const Expr &b) {
     if (equal(a, b) && !a.same_as(b)) {
         std::cerr << "Simplifier created new IR node but made no changes:\n"
                   << a << "\n";
         return false;
     }
-    SimplifyResult sb = safe_simplify(b);
-    if (sb.failed() || !equal(b, (Expr)sb)) {
+    SafeResult<Expr> sb = safe_simplify(b);
+    if (sb.failed() || !equal(b, sb.value())) {
         // Test all sub-expressions in pre-order traversal to minimize
         bool found_failure = false;
         mutate_with(a, [&](auto *self, const Expr &e) {
             self->mutate_base(e);
             Expr s, ss;
-            if (SimplifyResult res = safe_simplify(e); res.ok()) {
-                s = res;
+            if (SafeResult<Expr> res = safe_simplify(e); res.ok()) {
+                s = res.value();
             } else {
                 found_failure = true;
                 return e;
             }
-            if (SimplifyResult res = safe_simplify(s); res.ok()) {
-                ss = res;
+            if (SafeResult<Expr> res = safe_simplify(s); res.ok()) {
+                ss = res.value();
             } else {
                 found_failure = true;
                 return e;
@@ -89,8 +66,8 @@ bool test_idempotency(const Expr &a, const Expr &b) {
 
 bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
     Expr simplified;
-    if (SimplifyResult res = safe_simplify(test); res.ok()) {
-        simplified = res;
+    if (SafeResult<Expr> res = safe_simplify(test); res.ok()) {
+        simplified = res.value();
     } else {
         return false;
     }
@@ -152,22 +129,6 @@ bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
     return true;
 }
 
-SimplifyResult simplify_at_depth(int limit, const Expr &in) {
-    try {
-        return mutate_with(in, [&](auto *self, const Expr &e) {
-            if (limit == 0) {
-                return simplify(e);
-            }
-            limit--;
-            Expr new_e = self->mutate_base(e);
-            limit++;
-            return new_e;
-        });
-    } catch (InternalError &err) {
-        return err;
-    }
-}
-
 }  // namespace
 
 FUZZ_TEST(simplify, FuzzingContext &fuzz) {
@@ -191,36 +152,10 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
     if (!test_expression(reg, test, samples)) {
         // Failure. Find the minimal subexpression that failed.
         std::cerr << "Testing subexpressions...\n";
-        bool found_failure = false;
-        test = mutate_with(test, [&](auto *self, const Expr &e) {
-            self->mutate_base(e);
-            if (e.type().bits() && !found_failure) {
-                for (int i = 1; i < 4 && !found_failure; i++) {
-                    SimplifyResult limited_res = simplify_at_depth(i, e);
-                    if (limited_res.failed()) {
-                        found_failure = true;
-                        return e;
-                    } else {
-                        Expr limited = limited_res;
-                        found_failure = !test_expression(reg, limited, samples_during_minimization);
-                        if (found_failure) {
-                            return limited;
-                        }
-                    }
-                }
-                if (!found_failure) {
-                    found_failure = !test_expression(reg, e, samples_during_minimization);
-                }
-            }
-            return e;
+        test = minimize_failing_expr(test, [&](const Expr &candidate) {
+            return !test_expression(reg, candidate, samples_during_minimization);
         });
-        std::cerr << "Final test case: " << test << "\n";
-
-        std::cerr << "\n\nC++ code:\n\n";
-        IRGraphCXXPrinter printer(std::cerr);
-        printer.print(test);
-        std::cerr << "Expr final_expr = " << printer.node_names[test.get()] << ";\n";
-        std::cerr << "\n\n";
+        print_expr_repro(std::cerr, test);
 
         return 1;
     }
