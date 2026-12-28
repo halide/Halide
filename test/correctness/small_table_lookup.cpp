@@ -62,6 +62,54 @@ bool test_lowering() {
         return false;
     }
 
+    // The same index span must fit the input's declared layout. An
+    // estimate or a buffer currently bound to the parameter is not a bound.
+    auto input_lookup = [&](Expr extent, Expr stride, Expr idx) {
+        ImageParam input(UInt(8), 1);
+        input.dim(0).set_extent(extent).set_stride(stride);
+        input.dim(0).set_estimate(0, 13);
+        input.set(Buffer<uint8_t>(13));
+        return Evaluate::make(Load::make(UInt(8, 16), input.name(), idx, {}, input.parameter(),
+                                         const_true(16), ModulusRemainder(), false));
+    };
+    if (!check_lowering(input_lookup(13, 1, index), target, true) ||
+        !check_lowering(input_lookup(12, 1, index), target, false) ||
+        !check_lowering(input_lookup(13, 1, index - 1), target, false) ||
+        !check_lowering(input_lookup({}, 1, index), target, false) ||
+        !check_lowering(input_lookup(13, 2, index), target, false) ||
+        !check_lowering(input_lookup(13, {}, index), target, false)) {
+        return false;
+    }
+
+    // A dense 2D input with nonzero minima should lower just like an
+    // embedded table. Rebind it to ensure no values are baked into the code.
+    ImageParam image(UInt(8), 2);
+    image.dim(0).set_bounds(-2, 4);
+    image.dim(1).set_bounds(5, 4).set_stride(4);
+    Var i;
+    Func lookup;
+    Expr offset = (i * 7) % 16;
+    lookup(i) = image(offset % 4 - 2, offset / 4 + 5);
+    lookup.vectorize(i, 16);
+    Module lowered = lookup.compile_to_module(lookup.infer_arguments(), "input_lookup", target);
+    if (!has_dynamic_shuffle(lowered.functions().back().body)) {
+        std::cerr << "Dense input lookup was not optimized during lowering\n";
+        return false;
+    }
+    for (int seed : {0, 100}) {
+        Buffer<uint8_t> data(4, 4);
+        data.set_min(-2, 5);
+        data.for_each_element([&](int x, int y) { data(x, y) = seed + x + 2 + 4 * (y - 5); });
+        image.set(data);
+        Buffer<uint8_t> result = lookup.realize({32});
+        for (int x = 0; x < 32; x++) {
+            if (result(x) != seed + (x * 7) % 16) {
+                std::cerr << "Incorrect input lookup at " << x << "\n";
+                return false;
+            }
+        }
+    }
+
     // Check that normal lowering, before LLVM codegen, introduces the intrinsic
     // and that the same lowered module can still be emitted as C++.
     Var x;

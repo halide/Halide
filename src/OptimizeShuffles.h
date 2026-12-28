@@ -24,11 +24,12 @@ Stmt optimize_shuffles(Stmt s, int lut_alignment);
  * Scalable-vector ARM targets are conservatively excluded. */
 int max_dynamic_shuffle_table_size(const Type &t, const Target &target);
 
-/** Replace vectorized constant muxes and bounded loads from embedded buffers
- * or fixed-size internal allocations with dynamic_shuffle(table, index, 0,
- * n - 1), with a uint8 index in [0, n - 1]. Out-of-range mux indices select
- * the last entry. Loads cover only a proven-safe dense span; buffer contents
- * are not assumed constant. Run after GPU offload and before closure lowering
+/** Replace vectorized constant muxes and bounded loads from embedded buffers,
+ * statically constrained dense inputs, or fixed-size internal allocations
+ * with dynamic_shuffle(table, index, 0, n - 1), with a uint8 index in
+ * [0, n - 1]. Out-of-range mux indices select the last entry. Loads cover only
+ * a proven-safe dense span; buffer contents are not assumed constant.
+ * Run after GPU offload and before closure lowering
  * so embedded buffers and enclosing allocations are still visible. */
 Stmt optimize_small_table_lookups(const Stmt &s, const Target &target);
 
