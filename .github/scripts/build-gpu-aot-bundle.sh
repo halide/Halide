@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+# Configure, build, install, and sanity-check a per-backend AOT Halide_GPUTests
+# bundle (generator tests + GPU apps, plus Anderson2021 CUDA demos when backend
+# is cuda). Reuses shared build-gpu-aot-test and build-gpu-aot-apps directories
+# across backends so generators and vcpkg packages are only built once.
+#
+# Usage: build-gpu-aot-bundle.sh <linux|windows> <backend> <halide-target> <bundle-dir>
+#
+# Expected environment (invoked from the Halide source checkout root with install/ extracted):
+#   VCPKG_INSTALLATION_ROOT  vcpkg root directory (used by test/apps ci-gpu-aot presets)
+#   CUDA_SDK_DIR             Minimal CUDA SDK root (required when backend=cuda)
+
+set -euo pipefail
+
+if (($# != 4)); then
+    echo "Usage: $0 <linux|windows> <backend> <halide-target> <bundle-dir>" >&2
+    exit 2
+fi
+
+platform="$1"
+backend="$2"
+halide_target="$3"
+bundle_dir="$4"
+
+to_cmake_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+bundle_cmake="$(to_cmake_path "${bundle_dir}")"
+
+common_test_args=(
+    -S test
+    --preset ci-gpu-aot
+    "-DHalide_TARGET=${halide_target}"
+)
+
+common_apps_args=(
+    -S apps
+    --preset ci-gpu-aot
+    "-DHalide_TARGET=${halide_target}"
+)
+
+if [[ ${backend} == "cuda" ]]; then
+    cuda_root="$(to_cmake_path "${CUDA_SDK_DIR:?CUDA_SDK_DIR must be set for cuda backend}")"
+    common_test_args+=(-DWITH_TEST_AUTO_SCHEDULE=ON -DHalide_BUNDLE_CUDA_LIBS=OFF "-DCUDAToolkit_ROOT=${cuda_root}")
+    common_apps_args+=(-DHalide_BUNDLE_CUDA_LIBS=OFF "-DCUDAToolkit_ROOT=${cuda_root}")
+else
+    common_test_args+=(-DWITH_TEST_AUTO_SCHEDULE=OFF)
+fi
+
+if [[ ${platform} == "windows" ]]; then
+    if [[ ${halide_target} == *d3d12compute* ]]; then
+        common_test_args+=(-DHalide_BUNDLE_DXCOMPILER=ON)
+        common_apps_args+=(-DHalide_BUNDLE_DXCOMPILER=ON)
+    else
+        common_test_args+=(-DHalide_BUNDLE_DXCOMPILER=OFF)
+        common_apps_args+=(-DHalide_BUNDLE_DXCOMPILER=OFF)
+    fi
+fi
+
+rm -rf "${bundle_dir}"
+
+echo "=== Building AOT GPU tests for ${backend} (${halide_target}) ==="
+cmake "${common_test_args[@]}"
+cmake --build build-gpu-aot-test --target build_gpu
+cmake --install build-gpu-aot-test --component Halide_GPUTests --prefix "${bundle_cmake}/test"
+
+echo "=== Building AOT GPU apps for ${backend} (${halide_target}) ==="
+cmake "${common_apps_args[@]}"
+cmake --build build-gpu-aot-apps --target build_gpu
+cmake --install build-gpu-aot-apps --component Halide_GPUTests --prefix "${bundle_cmake}/apps"
+
+# Verify bundle integrity: never ship host GPU driver libraries or bulky CUDA
+# runtime libraries (pre-installed on the self-hosted GPU runners).
+disallowed_libs="$(find "${bundle_dir}" \( \
+    -iname 'libcuda.so*' -o -iname 'libnvidia-*.so*' -o -iname 'libOpenCL.so*' -o -iname 'libvulkan.so*' \
+    -o -iname 'libcudart.so*' -o -iname 'libcublas*.so*' \
+    -o -iname 'nvcuda.dll' -o -iname 'opencl.dll' -o -iname 'vulkan-1.dll' -o -iname 'd3d12.dll' -o -iname 'dxgi.dll' \
+    -o -iname 'cudart64_*.dll' -o -iname 'cublas*.dll' \
+    \) -print)"
+if [[ -n ${disallowed_libs} ]]; then
+    echo "ERROR: GPU driver or CUDA runtime libraries must not be bundled in Halide_GPUTests:" >&2
+    echo "${disallowed_libs}" >&2
+    exit 1
+fi
+
+if [[ ${backend} == "cuda" ]]; then
+    if [[ ${platform} == "linux" ]]; then
+        expected_bins=(
+            test/bin/anderson2021_demo_apps_autoscheduler
+            test/bin/anderson2021_demo_included_schedule_file
+            apps/bin/cuda_mat_mul
+        )
+    else
+        expected_bins=(
+            test/bin/anderson2021_demo_apps_autoscheduler.exe
+            test/bin/anderson2021_demo_included_schedule_file.exe
+            apps/bin/cuda_mat_mul.exe
+        )
+    fi
+    for req in "${expected_bins[@]}"; do
+        if [[ ! -e "${bundle_dir}/${req}" ]]; then
+            echo "ERROR: expected '${req}' in CUDA AOT bundle ${bundle_dir}" >&2
+            exit 1
+        fi
+    done
+fi
+
+if [[ ${platform} == "windows" && ${halide_target} == *d3d12compute* ]]; then
+    for sub in test apps; do
+        for dll in dxcompiler.dll dxil.dll; do
+            if [[ ! -e "${bundle_dir}/${sub}/bin/${dll}" ]]; then
+                echo "ERROR: expected '${sub}/bin/${dll}' in D3D12 AOT bundle ${bundle_dir}" >&2
+                exit 1
+            fi
+        done
+    done
+fi
+
+du -sh "${bundle_dir}"

@@ -16,8 +16,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    std::vector<Target::Feature> cuda_capabilities{Target::CUDACapability30, Target::CUDACapability32, Target::CUDACapability35, Target::CUDACapability50, Target::CUDACapability61};
-    if (t.has_feature(Target::CUDA) && !(t.features_any_of(cuda_capabilities))) {
+    if (t.has_feature(Target::CUDA) && t.get_cuda_capability_lower_bound() < 30) {
         printf("[SKIP] Need CUDA Capability 30 or greater.\n");
         return 0;
     }

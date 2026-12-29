@@ -36,6 +36,7 @@ concurrency:
 jobs:
   begin-dev-cycle:
     runs-on: ubuntu-slim
+    timeout-minutes: 15
     steps:
       - uses: actions/create-github-app-token@v3
         id: app-token
@@ -63,6 +64,8 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Determine version
         env:

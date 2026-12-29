@@ -8,6 +8,7 @@ on:
         type: boolean
         default: false
   pull_request:
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths:
       - 'tools/halidoscope/**'
       - '.github/workflows/pip-halidoscope.yml'
@@ -20,7 +21,11 @@ on:
       - '.github/workflows/pip-halidoscope.yml'
 
 concurrency:
-  group: '${{ github.workflow }}-${{ github.event.pull_request.head.label || github.head_ref || github.ref }}'
+  # Route skipped runs (draft or ci:skip) into a separate group so a delayed
+  # fork-approval draft run can never cancel a ready_for_review run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.head.label || github.head_ref || github.ref }}${{
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -42,9 +47,11 @@ permissions:
 # rather than failing.
 jobs:
   build:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: Build wheel for ${{ matrix.platform_tag }}
 
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -66,6 +73,8 @@ jobs:
           fetch-depth: 0
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Set nightly version
         if: github.event_name == 'push' && github.ref_name == 'main'
@@ -139,6 +148,7 @@ jobs:
         with:
           name: wheels-halidoscope-${{ matrix.platform_tag }}
           path: tools/halidoscope/wheelhouse/*.whl
+          retention-days: 7
 
   publish:
     name: Publish wheels
@@ -149,6 +159,7 @@ jobs:
           && startsWith(github.ref, 'refs/heads/release/'))
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       id-token: write
     env:

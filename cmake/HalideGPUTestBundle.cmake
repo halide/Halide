@@ -110,17 +110,47 @@ function(_Halide_finalize_gpu_test_bundle)
     if (DEFINED CUDAToolkit_BIN_DIR)
         list(APPEND _search_dirs "${CUDAToolkit_BIN_DIR}")
     endif ()
+    # find_package(CUDAToolkit) is often called inside a subdirectory (such as
+    # apps/cuda_mat_mul), where non-cache CUDAToolkit_LIBRARY_DIR is not visible
+    # at top-level scope. Fall back to the cache library paths it records.
+    foreach (_cuda_cache_var IN ITEMS CUDA_CUDART CUDA_cublas_LIBRARY CUDA_cublasLt_LIBRARY)
+        if (DEFINED ${_cuda_cache_var} AND EXISTS "${${_cuda_cache_var}}")
+            cmake_path(GET ${_cuda_cache_var} PARENT_PATH _cuda_lib_dir)
+            list(APPEND _search_dirs "${_cuda_lib_dir}")
+        endif ()
+    endforeach ()
+    list(REMOVE_DUPLICATES _search_dirs)
+
+    option(Halide_BUNDLE_CUDA_LIBS
+        "Bundle CUDA runtime shared libraries (cudart, cublas, cublasLt) into Halide_GPUTests" ON
+    )
+
+    cmake_policy(PUSH)
+    if (POLICY CMP0207)
+        cmake_policy(SET CMP0207 NEW)
+    endif ()
 
     if (WIN32)
+        # CMake's file(GET_RUNTIME_DEPENDENCIES) uses KWSys regexes, which do
+        # not support inline (?i) modifiers -- use explicit character classes for
+        # case-insensitive DLL matching (same as POST_EXCLUDE_REGEXES below).
+        set(_win_pre_exclude
+            "^[Aa][Pp][Ii]-[Mm][Ss]-.*"
+            "^[Ee][Xx][Tt]-[Mm][Ss]-.*"
+            "^[Hh][Vv][Ss][Ii][Ff][Ii][Ll][Ee][Tt][Rr][Uu][Ss][Tt]\\.[Dd][Ll][Ll]$"
+            "^[Pp][Dd][Mm][Uu][Tt][Ii][Ll][Ii][Tt][Ii][Ee][Ss]\\.[Dd][Ll][Ll]$"
+            "^([Nn][Vv][Cc][Uu][Dd][Aa]|[Oo][Pp][Ee][Nn][Cc][Ll]|[Vv][Uu][Ll][Kk][Aa][Nn]-1|[Dd]3[Dd]12|[Dd][Xx][Gg][Ii])\\.[Dd][Ll][Ll]$"
+            "^([Vv][Cc][Rr][Uu][Nn][Tt][Ii][Mm][Ee]|[Mm][Ss][Vv][Cc][Pp]|[Uu][Cc][Rr][Tt][Bb][Aa][Ss][Ee]|[Cc][Oo][Nn][Cc][Rr][Tt]).*\\.[Dd][Ll][Ll]$"
+        )
+        if (NOT Halide_BUNDLE_CUDA_LIBS)
+            list(APPEND _win_pre_exclude
+                "^([Cc][Uu][Dd][Aa][Rr][Tt]|[Cc][Uu][Bb][Ll][Aa][Ss]|[Cc][Uu][Bb][Ll][Aa][Ss][Ll][Tt])64_.*\\.[Dd][Ll][Ll]$"
+            )
+        endif ()
+
         install(
             RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
-            PRE_EXCLUDE_REGEXES
-                "api-ms-.*"
-                "ext-ms-.*"
-                "^hvsifiletrust\\.dll$"
-                "^pdmutilities\\.dll$"
-                "(?i)^(nvcuda|opencl|vulkan-1|d3d12|dxgi)\\.dll$"
-                "(?i)^(vcruntime|msvcp|ucrtbase|concrt).*\\.dll$"
+            PRE_EXCLUDE_REGEXES ${_win_pre_exclude}
             POST_EXCLUDE_REGEXES
                 ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ss][Yy][Ss][Tt][Ee][Mm]32[/\\\\].*"
                 ".*[/\\\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\\\][Ww][Ii][Nn][Ss][Xx][Ss][/\\\\].*"
@@ -128,6 +158,30 @@ function(_Halide_finalize_gpu_test_bundle)
             RUNTIME DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
             LIBRARY DESTINATION bin COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
+
+        # cublas64_*.dll can load cublasLt64_*.dll dynamically at runtime, so
+        # install it explicitly whenever bundling CUDA runtime libraries.
+        if (
+            Halide_BUNDLE_CUDA_LIBS
+            AND Halide_TARGET MATCHES "cuda"
+            AND DEFINED CUDA_cublasLt_LIBRARY
+            AND DEFINED CUDAToolkit_BIN_DIR
+        )
+            find_file(
+                _halide_cublas_lt_dll
+                NAMES cublasLt64_13.dll cublasLt64_12.dll cublasLt64_11.dll
+                HINTS "${CUDAToolkit_BIN_DIR}"
+                NO_DEFAULT_PATH
+            )
+            if (_halide_cublas_lt_dll)
+                install(
+                    FILES "${_halide_cublas_lt_dll}"
+                    DESTINATION bin
+                    COMPONENT Halide_GPUTests
+                    EXCLUDE_FROM_ALL
+                )
+            endif ()
+        endif ()
 
         # D3D12Compute SM 6.5 dynamically loads dxcompiler.dll (and dxil.dll)
         # via LoadLibrary at runtime, so runtime dependency scanning cannot
@@ -188,29 +242,42 @@ function(_Halide_finalize_gpu_test_bundle)
             FRAMEWORK DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
     else ()
-        install(
-            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
-            PRE_EXCLUDE_REGEXES
-                ".*libcuda\\.so.*"
-                ".*libnvidia-.*"
-                ".*libOpenCL\\.so.*"
-                ".*libvulkan\\.so.*"
-                ".*libGL.*"
-                ".*libEGL.*"
-                ".*libdrm.*"
-                ".*ld-linux.*"
-                ".*libc\\.so.*"
-                ".*libm\\.so.*"
-                ".*libdl\\.so.*"
-                ".*libpthread\\.so.*"
-                ".*librt\\.so.*"
-                ".*libstdc\\+\\+\\.so.*"
-                ".*libgcc_s\\.so.*"
-            POST_INCLUDE_REGEXES
-                ".*libHalide\\.so.*"
+        set(_linux_pre_exclude
+            ".*libcuda\\.so.*"
+            ".*libnvidia-.*"
+            ".*libOpenCL\\.so.*"
+            ".*libvulkan\\.so.*"
+            ".*libGL.*"
+            ".*libEGL.*"
+            ".*libdrm.*"
+            ".*ld-linux.*"
+            ".*libc\\.so.*"
+            ".*libm\\.so.*"
+            ".*libdl\\.so.*"
+            ".*libpthread\\.so.*"
+            ".*librt\\.so.*"
+            ".*libstdc\\+\\+\\.so.*"
+            ".*libgcc_s\\.so.*"
+        )
+        set(_linux_post_include ".*libHalide\\.so.*")
+        if (Halide_BUNDLE_CUDA_LIBS)
+            list(APPEND _linux_post_include
                 ".*libcudart\\.so.*"
                 ".*libcublas\\.so.*"
                 ".*libcublasLt\\.so.*"
+            )
+        else ()
+            list(APPEND _linux_pre_exclude
+                ".*libcudart\\.so.*"
+                ".*libcublas\\.so.*"
+                ".*libcublasLt\\.so.*"
+            )
+        endif ()
+
+        install(
+            RUNTIME_DEPENDENCY_SET Halide_GPUTests_deps
+            PRE_EXCLUDE_REGEXES ${_linux_pre_exclude}
+            POST_INCLUDE_REGEXES ${_linux_post_include}
             POST_EXCLUDE_REGEXES
                 "^/lib/.*"
                 "^/lib64/.*"
@@ -220,4 +287,5 @@ function(_Halide_finalize_gpu_test_bundle)
             LIBRARY DESTINATION lib COMPONENT Halide_GPUTests EXCLUDE_FROM_ALL
         )
     endif ()
+    cmake_policy(POP)
 endfunction()

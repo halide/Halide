@@ -15,14 +15,13 @@ dev = ["nanobind>=2.11", "scikit-build-core>=1.0.3", "setuptools-scm>=8.3.1"]
 apps = [
   "imageio>=2",
   "numpy>=1.26",
-  "onnx==1.19.0; platform_machine != 'armv8l' and platform_machine != 'armv7l' and platform_machine != 'i686'",
-  "pillow; (platform_machine == 'armv8l' or platform_machine == 'armv7l')",
-  "protobuf>=7; platform_machine != 'armv8l' and platform_machine != 'armv7l'",
-  "pytest; platform_machine != 'armv8l' and platform_machine != 'armv7l'",
+  "onnx==1.19.0; platform_machine != 'i686'",
+  "protobuf>=7",
+  "pytest",
 ]
 tools = [
   "abi3audit",
-  "cmake>=3.28",
+  "cmake>=4.4.5",
   "ninja>=1.11,!=1.13.0",
   "pre-commit>=4",
   "ruff>=0.12",
@@ -46,6 +45,9 @@ ci-base = [
 ci-llvm-main = [{ include-group = "ci-base" }, "halide-llvm>=24.0.0.dev0,<25"]
 ci-llvm-23 = [{ include-group = "ci-base" }, "halide-llvm>=23.0.0.dev0,<24"]
 ci-llvm-22 = [{ include-group = "ci-base" }, "halide-llvm>=22.0.0.dev0,<23"]
+ci-wasm = [
+  "halide-v8>=12.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
+]
 
 [tool.uv.sources]
 halide-bin = { workspace = true }
@@ -53,9 +55,8 @@ halide-flatbuffers = { index = "halide" }
 halide-wabt = { index = "halide" }
 halide-runtime = { workspace = true }
 halide-llvm = { index = "halide" }
-imageio = { index = "piwheels", marker = "platform_machine == 'armv8l' or platform_machine == 'armv7l'" }
-numpy = { index = "piwheels", marker = "platform_machine == 'armv8l' or platform_machine == 'armv7l'" }
-pillow = { index = "piwheels", marker = "platform_machine == 'armv8l' or platform_machine == 'armv7l'" }
+halide-v8 = { index = "halide" }
+halide-zlib = { index = "halide" }
 
 [[tool.uv.index]]
 name = "pypi"
@@ -67,19 +68,12 @@ name = "halide"
 url = "https://pypi.halide-lang.org/simple"
 explicit = true
 
-[[tool.uv.index]]
-name = "piwheels"
-url = "https://piwheels.org/simple"
-explicit = true
-
 [tool.uv]
 package = false
-# piwheels only publishes ARM wheels for Raspberry Pi OS's Pythons (3.11 and
-# 3.13), so with requires-python >= 3.12, only lock ARM for 3.13+.
-environments = [
-  "platform_machine != 'armv7l' and platform_machine != 'armv8l'",
-  "(platform_machine == 'armv7l' or platform_machine == 'armv8l') and python_full_version >= '3.13'",
-]
+# 32-bit ARM Linux (armv7l/armv8l) is no longer supported as a host platform
+# (Halide cross-compiles arm-32-linux from aarch64 and halide/pypi no longer
+# publishes armv7l wheels).
+environments = ["platform_machine != 'armv7l' and platform_machine != 'armv8l'"]
 conflicts = [
   [
     { package = "halide-workspace", group = "ci-llvm-main" },
@@ -87,14 +81,6 @@ conflicts = [
     { package = "halide-workspace", group = "ci-llvm-22" },
   ],
 ]
-# numpy 2.4.6 and 2.5.2 only have piwheels ARM wheels locked; without this
-# constraint uv may pick one of them to satisfy ml-dtypes' build-time numpy
-# requirement even on platforms (e.g. linux-32) that need to build numpy from
-# sdist, and then fail hash verification against the ARM wheel's hash.
-# Excluding just those two lets uv fall back to whichever already
-# fully-locked numpy version (2.2.6 or 2.4.2, depending on Python version)
-# applies to the current platform.
-build-constraint-dependencies = ["numpy!=2.4.6,!=2.5.2"]
 
 # Package builds use build-backend hooks to resolve sibling requirements from
 # the SCM-derived version. Supplying the resolution metadata here lets uv resolve
@@ -105,12 +91,7 @@ build-constraint-dependencies = ["numpy!=2.4.6,!=2.5.2"]
 name = "halide"
 version = "23.0.0"
 requires-python = ">=3.12"
-requires-dist = [
-  "halide-bin",
-  "halide-runtime",
-  "imageio>=2",
-  "pillow; (platform_machine == 'armv8l' or platform_machine == 'armv7l')",
-]
+requires-dist = ["halide-bin", "halide-runtime", "imageio>=2"]
 
 [[tool.uv.dependency-metadata]]
 name = "halide-runtime"

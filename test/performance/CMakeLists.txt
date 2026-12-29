@@ -5,7 +5,7 @@ if (Halide_ANY_SANITIZERS_ENABLED)
 endif ()
 
 tests(
-    GROUPS performance
+    GROUPS performance target_from_environment
     SOURCES
     # keep-sorted start
     blend_tail_strategies.cpp
@@ -31,10 +31,9 @@ tests(
 )
 
 tests(
-    GROUPS performance gpu
+    GROUPS performance gpu target_from_environment
     SOURCES
     # keep-sorted start
-    async_gpu.cpp
     boundary_conditions.cpp
     device_copy.cpp
     device_copy_strided.cpp
@@ -44,7 +43,7 @@ tests(
 )
 
 tests(
-    GROUPS performance multithreaded
+    GROUPS performance multithreaded target_from_environment
     SOURCES
     fan_in.cpp
     inner_loop_parallel.cpp
@@ -63,7 +62,10 @@ tests(
     thread_safe_jit_callable.cpp
 )
 
-tests(GROUPS performance multithreaded gpu SOURCES split_storage_bank_conflict.cpp)
+tests(
+    GROUPS performance gpu multithreaded target_from_environment
+    SOURCES async_gpu.cpp split_storage_bank_conflict.cpp
+)
 
 # This test needs rdynamic or equivalent
 set_target_properties(performance_fast_pow PROPERTIES ENABLE_EXPORTS TRUE)

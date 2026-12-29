@@ -1,8 +1,9 @@
 name: Linux
 
 on:
+  workflow_dispatch:
   pull_request:
-    types: [ opened, synchronize, reopened ]
+    types: [ opened, synchronize, reopened, ready_for_review ]
     paths-ignore:
       - "doc/**"
       - "README.md"
@@ -14,6 +15,9 @@ on:
       - ".lldbinit"
       - ".github/**"
       - "!.github/workflows/testing-linux.yml"
+      - "!.github/workflows/_testing-linux-llvm.yml"
+      - "!.github/actions/**"
+      - "!.github/scripts/**"
       - "packaging/**"
       - "tools/halidoscope/**"
       - "**/Makefile"
@@ -22,356 +26,168 @@ on:
       - '**.clang-tidy'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Route skipped runs (draft or ci:skip) into a separate group so a
+  # delayed fork-approval draft run can never cancel a ready_for_review run.
+  group: >-
+    ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{
+    (github.event_name == 'pull_request' && (github.event.pull_request.draft || contains(github.event.pull_request.labels.*.name, 'ci:skip'))) && '-skipped' || '' }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
+env:
+  UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
+  EMSDK_VERSION: "7.0.5"
+
 jobs:
   linux:
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: linux-${{ matrix.bits }} / ${{ matrix.uv_group }}
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: linux-32 / ${{ matrix.uv_group }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        bits: [ "32" ]  # Intentionally not 64, as we haven't configured self-hosted runners for it yet.
-        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
-        include:
-          - bits: 32
-            arch: i686
-            python: cpython-3.12-linux-x86-gnu
-          # - bits: 64  # Intentionally not 64, as we haven't configured self-hosted runners for it yet.
-          #   arch: x86_64
-          #   python: cpython-3.12-linux-x86_64-gnu
+        uv_group: [ "ci-llvm-main" ]
 
     steps:
       - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: false
 
       - name: Install system dependencies
         run: |
-          if [[ "${{ matrix.bits }}" == "32" ]]; then
-            sudo dpkg --add-architecture i386
-          fi
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-
-          if [[ "${{ matrix.bits }}" == "32" ]]; then
-            apt_run sudo apt-get install -y -o Acquire::Retries=5 \
-              gcc-multilib \
-              g++-multilib \
-              libpython3.12-stdlib:i386 \
-              libpython3.12-dev:i386 \
-              libpng-dev:i386 \
-              libjpeg-dev:i386
-            # Unpack the interpreter privately rather than replacing system Python.
-            cd "$RUNNER_TEMP"
-            apt_run apt-get download -o Acquire::Retries=5 python3.12-minimal:i386
-            dpkg-deb --extract python3.12-minimal_*_i386.deb python32
-            echo "${RUNNER_TEMP}/python32/usr/bin" >> "$GITHUB_PATH"
-          else
-            apt_run sudo apt-get install -y -o Acquire::Retries=5 \
-              libpng-dev \
-              libjpeg-dev
-          fi
+          sudo dpkg --add-architecture i386
+          .github/scripts/apt-install.sh \
+            gcc-multilib \
+            g++-multilib \
+            libpython3.12-stdlib:i386 \
+            libpython3.12-dev:i386 \
+            libpng-dev:i386 \
+            libjpeg-dev:i386
+          # Unpack the interpreter privately rather than replacing system Python.
+          cd "$RUNNER_TEMP"
+          "${GITHUB_WORKSPACE}/.github/scripts/retry.sh" \
+            apt-get download -o Acquire::Retries=5 python3.12-minimal:i386
+          dpkg-deb --extract python3.12-minimal_*_i386.deb python32
+          echo "${RUNNER_TEMP}/python32/usr/bin" >> "$GITHUB_PATH"
 
       - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
         run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry setarch ${{ matrix.arch }} bash -ec "
-            CC='gcc -m${{ matrix.bits }}' CXX='g++ -m${{ matrix.bits }}' AR=gcc-ar RANLIB=gcc-ranlib \
-            uv sync --frozen --python '${{ matrix.python }}' --group '${{ matrix.uv_group }}' --no-install-workspace
+          # linux-32 configures with WITH_PYTHON_BINDINGS=NO and runs no apps,
+          # so sync only build tools plus the pinned 32-bit halide-llvm wheel
+          # instead of compiling numpy/pillow from source under i686.
+          LLVM_VER=$(uv export --frozen --group '${{ matrix.uv_group }}' --no-emit-project \
+            | awk -F'==' '/^halide-llvm==/ { gsub(/ .*/, "", $2); print $2 }')
+          .github/scripts/retry.sh setarch i686 bash -ec "
+            CC='gcc -m32' CXX='g++ -m32' AR=gcc-ar RANLIB=gcc-ranlib \
+            uv sync --frozen --python 'cpython-3.12-linux-x86-gnu' --group tools --no-install-workspace
           "
+          .github/scripts/retry.sh setarch i686 uv pip install --only-binary :all: \
+            --extra-index-url https://pypi.halide-lang.org/simple/ \
+            "halide-llvm==${LLVM_VER}"
           echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
           echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
 
       - name: Configure LLVM
         run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
 
+      - name: Cache vcpkg binary archives
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-linux-x86-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+
       - name: Configure CMake
-        run: cmake --preset ci-linux-x86-${{ matrix.bits }}
+        run: cmake --preset ci-linux-x86-32 -DWITH_TEST_FUZZ=OFF
 
       - name: Initial build
         run: cmake --build build
-
-      - name: DEBUG - print cpu info and Halide host target
-        run: |
-          cat /proc/cpuinfo
-          ./build/src/autoschedulers/common/get_host_target
 
       - name: Test (host)
         run: |
           cmake -S . -B build -DHalide_TARGET=host
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+          ctest --preset ci-host -j "$(nproc)"
+          ctest --preset ci-host-serial
 
       - name: Test (no extensions)
         run: |
           cmake -S . -B build -DHalide_TARGET=cmake
+          cmake --build build --target build_correctness
+          ctest --preset ci-secondary-target -j "$(nproc)"
+
+  llvm:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: ${{ matrix.uv_group }}
+    strategy:
+      fail-fast: false
+      matrix:
+        uv_group: [ "ci-llvm-main", "ci-llvm-23", "ci-llvm-22" ]
+    uses: ./.github/workflows/_testing-linux-llvm.yml
+    with:
+      uv_group: ${{ matrix.uv_group }}
+
+  linux-64-wasm-v8:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: linux-64 / wasm (v8)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          actions-cache-folder: emsdk-cache
+          cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "25"
+
+      - uses: ./.github/actions/setup-halide-ci
+        with:
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-llvm-main ci-wasm
+          set_llvm_root: "true"
+          vcpkg_cache: linux-x64
+
+      - name: Configure V8
+        run: echo "V8_ROOT=$(halide-v8 --prefix)" >> "$GITHUB_ENV"
+
+      - name: Build and test (wasm_simd128, V8 JIT)
+        run: |
+          cmake --preset ci-linux-x86-64-wasm-v8
           cmake --build build
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -LE "performance|autoschedulers" -j "$(nproc)"
-          ctest --test-dir build --build-config RelWithDebInfo --output-on-failure -L "performance|autoschedulers" --repeat until-pass:5
+          ctest --preset ci-wasm-v8 -j "$(nproc)"
 
-  android-apps:
-    # Deliberately its own job on Ubuntu (not folded into `macos`/HelloiOS's
-    # job): unlike HelloiOS, cross-compiling for Android has no dependency on
-    # Xcode or any other macOS-only tooling, so it doesn't need to spend
-    # macOS CI minutes. GitHub's hosted ubuntu-24.04 image ships an Android
-    # SDK+NDK by default, same as its macOS image does for Xcode/HelloiOS.
-    # The app builds a real APK via its own Gradle/CMake `externalNativeBuild`
-    # project -- Halide's generators are built as a side effect of that same
-    # CMake configure (see app/src/main/cpp/CMakeLists.txt), so no separate
-    # generator pre-build step is needed here.
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: HelloAndroid app
+  linux-64-serialization:
+    if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
+    name: linux-64 / serialization
     runs-on: ubuntu-24.04
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@v7
 
-      - uses: astral-sh/setup-uv@v7
-
-      - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev
-
-      - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
-        run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --group ci-llvm-main --no-install-workspace
-          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
-
-      - name: Configure LLVM
-        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
-
-      - name: Configure CMake
-        run: >-
-          cmake --preset ci-linux-x86-64
-          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
-
-      - name: Build and install Halide
-        run: cmake --build build --target install
-
-      - uses: actions/setup-java@v6
+      - uses: ./.github/actions/setup-halide-ci
         with:
-          distribution: temurin
-          java-version: "21"
+          apt_packages: libpng-dev libjpeg-dev
+          python: cpython-3.12-linux-x86_64-gnu
+          uv_groups: ci-llvm-main
+          set_llvm_root: "true"
+          vcpkg_cache: linux-x64
 
-      - uses: gradle/actions/setup-gradle@v6
-        with:
-          cache-read-only: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
-
-      - name: Point Gradle at a CMake >= 3.28
-        # AGP's own bundled/SDK-managed CMake package defaults to an older
-        # version than Halide's CMake floor; point it at the system CMake
-        # (already >= 3.28, since building Halide itself above requires it)
-        # via the documented `cmake.dir` local.properties key instead.
+      - name: Build and test (serialization JIT roundtrip)
         run: |
-          cmake_dir="$(dirname "$(dirname "$(command -v cmake)")")"
-          echo "cmake.dir=${cmake_dir}" | tee apps/HelloAndroid/local.properties
-
-      - name: Build HelloAndroid
-        working-directory: apps/HelloAndroid
-        run: |
-          for attempt in 1 2 3; do
-            if ./gradlew assembleDebug "-PHalide_ROOT=${{ github.workspace }}/install" \
-              -Dorg.gradle.internal.http.connectionTimeout=60000 \
-              -Dorg.gradle.internal.http.socketTimeout=60000; then
-              exit 0
-            fi
-            if (( attempt == 3 )); then exit 1; fi
-            echo "Gradle build failed (attempt ${attempt}/3), cleaning SDK download intermediates and retrying..."
-            rm -rf "${ANDROID_HOME:-/usr/local/lib/android/sdk}/.downloadIntermediates"
-            sleep $((attempt * 15))
-          done
-
-      - name: Enable KVM group perms (required by the emulator)
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      # A build-only check can't catch bugs like a missing runtime permission
-      # request or native buffer handling -- those only show up once the app
-      # actually runs and tries to open the camera. x86_64 (not arm64-v8a) so
-      # the emulator gets KVM hardware acceleration on these x86_64 runners.
-      - name: Run smoke tests on an emulator
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          target: default
-          arch: x86_64
-          profile: pixel_6
-          emulator-options: >-
-            -no-window -gpu swiftshader_indirect -no-snapshot -noaudio
-            -no-boot-anim -camera-back emulated -camera-front emulated
-          disable-animations: true
-          # android-emulator-runner's `script` input splits on newlines and
-          # runs each line as its own independent `sh -c` command -- it does
-          # NOT honor `\` line-continuation across lines -- so each invocation
-          # below must stay on a single line.
-          script: |
-            apps/HelloAndroid/android_smoke_test.sh apps/HelloAndroid/app/build/outputs/apk/debug/app-debug.apk com.example.helloandroid .CameraActivity android.permission.CAMERA
-
-  baremetal-apps:
-    # Deliberately its own job: needs an arm-none-eabi cross toolchain and
-    # QEMU's Arm system emulator, neither of which any other job installs.
-    # Actually cross-compiles and runs all three documented build methods
-    # (see apps/HelloBaremetal/README.md) under QEMU with semihosting, rather
-    # than only checking that they build for host.
-    if: "!contains(github.event.pull_request.labels.*.name, 'skip_buildbots')"
-    name: HelloBaremetal apps
-    runs-on: ubuntu-24.04
-
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: astral-sh/setup-uv@v7
-
-      - name: Install system dependencies
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list /etc/apt/sources.list.d/microsoft-prod.sources
-          apt_update() {
-            local attempt
-            for attempt in 1 2 3; do
-              if sudo apt-get update; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt-get update failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          apt_run() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "apt command failed (attempt ${attempt}/3), refreshing index and retrying in 10s..."
-              sleep 10
-              apt_update
-            done
-          }
-          apt_update
-          apt_run sudo apt-get install -y -o Acquire::Retries=5 libpng-dev libjpeg-dev gcc-arm-none-eabi qemu-system-arm
-
-      - name: Sync CI environment
-        env:
-          UV_HTTP_TIMEOUT: 120
-        run: |
-          retry() {
-            local attempt
-            for attempt in 1 2 3; do
-              if "$@"; then return 0; fi
-              if (( attempt == 3 )); then return 1; fi
-              echo "Command failed (attempt ${attempt}/3), retrying in 10s..."
-              sleep 10
-            done
-          }
-          retry uv sync --frozen --group ci-llvm-main --no-install-workspace
-          echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
-          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
-
-      - name: Configure LLVM
-        run: echo "Halide_LLVM_ROOT=$(halide-llvm --prefix)" >> "$GITHUB_ENV"
-
-      - name: Configure CMake
-        run: >-
-          cmake --preset ci-linux-x86-64
-          -DCMAKE_INSTALL_PREFIX="${{ github.workspace }}/install"
-
-      - name: Build and install Halide
-        run: cmake --build build --target install
-
-      - name: Build HelloBaremetal (host target)
-        working-directory: apps/HelloBaremetal
-        env:
-          CMAKE_PREFIX_PATH: ${{ github.workspace }}/install
-        run: |
-          for method in cmake-twice cmake-super_build cmake-external_project; do
-            cmake -S "$method" -B "$method/build"
-            cmake --build "$method/build"
-          done
-
-      # The actual point of this job: build.sh cross-compiles each method for
-      # the bare-metal Arm target, then ctest runs the result under QEMU with
-      # semihosting, actually exercising the cross-compiled binary rather than
-      # only checking that it builds for host.
-      - name: Build and run HelloBaremetal (bare-metal cross-compile under QEMU)
-        working-directory: apps/HelloBaremetal
-        env:
-          CMAKE_PREFIX_PATH: ${{ github.workspace }}/install
-        run: |
-          declare -A test_dir=(
-            [cmake-twice]=build-target
-            [cmake-super_build]=build/app
-            [cmake-external_project]=build
-          )
-          for method in cmake-twice cmake-super_build cmake-external_project; do
-            ( cd "$method" && ./build.sh )
-            ctest --test-dir "$method/${test_dir[$method]}" --output-on-failure
-          done
+          cmake --preset ci-linux-x86-64-serialization
+          cmake --build build
+          ctest --preset ci-serialization -j "$(nproc)"
+          ctest --preset ci-serialization-autoschedulers

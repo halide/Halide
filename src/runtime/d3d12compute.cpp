@@ -982,6 +982,10 @@ WEAK int unwrap_buffer(struct halide_buffer_t *buf) {
     return halide_error_code_success;
 }
 
+extern "C" {
+WEAK void halide_internal_register_ucrt_stdio_flush();
+}
+
 WEAK void D3D12LoadDependencies(void *user_context) {
     TRACELOG;
 
@@ -3415,6 +3419,8 @@ WEAK int halide_d3d12compute_device_free(void *user_context, halide_buffer_t *bu
 
 WEAK int halide_d3d12compute_initialize_kernels(void *user_context, void **state_ptr, const char *source, int source_size) {
     TRACELOG;
+
+    halide_internal_register_ucrt_stdio_flush();
 
     D3D12ContextHolder d3d12_context(user_context, true);
 

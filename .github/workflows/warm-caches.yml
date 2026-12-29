@@ -1,0 +1,345 @@
+name: Warm CI Caches
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Rebuild caches from scratch (dry-run validation even when caches exist)'
+        type: boolean
+        default: false
+  schedule:
+    # Refresh caches mid-week on main so GitHub's 7-day unused cache eviction
+    # never drops base-branch caches during quiet weeks, while avoiding
+    # halide/pypi's Sunday 05:00 UTC LLVM wheel builds.
+    - cron: "0 3 * * 3"
+  push:
+    branches: [ main ]
+    paths:
+      - "vcpkg.json"
+      - "vcpkg-configuration.json"
+      - "apps/vcpkg.json"
+      - "apps/vcpkg-configuration.json"
+      - "apps/vcpkg/**"
+      - "apps/HelloAndroid/build.gradle"
+      - "apps/HelloAndroid/app/build.gradle"
+      - "apps/HelloAndroid/settings.gradle"
+      - "apps/HelloAndroid/gradle/**"
+      - "cmake/vcpkg-ports/**"
+      - "cmake/vcpkg-triplets/**"
+      - "cmake/vcpkg-triplets-ci/**"
+      - "cmake/toolchain.ci-*.cmake"
+      - ".github/workflows/warm-caches.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel an in-progress cache warm-up: cancelling mid-upload leaves
+  # a stale cache reservation for ~60 minutes and discards warm-up progress.
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UV_HTTP_TIMEOUT: 120
+  UV_LINK_MODE: copy
+  EMSDK_VERSION: "7.0.5"
+
+jobs:
+  warm-vcpkg:
+    name: warm ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            python: cpython-3.12-linux-x86_64-gnu
+            cache_scope: base
+            chainload: cmake/toolchain.ci-linux-x86-64.cmake
+            warm_no_chainload: true
+          - name: linux-x64-apps
+            os: ubuntu-24.04
+            python: cpython-3.12-linux-x86_64-gnu
+            cache_scope: apps
+          - name: linux-x86
+            os: ubuntu-24.04
+            python: cpython-3.12-linux-x86_64-gnu
+            cache_scope: base
+            chainload: cmake/toolchain.ci-linux-x86-32.cmake
+            linux_32: true
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            python: linux-aarch64-gnu
+            cache_scope: base
+            chainload: cmake/toolchain.ci-linux-arm-64.cmake
+          - name: windows-x64
+            os: windows-2025
+            python: cpython-3.12-windows-x86_64-none
+            cache_scope: base
+            chainload: cmake/toolchain.ci-windows-x86-64.cmake
+            warm_no_chainload: true
+            msvc_arch: x64
+          - name: windows-x64-apps
+            os: windows-2025
+            python: cpython-3.12-windows-x86_64-none
+            cache_scope: apps
+            msvc_arch: x64
+          - name: windows-x86
+            os: windows-2025
+            python: cpython-3.12-windows-x86_64-none
+            cache_scope: base
+            chainload: cmake/toolchain.ci-windows-x86-32.cmake
+            msvc_arch: amd64_x86
+          - name: macos-arm-64
+            os: macos-26
+            python: cpython-3.12-macos-aarch64-none
+            cache_scope: apps
+            chainload: cmake/toolchain.ci-macos-arm-64.cmake
+          - name: macos-15-x86-64
+            os: macos-15-intel
+            python: "3.12"
+            cache_scope: base
+            chainload: cmake/toolchain.ci-macos-x86-64.cmake
+            remove_brew_jpeg: true
+          - name: macos-15-x86-64-apps
+            os: macos-15-intel
+            python: "3.12"
+            cache_scope: apps
+            chainload: cmake/toolchain.ci-macos-x86-64.cmake
+            remove_brew_jpeg: true
+          - name: macos-arm64-webgpu
+            os: macos-26
+            python: cpython-3.12-macos-aarch64-none
+            cache_scope: webgpu
+            chainload: cmake/toolchain.ci-macos-arm-64.cmake
+            triplet: arm64-osx-halide
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache vcpkg binary archives (base)
+        id: cache-base
+        if: matrix.cache_scope == 'base' && inputs.force != true
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
+          key: vcpkg-archives-v2-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+
+      - name: Cache vcpkg binary archives (apps)
+        id: cache-apps
+        if: matrix.cache_scope == 'apps' && inputs.force != true
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.os == 'Windows' && format('{0}/vcpkg-archives', runner.temp) || '~/.cache/vcpkg/archives' }}
+          key: vcpkg-archives-v2-${{ matrix.name }}-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+
+      - name: Cache vcpkg binary archives (webgpu)
+        id: cache-webgpu
+        if: matrix.cache_scope == 'webgpu' && inputs.force != true
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/vcpkg/archives
+          key: vcpkg-archives-v2-${{ matrix.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-triplets/arm64-osx-halide.cmake', 'cmake/vcpkg-triplets-ci/**', 'cmake/vcpkg-ports/**') }}
+
+      - uses: astral-sh/setup-uv@v7
+        if: >-
+          steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        with:
+          enable-cache: false
+
+      - uses: ./.github/actions/setup-msvc
+        if: >-
+          runner.os == 'Windows'
+          && steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Install Linux 32-bit multilib toolchain
+        if: >-
+          matrix.linux_32
+          && steps.cache-base.outputs.cache-hit != 'true'
+        run: |
+          sudo dpkg --add-architecture i386
+          .github/scripts/apt-install.sh gcc-multilib g++-multilib
+
+      - name: Remove Homebrew libjpeg-turbo
+        if: >-
+          matrix.remove_brew_jpeg
+          && steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+        run: |
+          brew uninstall --ignore-dependencies --force jpeg-turbo || true
+          brew uninstall --ignore-dependencies --force jpeg || true
+
+      - name: Sync build tools
+        if: >-
+          steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        run: |
+          .github/scripts/retry.sh uv sync --frozen --python '${{ matrix.python }}' --group tools --no-install-workspace
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            echo "${GITHUB_WORKSPACE}/.venv/Scripts" >> "$GITHUB_PATH"
+          else
+            echo "${GITHUB_WORKSPACE}/.venv/bin" >> "$GITHUB_PATH"
+          fi
+          echo "VIRTUAL_ENV=${GITHUB_WORKSPACE}/.venv" >> "$GITHUB_ENV"
+
+      - name: Configure Windows vcpkg binary cache
+        if: >-
+          runner.os == 'Windows'
+          && steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${RUNNER_TEMP}/vcpkg-archives"
+          printf 'VCPKG_DEFAULT_BINARY_CACHE=%s\\vcpkg-archives\n' "${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Populate vcpkg binary archives
+        if: >-
+          steps.cache-base.outputs.cache-hit != 'true'
+          && steps.cache-apps.outputs.cache-hit != 'true'
+          && steps.cache-webgpu.outputs.cache-hit != 'true'
+        env:
+          CACHE_SCOPE: ${{ matrix.cache_scope }}
+          CHAINLOAD: ${{ matrix.chainload }}
+          TRIPLET: ${{ matrix.triplet }}
+          WARM_NO_CHAINLOAD: ${{ matrix.warm_no_chainload }}
+        run: |
+          to_cmake_path() {
+            if command -v cygpath >/dev/null 2>&1; then
+              cygpath -m "$1"
+            else
+              printf '%s\n' "$1"
+            fi
+          }
+
+          workspace="$(to_cmake_path "${GITHUB_WORKSPACE}")"
+          vcpkg_root="$(to_cmake_path "${VCPKG_INSTALLATION_ROOT}")"
+          stub_src="${RUNNER_TEMP}/vcpkg-warmup-src"
+          mkdir -p "${stub_src}"
+          cat >"${stub_src}/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.28)
+          project(vcpkg_cache_warmup LANGUAGES C CXX)
+          EOF
+
+          stub_cmake="$(to_cmake_path "${stub_src}")"
+          root_features="developer"
+          if [[ "${CACHE_SCOPE}" == "webgpu" ]]; then
+            root_features="developer;webgpu-native"
+          fi
+
+          root_args=(
+            -G Ninja
+            -S "${stub_cmake}"
+            -B "$(to_cmake_path "${RUNNER_TEMP}/build-vcpkg-root")"
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo
+            "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+            "-DVCPKG_MANIFEST_DIR=${workspace}"
+            "-DVCPKG_MANIFEST_FEATURES=${root_features}"
+            "-DVCPKG_OVERLAY_TRIPLETS=${workspace}/cmake/vcpkg-triplets-ci"
+          )
+          if [[ -n "${CHAINLOAD}" ]]; then
+            root_args+=("-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${workspace}/${CHAINLOAD}")
+          fi
+          if [[ -n "${TRIPLET}" ]]; then
+            root_args+=("-DVCPKG_TARGET_TRIPLET=${TRIPLET}")
+          fi
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            root_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
+          fi
+
+          echo "=== Warming root vcpkg manifest (${root_features}) ==="
+          cmake "${root_args[@]}"
+
+          if [[ "${WARM_NO_CHAINLOAD}" == "true" ]]; then
+            no_chainload_args=(
+              -G Ninja
+              -S "${stub_cmake}"
+              -B "$(to_cmake_path "${RUNNER_TEMP}/build-vcpkg-root-plain")"
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+              "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+              "-DVCPKG_MANIFEST_DIR=${workspace}"
+              "-DVCPKG_MANIFEST_FEATURES=${root_features}"
+              "-DVCPKG_OVERLAY_TRIPLETS=${workspace}/cmake/vcpkg-triplets-ci"
+            )
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              no_chainload_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
+            fi
+            echo "=== Warming root vcpkg manifest (without chainload toolchain) ==="
+            cmake "${no_chainload_args[@]}"
+          fi
+
+          if [[ "${CACHE_SCOPE}" == "apps" ]]; then
+            apps_args=(
+              -G Ninja
+              -S "${stub_cmake}"
+              -B "$(to_cmake_path "${RUNNER_TEMP}/build-vcpkg-apps")"
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo
+              "-DCMAKE_TOOLCHAIN_FILE=${vcpkg_root}/scripts/buildsystems/vcpkg.cmake"
+              "-DVCPKG_MANIFEST_DIR=${workspace}/apps"
+              "-DVCPKG_OVERLAY_TRIPLETS=${workspace}/cmake/vcpkg-triplets-ci"
+            )
+            if [[ "${RUNNER_OS}" == "Windows" ]]; then
+              apps_args+=(-DVCPKG_USE_LEGACY_APPLOCAL=ON)
+            fi
+            echo "=== Warming apps vcpkg manifest ==="
+            cmake "${apps_args[@]}"
+          fi
+
+  warm-emsdk:
+    name: warm emsdk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+          # setup-emsdk ignores `no-cache` when `actions-cache-folder` is set,
+          # so clear the folder path on force dry runs.
+          actions-cache-folder: ${{ inputs.force && '' || 'emsdk-cache' }}
+          cache-key: emsdk-${{ env.EMSDK_VERSION }}-linux-x64
+
+  warm-gradle:
+    name: warm gradle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-disabled: ${{ inputs.force == true }}
+
+      - name: Point Gradle at a CMake >= 3.28
+        run: |
+          cmake_dir="$(dirname "$(dirname "$(command -v cmake)")")"
+          echo "cmake.dir=${cmake_dir}" | tee apps/HelloAndroid/local.properties
+
+      - name: Warm Gradle wrapper, dependencies, and Android transforms
+        working-directory: apps/HelloAndroid
+        run: |
+          for attempt in 1 2 3; do
+            if ./gradlew :app:compileDebugJavaWithJavac -PHalide_ROOT=/tmp \
+              -Dorg.gradle.internal.http.connectionTimeout=60000 \
+              -Dorg.gradle.internal.http.socketTimeout=60000; then
+              exit 0
+            fi
+            if (( attempt == 3 )); then exit 1; fi
+            echo "Gradle warm-up failed (attempt ${attempt}/3), cleaning SDK download intermediates and retrying..."
+            rm -rf "${ANDROID_HOME:-/usr/local/lib/android/sdk}/.downloadIntermediates"
+            sleep $((attempt * 15))
+          done
