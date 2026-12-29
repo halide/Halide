@@ -42,9 +42,24 @@ ci-base = [
   { include-group = "figures" },
   { include-group = "tools" },
 ]
-ci-llvm-main = [{ include-group = "ci-base" }, "halide-llvm>=24.0.0.dev0,<25"]
-ci-llvm-23 = [{ include-group = "ci-base" }, "halide-llvm>=23.0.0.dev0,<24"]
-ci-llvm-22 = [{ include-group = "ci-base" }, "halide-llvm>=22.0.0.dev0,<23"]
+# uv only applies [tool.uv.sources] to direct dependencies, so list halide-zlib
+# directly alongside halide-llvm (which depends on it) to resolve it from the
+# explicit halide index.
+ci-llvm-main = [
+  { include-group = "ci-base" },
+  "halide-llvm>=24.0.0.dev0,<25",
+  "halide-zlib",
+]
+ci-llvm-23 = [
+  { include-group = "ci-base" },
+  "halide-llvm>=23.0.0.dev0,<24",
+  "halide-zlib",
+]
+ci-llvm-22 = [
+  { include-group = "ci-base" },
+  "halide-llvm>=22.0.0.dev0,<23",
+  "halide-zlib",
+]
 ci-wasm = [
   "halide-v8>=12.4; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]

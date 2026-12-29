@@ -489,6 +489,7 @@ ci-llvm-22 = [
     { name = "abi3audit" },
     { name = "cmake" },
     { name = "halide-llvm", version = "22.1.8", source = { registry = "https://pypi.halide-lang.org/simple" } },
+    { name = "halide-zlib" },
     { name = "imageio" },
     { name = "imageio-ffmpeg" },
     { name = "nanobind" },
@@ -508,6 +509,7 @@ ci-llvm-23 = [
     { name = "abi3audit" },
     { name = "cmake" },
     { name = "halide-llvm", version = "23.1.6", source = { registry = "https://pypi.halide-lang.org/simple" } },
+    { name = "halide-zlib" },
     { name = "imageio" },
     { name = "imageio-ffmpeg" },
     { name = "nanobind" },
@@ -527,6 +529,7 @@ ci-llvm-main = [
     { name = "abi3audit" },
     { name = "cmake" },
     { name = "halide-llvm", version = "24.0.0.dev122887+gc01eb67c", source = { registry = "https://pypi.halide-lang.org/simple" } },
+    { name = "halide-zlib" },
     { name = "imageio" },
     { name = "imageio-ffmpeg" },
     { name = "nanobind" },
@@ -604,6 +607,7 @@ ci-llvm-22 = [
     { name = "abi3audit" },
     { name = "cmake", specifier = ">=4.4.5" },
     { name = "halide-llvm", specifier = ">=22.0.0.dev0,<23", index = "https://pypi.halide-lang.org/simple" },
+    { name = "halide-zlib", index = "https://pypi.halide-lang.org/simple" },
     { name = "imageio", specifier = ">=2" },
     { name = "imageio-ffmpeg", specifier = ">=0.5" },
     { name = "nanobind", specifier = ">=2.11" },
@@ -623,6 +627,7 @@ ci-llvm-23 = [
     { name = "abi3audit" },
     { name = "cmake", specifier = ">=4.4.5" },
     { name = "halide-llvm", specifier = ">=23.0.0.dev0,<24", index = "https://pypi.halide-lang.org/simple" },
+    { name = "halide-zlib", index = "https://pypi.halide-lang.org/simple" },
     { name = "imageio", specifier = ">=2" },
     { name = "imageio-ffmpeg", specifier = ">=0.5" },
     { name = "nanobind", specifier = ">=2.11" },
@@ -642,6 +647,7 @@ ci-llvm-main = [
     { name = "abi3audit" },
     { name = "cmake", specifier = ">=4.4.5" },
     { name = "halide-llvm", specifier = ">=24.0.0.dev0,<25", index = "https://pypi.halide-lang.org/simple" },
+    { name = "halide-zlib", index = "https://pypi.halide-lang.org/simple" },
     { name = "imageio", specifier = ">=2" },
     { name = "imageio-ffmpeg", specifier = ">=0.5" },
     { name = "nanobind", specifier = ">=2.11" },
@@ -683,6 +689,20 @@ tools = [
     { name = "pre-commit", specifier = ">=4" },
     { name = "ruff", specifier = ">=0.12" },
     { name = "tbump", specifier = ">=6.11" },
+]
+
+[[package]]
+name = "halide-zlib"
+version = "1.3.2"
+source = { registry = "https://pypi.halide-lang.org/simple" }
+wheels = [
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:27b518b8b8fcd6e26e74b8c615aedec275c507fc2ee3d0fddd1a584546729173" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:bdf48dba7c22841267f43d8ec1ab5b17701499decfe8b5b9fde0a958a9a08920" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:f7dcb677f9176a7ac798034cf78523c5e3e291001e3466b081f6692932523b80" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-manylinux_2_28_i686.whl", hash = "sha256:4a267482234d6cd9c66ebbdfe55ed79fcd30bd0868f5f1d007b861aecdb1fae7" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:adde126a42bf55d57464d502131a1ee7ae34f408d6d7c5ebe5e2a239cf58b06b" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-win32.whl", hash = "sha256:d75ce3451faea20326b9aa14b0e19229692fc13bd1c99ccf0e952fd871ce45d7" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2/halide_zlib-1.3.2-py3-none-win_amd64.whl", hash = "sha256:8402d56c44f97f0b71c055b8eec2ec2b1e516e72af770795da00a2f2e0641e39" },
 ]
 
 [[package]]
