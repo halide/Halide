@@ -18,7 +18,82 @@ foreach (template IN ITEMS
 endforeach ()
 list(REVERSE llvm_paths) # search more recent versions first
 
+set(_halide_llvm_zlib_predefined FALSE)
+if (
+    ZLIB_ROOT
+    OR NOT "$ENV{ZLIB_ROOT}" STREQUAL ""
+    OR ZLIB_LIBRARY
+    OR ZLIB_LIBRARY_RELEASE
+    OR TARGET ZLIB::ZLIB
+)
+    set(_halide_llvm_zlib_predefined TRUE)
+endif ()
+
 find_package(LLVM PATHS ${llvm_paths})
+
+# When LLVM comes from a halide-llvm wheel with a sibling halide-zlib package,
+# LLVMConfig.cmake sets ZLIB_ROOT to that directory before calling
+# find_package(ZLIB). Under vcpkg, zlib's vcpkg-cmake-wrapper.cmake ignores
+# ZLIB_ROOT and resolves vcpkg's zlib instead (which is a DLL on Windows,
+# leaving Halide.dll with an unbundled runtime dependency on zlib1.dll).
+# Rebind ZLIB to the sibling static halide-zlib library unless the caller
+# explicitly configured ZLIB beforehand.
+if (LLVM_FOUND AND LLVM_ENABLE_ZLIB AND NOT _halide_llvm_zlib_predefined)
+    file(REAL_PATH "${LLVM_INSTALL_PREFIX}" _halide_llvm_real)
+    cmake_path(SET _halide_zlib_root NORMALIZE "${_halide_llvm_real}/../../halide-zlib")
+    if (EXISTS "${_halide_zlib_root}")
+        find_path(
+            _halide_zlib_include_dir
+            NAMES zlib.h
+            PATHS "${_halide_zlib_root}/include"
+            NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH
+        )
+        find_library(
+            _halide_zlib_lib
+            NAMES zlibstatic zs z
+            PATHS "${_halide_zlib_root}/lib"
+            NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH
+        )
+        if (_halide_zlib_include_dir AND _halide_zlib_lib)
+            set(_halide_zlib_override TRUE)
+            if (ZLIB_LIBRARY_RELEASE AND EXISTS "${ZLIB_LIBRARY_RELEASE}")
+                file(REAL_PATH "${ZLIB_LIBRARY_RELEASE}" _halide_found_zlib_real)
+                file(REAL_PATH "${_halide_zlib_lib}" _halide_zlib_lib_real)
+                if (_halide_found_zlib_real STREQUAL _halide_zlib_lib_real)
+                    set(_halide_zlib_override FALSE)
+                endif ()
+                unset(_halide_found_zlib_real)
+                unset(_halide_zlib_lib_real)
+            endif ()
+            if (_halide_zlib_override)
+                message(
+                    STATUS "Overriding ZLIB for Halide_LLVM with sibling halide-zlib: ${_halide_zlib_lib}"
+                )
+                set(ZLIB_INCLUDE_DIR "${_halide_zlib_include_dir}" CACHE PATH "" FORCE)
+                set(ZLIB_LIBRARY_RELEASE "${_halide_zlib_lib}" CACHE FILEPATH "" FORCE)
+                set(ZLIB_LIBRARY_DEBUG "${_halide_zlib_lib}" CACHE FILEPATH "" FORCE)
+                set(ZLIB_INCLUDE_DIRS "${_halide_zlib_include_dir}")
+                set(ZLIB_LIBRARY "${_halide_zlib_lib}")
+                set(ZLIB_LIBRARIES "${_halide_zlib_lib}")
+                if (TARGET ZLIB::ZLIB)
+                    set_target_properties(ZLIB::ZLIB
+                        PROPERTIES
+                        INTERFACE_INCLUDE_DIRECTORIES "${_halide_zlib_include_dir}"
+                        IMPORTED_LOCATION "${_halide_zlib_lib}"
+                        IMPORTED_LOCATION_RELEASE "${_halide_zlib_lib}"
+                        IMPORTED_LOCATION_DEBUG "${_halide_zlib_lib}"
+                    )
+                endif ()
+            endif ()
+            unset(_halide_zlib_override)
+        endif ()
+        unset(_halide_zlib_include_dir CACHE)
+        unset(_halide_zlib_lib CACHE)
+    endif ()
+    unset(_halide_llvm_real)
+    unset(_halide_zlib_root)
+endif ()
+unset(_halide_llvm_zlib_predefined)
 
 # Neither LLVM_VERSION nor LLVM_PACKAGE_VERSION work as find_package arguments
 # in git/development builds as they include a "git" suffix. This applies at
