@@ -61,10 +61,12 @@ jobs:
       matrix:
         include:
           - arch: arm-64
+            cache_prefix: ccache-v2-macos-arm-64
             runner: macos-26
             python: cpython-3.12-macos-aarch64-none
           - arch: x86-64
-            runner: macos-26-intel
+            cache_prefix: ccache-v2-macos-15-x86-64
+            runner: macos-15-intel
             python: "3.12"
 
     steps:
@@ -92,9 +94,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-v2-macos-${{ matrix.arch }}-${{ github.sha }}
+          key: ${{ matrix.cache_prefix }}-${{ github.sha }}
           restore-keys: |
-            ccache-v2-macos-${{ matrix.arch }}-
+            ${{ matrix.cache_prefix }}-
 
       - name: Sync CI environment
         if: steps.restore-ccache.outputs.cache-hit != 'true'
@@ -121,9 +123,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          key: vcpkg-archives-v2-macos-15-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-v2-macos-x86-64-
+            vcpkg-archives-v2-macos-15-x86-64-
 
       - name: Warm ccache (arm-64)
         if: matrix.arch == 'arm-64' && steps.restore-ccache.outputs.cache-hit != 'true'
@@ -137,12 +139,21 @@ jobs:
 
       - name: Warm ccache (x86-64)
         if: matrix.arch == 'x86-64' && steps.restore-ccache.outputs.cache-hit != 'true'
+        env:
+          # Leave 1 of 4 vCPUs for Runner.Worker heartbeats and macOS I/O
+          # (Ninja otherwise defaults to N + 2 = 6 concurrent jobs).
+          CMAKE_BUILD_PARALLEL_LEVEL: "3"
         run: |
           ccache --zero-stats
-          cmake --preset ci-macos-x86-64-install -DHalide_CCACHE_BUILD=ON
+          cmake --preset ci-macos-x86-64-install \
+            -DHalide_CCACHE_BUILD=ON \
+            -DCMAKE_JOB_POOLS=link=2 \
+            -DCMAKE_JOB_POOL_LINK=link
           cmake --build build --target install
           cmake -S test --preset ci-host \
             -DHalide_CCACHE_BUILD=ON \
+            -DCMAKE_JOB_POOLS=link=2 \
+            -DCMAKE_JOB_POOL_LINK=link \
             "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${GITHUB_WORKSPACE}/cmake/toolchain.ci-macos-x86-64.cmake"
           cmake --build build-test
           ccache --show-stats
@@ -152,14 +163,14 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-v2-macos-${{ matrix.arch }}-${{ github.sha }}
+          key: ${{ matrix.cache_prefix }}-${{ github.sha }}
 
       - name: Prune older macOS ccache entries on main
         if: steps.restore-ccache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          CACHE_PREFIX: ccache-v2-macos-${{ matrix.arch }}-
-          KEEP_KEY: ccache-v2-macos-${{ matrix.arch }}-${{ github.sha }}
+          CACHE_PREFIX: ${{ matrix.cache_prefix }}-
+          KEEP_KEY: ${{ matrix.cache_prefix }}-${{ github.sha }}
         run: |
           ids="$(gh cache list --repo "${GITHUB_REPOSITORY}" --ref refs/heads/main --key "${CACHE_PREFIX}" --limit 50 --json id,key --jq ".[] | select(.key != \"${KEEP_KEY}\") | .id")"
           for id in ${ids}; do

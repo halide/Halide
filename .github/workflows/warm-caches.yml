@@ -100,14 +100,14 @@ jobs:
             python: cpython-3.12-macos-aarch64-none
             cache_scope: apps
             chainload: cmake/toolchain.ci-macos-arm-64.cmake
-          - name: macos-x86-64
-            os: macos-26-intel
+          - name: macos-15-x86-64
+            os: macos-15-intel
             python: "3.12"
             cache_scope: base
             chainload: cmake/toolchain.ci-macos-x86-64.cmake
             remove_brew_jpeg: true
-          - name: macos-x86-64-apps
-            os: macos-26-intel
+          - name: macos-15-x86-64-apps
+            os: macos-15-intel
             python: "3.12"
             cache_scope: apps
             chainload: cmake/toolchain.ci-macos-x86-64.cmake
