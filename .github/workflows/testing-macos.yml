@@ -46,6 +46,10 @@ env:
   # while macOS `/usr/bin/c++` is a static xcrun shim whose mtime/content does
   # not reflect Xcode upgrades.
   CCACHE_COMPILERCHECK: "%compiler% --version"
+  # PR jobs only restore ccache and never save it back; keep the cache
+  # read-only to avoid wasted zstd compression CPU and SSD churn on misses.
+  # (warm-macos-ccache.yml leaves CCACHE_READONLY unset on main.)
+  CCACHE_READONLY: "true"
 
 jobs:
   macos-arm-64:
@@ -211,8 +215,12 @@ jobs:
   build-macos-x86-64:
     if: "!github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'ci:skip')"
     name: build x86-64 / ci-llvm-main
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     timeout-minutes: 120
+    env:
+      # Leave 1 of 4 vCPUs for Runner.Worker heartbeats and macOS I/O
+      # (Ninja otherwise defaults to N + 2 = 6 concurrent jobs).
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
 
     steps:
       - uses: actions/checkout@v7
@@ -244,9 +252,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-v2-macos-x86-64-${{ github.sha }}
+          key: ccache-v2-macos-15-x86-64-${{ github.sha }}
           restore-keys: |
-            ccache-v2-macos-x86-64-
+            ccache-v2-macos-15-x86-64-
 
       - name: Zero ccache stats
         run: ccache --zero-stats
@@ -265,10 +273,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          key: vcpkg-archives-v2-macos-15-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Configure CMake
-        run: cmake --preset ci-macos-x86-64-install -DHalide_CCACHE_BUILD=ON
+        run: >-
+          cmake --preset ci-macos-x86-64-install
+          -DHalide_CCACHE_BUILD=ON
+          -DCMAKE_JOB_POOLS=link=2
+          -DCMAKE_JOB_POOL_LINK=link
 
       - name: Build and install Halide
         run: |
@@ -289,8 +301,10 @@ jobs:
   macos-x86-64-tests:
     needs: build-macos-x86-64
     name: x86-64 tests / ci-llvm-main
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
 
     steps:
       - uses: actions/checkout@v7
@@ -326,9 +340,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-v2-macos-x86-64-${{ github.sha }}
+          key: ccache-v2-macos-15-x86-64-${{ github.sha }}
           restore-keys: |
-            ccache-v2-macos-x86-64-
+            ccache-v2-macos-15-x86-64-
 
       - name: Zero ccache stats
         run: ccache --zero-stats
@@ -343,12 +357,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          key: vcpkg-archives-v2-macos-15-x86-64-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
 
       - name: Configure and build tests (host)
         run: |
           cmake -S test --preset ci-host \
             -DHalide_CCACHE_BUILD=ON \
+            -DCMAKE_JOB_POOLS=link=2 \
+            -DCMAKE_JOB_POOL_LINK=link \
             "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${GITHUB_WORKSPACE}/cmake/toolchain.ci-macos-x86-64.cmake"
           cmake --build build-test
           ccache --show-stats
@@ -380,8 +396,10 @@ jobs:
   macos-x86-64-apps:
     needs: build-macos-x86-64
     name: x86-64 apps & python / ci-llvm-main
-    runs-on: macos-26-intel
+    runs-on: macos-15-intel
     timeout-minutes: 180
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: "3"
 
     steps:
       - uses: actions/checkout@v7
@@ -417,9 +435,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.cache/ccache
-          key: ccache-v2-macos-x86-64-${{ github.sha }}
+          key: ccache-v2-macos-15-x86-64-${{ github.sha }}
           restore-keys: |
-            ccache-v2-macos-x86-64-
+            ccache-v2-macos-15-x86-64-
 
       - name: Zero ccache stats
         run: ccache --zero-stats
@@ -434,10 +452,10 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/vcpkg/archives
-          key: vcpkg-archives-v2-macos-x86-64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
+          key: vcpkg-archives-v2-macos-15-x86-64-apps-${{ hashFiles('apps/vcpkg.json', 'apps/vcpkg-configuration.json', 'apps/vcpkg/**', 'vcpkg.json', 'vcpkg-configuration.json', 'cmake/vcpkg-ports/**', 'cmake/vcpkg-triplets-ci/**') }}
           restore-keys: |
-            vcpkg-archives-v2-macos-x86-64-apps-
-            vcpkg-archives-v2-macos-x86-64-
+            vcpkg-archives-v2-macos-15-x86-64-apps-
+            vcpkg-archives-v2-macos-15-x86-64-
 
       - name: Build and test Python bindings
         run: |
@@ -451,6 +469,8 @@ jobs:
         run: |
           cmake -S tutorial --preset ci \
             -DHalide_CCACHE_BUILD=ON \
+            -DCMAKE_JOB_POOLS=link=2 \
+            -DCMAKE_JOB_POOL_LINK=link \
             "-DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=${GITHUB_WORKSPACE}/cmake/toolchain.ci-macos-x86-64.cmake"
           cmake --build build-tutorial
           (cd tutorial && ctest --preset ci-macos -j "$(sysctl -n hw.logicalcpu)")
@@ -461,6 +481,8 @@ jobs:
           -DENABLE_APPS_HANNK=OFF
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_JOB_POOLS=link=2
+          -DCMAKE_JOB_POOL_LINK=link
 
       - name: Build apps (host)
         run: |
