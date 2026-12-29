@@ -26,7 +26,7 @@ configuration that has `WITH_TEST_FUZZ=YES`:
 
 ```
 cmake -B build <your-usual-options> -DWITH_TEST_FUZZ=YES
-cmake --build build -j$(nproc) --target test_fuzz
+cmake --build build -j$(nproc) --target build_fuzz
 ```
 
 ### libfuzzer backend (coverage-guided fuzzing)

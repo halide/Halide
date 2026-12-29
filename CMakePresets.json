@@ -365,6 +365,33 @@
       }
     },
     {
+      "name": "oss-fuzz",
+      "displayName": "OSS-Fuzz",
+      "description": "Build static Halide fuzz tests for OSS-Fuzz (no vcpkg, no serialization, no WASM)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "Halide_LLVM_SHARED_LIBS": "OFF",
+        "Halide_WASM_BACKEND": "OFF",
+        "WITH_AUTOSCHEDULERS": "OFF",
+        "WITH_SERIALIZATION": "OFF",
+        "WITH_TUTORIALS": "OFF",
+        "WITH_UTILS": "OFF",
+        "WITH_PYTHON_BINDINGS": "OFF",
+        "WITH_DOCS": "OFF",
+        "WITH_TESTS": "ON",
+        "WITH_TEST_AUTO_SCHEDULE": "OFF",
+        "WITH_TEST_CORRECTNESS": "OFF",
+        "WITH_TEST_WARNING": "OFF",
+        "WITH_TEST_PERFORMANCE": "OFF",
+        "WITH_TEST_RUNTIME": "OFF",
+        "WITH_TEST_GENERATOR": "OFF",
+        "WITH_TEST_FUZZ": "ON",
+        "BUILD_SHARED_LIBS": "OFF"
+      }
+    },
+    {
       "name": "valgrind",
       "inherits": "debug",
       "displayName": "Valgrind (ctest -T memcheck)",
@@ -422,6 +449,14 @@
       "environment": {
         "LLVM_PROFILE_FILE": "${sourceDir}/build/macOS-coverage/profiles/%p-%m.profraw"
       }
+    },
+    {
+      "name": "oss-fuzz",
+      "configurePreset": "oss-fuzz",
+      "displayName": "OSS-Fuzz",
+      "targets": [
+        "build_fuzz"
+      ]
     }
   ],
   "testPresets": [
