@@ -444,7 +444,7 @@ CodeGen_LLVM::CodeGen_LLVM(const Target &t)
 void CodeGen_LLVM::set_context(llvm::LLVMContext &context) {
     this->context = &context;
 #if LLVM_VERSION >= 240
-    context.getLibraryOptions().assign(get_llvm_library_options());
+    context.setLibraryOptions(get_llvm_library_options());
 #endif
     set_effective_vscale(target_vscale());
 }
