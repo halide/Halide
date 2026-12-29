@@ -1,4 +1,4 @@
-name: Upgrade halide-llvm
+name: Upgrade Halide dependencies
 
 on:
   schedule:
@@ -13,7 +13,7 @@ permissions:
   contents: read
 
 env:
-  BRANCH: automated/upgrade-halide-llvm
+  BRANCH: automated/upgrade-halide-deps
 
 jobs:
   upgrade:
@@ -61,40 +61,38 @@ jobs:
         with:
           enable-cache: false
 
-      - name: Upgrade halide-llvm
-        run: uv lock -P halide-llvm
-
-      - name: Check for changes
-        id: diff
-        run: |
-          if git diff --quiet uv.lock; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "changed=true" >> "$GITHUB_OUTPUT"
-
-            # Extract new resolved versions from the diff
-            VERSIONS=$(git diff uv.lock \
-              | grep '^+.*name = "halide-llvm", version' \
-              | sed 's/.*version = "\([^"]*\)".*/\1/' \
-              | tr '\n' ',' | sed 's/,/, /g; s/, $//')
-            echo "versions=$VERSIONS" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Upgrade Halide dependencies
+        id: upgrade
+        run: >-
+          uv run .github/scripts/upgrade_halide_deps.py
+          --base-ref origin/main
+          --body-file "$RUNNER_TEMP/pr-body.md"
+          --github-output "$GITHUB_OUTPUT"
 
       - name: Create or update PR
-        if: steps.diff.outputs.changed == 'true'
+        if: steps.upgrade.outputs.changed == 'true'
+        env:
+          COMMIT_MSG: ${{ steps.upgrade.outputs.commit-title }}
+          PR_TITLE: ${{ steps.upgrade.outputs.pr-title }}
+          PR_EXISTS: ${{ steps.branch.outputs.pr-exists }}
+          ADD_PIP_LABEL: ${{ steps.upgrade.outputs.needs-pip-ci }}
         run: |
-          TITLE="Upgrade halide-llvm to ${{ steps.diff.outputs.versions }}"
+          git add -u
+          git commit -m "$COMMIT_MSG"
 
-          git add uv.lock
-          git commit -m "$TITLE"
-
-          if [ "${{ steps.branch.outputs.pr-exists }}" = "true" ]; then
+          if [ "$PR_EXISTS" = "true" ]; then
             git push -u origin "$BRANCH"
-            gh pr edit "$BRANCH" --title "$TITLE"
+            gh pr edit "$BRANCH" \
+              --title "$PR_TITLE" \
+              --body-file "$RUNNER_TEMP/pr-body.md"
           else
             git push -u origin "$BRANCH"
             gh pr create \
-              --title "$TITLE" \
-              --body "Automated upgrade via \`uv lock -P halide-llvm\`." \
+              --title "$PR_TITLE" \
+              --body-file "$RUNNER_TEMP/pr-body.md" \
               --head "$BRANCH"
+          fi
+
+          if [ "$ADD_PIP_LABEL" = "true" ]; then
+            gh pr edit "$BRANCH" --add-label "ci:pip" || echo "::warning::Could not add ci:pip label to PR"
           fi
