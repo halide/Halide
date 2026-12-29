@@ -14,8 +14,16 @@ Buffer<float> buf_f32(size, "buf_f32");
 Var x{"x"};
 
 void fill_input_buffers(uint64_t seed) {
+    // std::mt19937_64 is specified bit-for-bit by the C++ standard, whereas
+    // std::uniform_*_distribution varies across stdlib implementations.
+    // Derive floats directly from raw engine bits for cross-stdlib reproducibility.
     std::mt19937_64 rng(seed);
-    std::uniform_real_distribution<float> fdist(-256.f, 256.f);
+    auto next_f32 = [&]() -> float {
+        // Map the top 24 bits uniformly into [-256.f, 256.f) with exact
+        // power-of-two scaling (step 2^-15, zero rounding error).
+        int32_t bits = static_cast<int32_t>(rng() >> 40) - (1 << 23);
+        return static_cast<float>(bits) * (1.0f / 32768.0f);
+    };
 
     static constexpr uint8_t edge_u8[] = {0, 1, 2, 127, 128, 254, 255};
     static constexpr int8_t edge_i8[] = {-128, -127, -2, -1, 0, 1, 126, 127};
@@ -24,7 +32,7 @@ void fill_input_buffers(uint64_t seed) {
     for (int i = 0; i < size; i++) {
         buf_u8(i) = (i < (int)std::size(edge_u8)) ? edge_u8[i] : static_cast<uint8_t>(rng());
         buf_i8(i) = (i < (int)std::size(edge_i8)) ? edge_i8[i] : static_cast<int8_t>(rng());
-        buf_f32(i) = (i < (int)std::size(edge_f32)) ? edge_f32[i] : fdist(rng);
+        buf_f32(i) = (i < (int)std::size(edge_f32)) ? edge_f32[i] : next_f32();
     }
 }
 
