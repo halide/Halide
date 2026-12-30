@@ -1,7 +1,7 @@
 [build-system]
 requires = [
-  "halide-flatbuffers==23.5.26",
-  "halide-wabt==1.0.39; sys_platform != 'win32'",
+  "halide-flatbuffers==25.12.19",
+  "halide-wabt==1.0.41; sys_platform != 'win32'",
   "scikit-build-core~=1.0.3",
   "setuptools-scm>=8.3.1",
 ]

@@ -405,7 +405,7 @@ void compile_module_impl(
     // Ensure that LLVM is initialized
     CodeGen_LLVM::initialize_llvm();
 #if LLVM_VERSION >= 240
-    m->getContext().getLibraryOptions().assign(get_llvm_library_options());
+    m->getContext().setLibraryOptions(get_llvm_library_options());
 #endif
 
     if (!WasmModule::can_jit_target(target)) {
