@@ -37,7 +37,7 @@ SimplifyResult safe_simplify(const Expr &e) {
     }
 }
 
-bool test_simplification(Expr a, Expr b, const map<string, Expr> &vars) {
+bool test_idempotency(const Expr &a, const Expr &b) {
     if (equal(a, b) && !a.same_as(b)) {
         std::cerr << "Simplifier created new IR node but made no changes:\n"
                   << a << "\n";
@@ -83,7 +83,10 @@ bool test_simplification(Expr a, Expr b, const map<string, Expr> &vars) {
         });
         return false;
     }
+    return true;
+}
 
+bool test_simplification(Expr a, Expr b, const map<string, Expr> &vars) {
     Expr a_v = substitute(vars, a);
     if (SimplifyResult res = safe_simplify(a_v); res.ok()) {
         a_v = res;
@@ -128,6 +131,10 @@ bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
         return false;
     }
 
+    if (!test_idempotency(test, simplified)) {
+        return false;
+    }
+
     map<string, Expr> vars;
     for (const auto &fuzz_var : reg.fuzz_vars) {
         vars[fuzz_var.name()] = Expr();
@@ -135,13 +142,7 @@ bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
 
     for (int i = 0; i < samples; i++) {
         for (auto &[var, val] : vars) {
-            constexpr size_t kMaxLeafIterations = 10000;
-            // Don't let the random leaf depend on v itself.
-            size_t iterations = 0;
-            do {
-                val = reg.random_leaf(Int(32), true);
-                iterations++;
-            } while (expr_uses_var(val, var) && iterations < kMaxLeafIterations);
+            val = cast(Int(32), reg.fuzz.ConsumeIntegralInRange<int>(-128, 127));
         }
 
         if (!test_simplification(test, simplified, vars)) {

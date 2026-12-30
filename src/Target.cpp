@@ -760,9 +760,12 @@ void set_sanitizer_bits(Target &t) {
 #ifdef HALIDE_INTERNAL_USING_TSAN
     t.set_feature(Target::TSAN);
 #endif
-#ifdef HALIDE_INTERNAL_USING_COVSAN
-    t.set_feature(Target::SanitizerCoverage);
-#endif
+    // Do not auto-enable Target::SanitizerCoverage for JIT targets: LLVM's
+    // SanitizerCoveragePass emits module constructors that register raw
+    // pointers to ephemeral JIT memory with libFuzzer's permanent TracePC
+    // module table, causing use-after-unmap segfaults once a JITModule is
+    // destroyed (and exhausting TracePC's module limit). AOT targets can still
+    // opt into Target::SanitizerCoverage explicitly.
 }
 
 }  // End anonymous namespace

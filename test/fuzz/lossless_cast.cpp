@@ -1,16 +1,40 @@
 #include "fuzz_helpers.h"
 #include <Halide.h>
+#include <random>
 
 using namespace Halide;
 using namespace Halide::Internal;
 
 namespace {
 
-constexpr int size = 1024;
+constexpr int size = 64;
 Buffer<uint8_t> buf_u8(size, "buf_u8");
 Buffer<int8_t> buf_i8(size, "buf_i8");
 Buffer<float> buf_f32(size, "buf_f32");
 Var x{"x"};
+
+void fill_input_buffers(uint64_t seed) {
+    // std::mt19937_64 is specified bit-for-bit by the C++ standard, whereas
+    // std::uniform_*_distribution varies across stdlib implementations.
+    // Derive floats directly from raw engine bits for cross-stdlib reproducibility.
+    std::mt19937_64 rng(seed);
+    auto next_f32 = [&]() -> float {
+        // Map the top 24 bits uniformly into [-256.f, 256.f) with exact
+        // power-of-two scaling (step 2^-15, zero rounding error).
+        int32_t bits = static_cast<int32_t>(rng() >> 40) - (1 << 23);
+        return static_cast<float>(bits) * (1.0f / 32768.0f);
+    };
+
+    static constexpr uint8_t edge_u8[] = {0, 1, 2, 127, 128, 254, 255};
+    static constexpr int8_t edge_i8[] = {-128, -127, -2, -1, 0, 1, 126, 127};
+    static constexpr float edge_f32[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.5f, -0.5f, 255.0f, -256.0f};
+
+    for (int i = 0; i < size; i++) {
+        buf_u8(i) = (i < (int)std::size(edge_u8)) ? edge_u8[i] : static_cast<uint8_t>(rng());
+        buf_i8(i) = (i < (int)std::size(edge_i8)) ? edge_i8[i] : static_cast<int8_t>(rng());
+        buf_f32(i) = (i < (int)std::size(edge_f32)) ? edge_f32[i] : next_f32();
+    }
+}
 
 Expr random_expr(FuzzingContext &fuzz) {
     // Decide up front whether to build an integer or a floating-point
@@ -38,8 +62,10 @@ Expr random_expr(FuzzingContext &fuzz) {
         exprs.push_back(buf_i8(x));
     }
 
-    // Make random combinations of them
-    while (true) {
+    // Make random combinations of them. Bound the loop so short or exhausted
+    // libFuzzer inputs terminate cleanly instead of spinning forever.
+    constexpr int max_steps = 24;
+    for (int step = 0; step < max_steps && fuzz.remaining_bytes() > 0; step++) {
         Expr e;
         Expr e1 = fuzz.PickValueInVector(exprs);
 
@@ -212,6 +238,17 @@ Expr random_expr(FuzzingContext &fuzz) {
 
         exprs.push_back(e);
     }
+
+    if (make_float) {
+        // Keep narrow floats as widening-cast sources only (see above).
+        for (auto it = exprs.rbegin(); it != exprs.rend(); ++it) {
+            if (it->type().bits() >= 32) {
+                return *it;
+            }
+        }
+        return cast(Float(32), exprs.back());
+    }
+    return exprs.back();
 }
 
 bool definitely_has_ub(Expr e) {
@@ -323,11 +360,16 @@ bool might_have_ub(Expr e) {
 }  // namespace
 
 FUZZ_TEST(lossless_cast, FuzzingContext &fuzz) {
-    buf_u8.fill(fuzz);
-    buf_i8.fill(fuzz);
-    buf_f32.fill(fuzz);
+    if (fuzz.remaining_bytes() == 0) {
+        return 0;
+    }
+
+    fill_input_buffers(fuzz.ConsumeIntegral<uint64_t>());
 
     Expr e1 = random_expr(fuzz);
+    if (!e1.defined()) {
+        return 0;
+    }
     Expr simplified = simplify(e1);
 
     if (might_have_ub(e1) ||

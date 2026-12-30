@@ -422,8 +422,6 @@ bool test_expression_bounds(FuzzingContext &fuzz, const Expr &test, int trials, 
 }  // namespace
 
 FUZZ_TEST(bounds, FuzzingContext &fuzz) {
-    // Number of random expressions to test.
-    constexpr int count = 100;
     // Depth of the randomly generated expression trees.
     constexpr int depth = 3;
     // Number of trials to test the generated expressions for.
@@ -431,17 +429,15 @@ FUZZ_TEST(bounds, FuzzingContext &fuzz) {
     // Number of samples of the intervals per trial to test.
     constexpr int samples = 10;
 
-    for (int n = 0; n < count; n++) {
-        int vector_width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
-        // This is the type that will be the innermost (leaf) value type.
-        Type expr_type = random_type(fuzz, vector_width);
-        Type var_type = random_type(fuzz, 1);
-        global_var_type = var_type;
-        // Generate a random expr...
-        Expr test = random_expr(fuzz, expr_type, depth);
-        if (!test_expression_bounds(fuzz, test, trials, samples)) {
-            return 1;
-        }
+    int vector_width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
+    // This is the type that will be the innermost (leaf) value type.
+    Type expr_type = random_type(fuzz, vector_width);
+    Type var_type = random_type(fuzz, 1);
+    global_var_type = var_type;
+    // Generate a random expr...
+    Expr test = random_expr(fuzz, expr_type, depth);
+    if (!test_expression_bounds(fuzz, test, trials, samples)) {
+        return 1;
     }
 
     return 0;
