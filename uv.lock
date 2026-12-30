@@ -404,7 +404,7 @@ wheels = [
 
 [[package]]
 name = "halide-llvm"
-version = "23.1.8"
+version = "23.1.8.post1"
 source = { registry = "https://pypi.halide-lang.org/simple" }
 resolution-markers = [
     "python_full_version >= '3.13' and platform_machine != 'armv7l' and platform_machine != 'armv8l'",
@@ -414,13 +414,13 @@ dependencies = [
     { name = "halide-zlib" },
 ]
 wheels = [
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-macosx_11_0_arm64.whl", hash = "sha256:8d06284e8789ade651c9a9bde10f79945655f508997e730b331cec08f5bbf7f1" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:bdabfa0e3fa4987672e79ccff112652c687861e6070f9eb2496f63796c506555" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:856a034c3d3a7140f44919a172e6efb2de29eb6788c6e29180a44f4b333186bc" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:9461d8abe4d316bc9a02f81c72d0087c659870f43b574aee10fb34da7e892db7" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-manylinux_2_28_i686.whl", hash = "sha256:865e4901ce69961732b08e800f29ad597fc73c9f2e753edb16786293120288af" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-win32.whl", hash = "sha256:fc93f6bd47dadc6eda532569ff74ad8ce326864209e31b8029ee655376d722da" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8/halide_llvm-23.1.8-py3-none-win_amd64.whl", hash = "sha256:f23b22a7cd3b3b48fb913855d0bc5e7677fd7ea5a392479cd3cb2a94e716b4d6" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:9c7f2c3988362001a9484a603346ba6745f2c2c99beb8bbe59f40e32072ef644" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:867f327ef566bf4ab678ae842c72a7e60452f58947d15438b874f6bca78ff794" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:7d8217b92f6d090b125ca2582786fff3bcb836d64b1b522cc8e9dd3a4861f0e5" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:add0e8349ea19bc6dc735206b73199c3f154a3a2d8f88f44b79a357bf5b482c2" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-manylinux_2_28_i686.whl", hash = "sha256:77fcd7e0bf8e2a8c55d67c21422e5a8217a89dbd7ee8340f96cd85c22b6f37be" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-win32.whl", hash = "sha256:a1649741c46eb82d070cb496cde7b20131fc0d6e864813e97a6ef9e74439f08d" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-llvm%4023.1.8.post1/halide_llvm-23.1.8.post1-py3-none-win_amd64.whl", hash = "sha256:d7841144ae8dbccc597ab36d73f93beaee3a91d056f6000959104d4dc782dff4" },
 ]
 
 [[package]]
@@ -517,7 +517,7 @@ ci-llvm-22 = [
 ci-llvm-23 = [
     { name = "abi3audit" },
     { name = "cmake" },
-    { name = "halide-llvm", version = "23.1.8", source = { registry = "https://pypi.halide-lang.org/simple" } },
+    { name = "halide-llvm", version = "23.1.8.post1", source = { registry = "https://pypi.halide-lang.org/simple" } },
     { name = "halide-zlib" },
     { name = "imageio" },
     { name = "imageio-ffmpeg" },
