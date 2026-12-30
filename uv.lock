@@ -702,16 +702,16 @@ tools = [
 
 [[package]]
 name = "halide-zlib"
-version = "1.3.2.post1"
+version = "1.3.2.post2"
 source = { registry = "https://pypi.halide-lang.org/simple" }
 wheels = [
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:c714c93397bdb1806d241d30406533e25f90e2e80854de9b3b1bc67eb6b119bc" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:92c4482ffef0d52bc254a0b39586a1000e20c9f7d368cc4ad0640ca4d274852d" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:693805f20ed90ae88e8074e15b01472585cdd43401f84466fd9252e2c89b166b" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-manylinux_2_28_i686.whl", hash = "sha256:85e5bd3a4ce37130c0bd709ffbebf4b99e9381e6de83134e68cad33069e18e70" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:5c2f9fafa1aae09f8a8508a16de3bcf890c2f2d006c200076d6294a6c2d1a3c8" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-win32.whl", hash = "sha256:2d34542e6911750b1146f5e0518f9d4cd366cda05b846bfbc1ff72f04a583df9" },
-    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post1/halide_zlib-1.3.2.post1-py3-none-win_amd64.whl", hash = "sha256:1f15b0dd7977fe5f3132bdcdf76904f5773676316a0d09c3fe363548332d8dc9" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:83a3915b5d3ff28b0c9fd8842c07ef8f6c2e69baecdc3b0d3a0da32ab6d0905c" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:f196532d04357bfaf68c28a7a1f61c6f240c5be72c0ef037e633b62bb4638c45" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:c5f9b1293c64eced27b2fafa1b98fe59bc088bca0da3bec34adc4c1d7494c131" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-manylinux_2_28_i686.whl", hash = "sha256:59b149ee9fee7bf713536b527be3093ce1eec48d05823997f1594871e7217ba7" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:15bf4eae51953c06b84c3fc3d49b76abd76a28b0dba90af40368bba0a6bf7561" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-win32.whl", hash = "sha256:4acf31251a771359615108fdc38cc581edcae69e9d723f1763aa28e43e9acb5b" },
+    { url = "https://github.com/halide/pypi/releases/download/halide-zlib%401.3.2.post2/halide_zlib-1.3.2.post2-py3-none-win_amd64.whl", hash = "sha256:2d1cea6ce86548c2543ce37ef6cff7ebb32902d4a3177532364f704c4da68dfa" },
 ]
 
 [[package]]
