@@ -3501,6 +3501,29 @@ int main(int argc, char **argv) {
         check(add_cast, Broadcast::make(Expr(2), 2));
     }
 
+    // Secondary constant-overflow and INT_MIN/INT_MAX boundary guards in
+    // Div, LT, Sub, and Min/Max rules.
+    {
+        Expr s1 = simplify((((x * 95) + (-2147483647)) + (-95)) / 95);
+        internal_assert(!is_signed_integer_overflow(s1)) << s1;
+
+        Expr s2 = simplify(max(0 - x, (IntImm::make(Int(32), -2147483648) - x) + (-1)));
+        internal_assert(!is_signed_integer_overflow(s2)) << s2;
+
+        Expr x64 = Variable::make(Int(64), "x64");
+        Expr q64 = x64 / IntImm::make(Int(64), 32);
+        Expr s3 = simplify((q64 + IntImm::make(Int(64), -9223372036854775807LL)) <
+                           (IntImm::make(Int(64), 9223372036854775807LL) - q64));
+        internal_assert(!is_signed_integer_overflow(s3)) << s3;
+
+        // Must not drop the min/max at INT32_MAX / INT32_MIN boundaries.
+        Expr s4 = simplify(x - min(y, x + 2147483647));
+        check(substitute("x", IntImm::make(Int(32), -2147483648), substitute("y", 0, s4)), -2147483647);
+
+        Expr s5 = simplify(x - max(x + 2147483647, y));
+        check(substitute("x", -1, substitute("y", 2147483647, s5)), IntImm::make(Int(32), -2147483648));
+    }
+
     printf("Success!\n");
 
     return 0;

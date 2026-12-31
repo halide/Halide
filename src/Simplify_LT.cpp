@@ -101,20 +101,20 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(x - y < z, x < z + y, (!ty.is_int() || !is_const(x, ty_int_max)) && !const_add_overflows(z, y)) ||
            rewrite(z < x - y, z + y < x, (!ty.is_int() || !is_const(x, ty_int_min)) && !const_add_overflows(z, y)) ||
 
-           rewrite((x - y) + z < w, x + z < y + w) ||
-           rewrite(z + (x - y) < w, x + z < y + w) ||
-           rewrite(w < (x - y) + z, w + y < x + z) ||
-           rewrite(w < z + (x - y), w + y < x + z) ||
+           rewrite((x - y) + z < w, x + z < y + w, !const_add_overflows(x, z) && !const_add_overflows(y, w)) ||
+           rewrite(z + (x - y) < w, x + z < y + w, !const_add_overflows(x, z) && !const_add_overflows(y, w)) ||
+           rewrite(w < (x - y) + z, w + y < x + z, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < z + (x - y), w + y < x + z, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
 
-           rewrite(((x - y) + z) + u < w, x + z + u < w + y) ||
-           rewrite((z + (x - y)) + u < w, x + z + u < w + y) ||
-           rewrite(u + ((x - y) + z) < w, x + z + u < w + y) ||
-           rewrite(u + (z + (x - y)) < w, x + z + u < w + y) ||
+           rewrite(((x - y) + z) + u < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
+           rewrite((z + (x - y)) + u < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
+           rewrite(u + ((x - y) + z) < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
+           rewrite(u + (z + (x - y)) < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
 
-           rewrite(w < ((x - y) + z) + u, w + y < x + z + u) ||
-           rewrite(w < (z + (x - y)) + u, w + y < x + z + u) ||
-           rewrite(w < u + ((x - y) + z), w + y < x + z + u) ||
-           rewrite(w < u + (z + (x - y)), w + y < x + z + u)) ||
+           rewrite(w < ((x - y) + z) + u, w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < (z + (x - y)) + u, w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < u + ((x - y) + z), w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < u + (z + (x - y)), w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z))) ||
 
           // Cancellations in linear expressions
           // 1 < 2
