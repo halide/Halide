@@ -919,6 +919,47 @@ void ExprInterpreter::visit(const Call *op) {
         result = apply_binary(op->type, args[0], args[1], [](auto a, auto b, bool &) {
             return a < b ? b - a : a - b;
         });
+    } else if (op->is_intrinsic(Call::extract_bits)) {
+        const Type in_t = op->args[0].type();
+        const int in_bits = in_t.bits();
+        const uint64_t in_mask = (in_bits >= 64) ? ~uint64_t{0} : ((uint64_t{1} << in_bits) - 1);
+        for (int j = 0; j < op->type.lanes(); j++) {
+            uint64_t src_bits = 0;
+            std::visit(
+                [&](auto x) {
+                    if constexpr (std::is_floating_point_v<decltype(x)>) {
+                        if (in_t.is_bfloat()) {
+                            src_bits = bfloat16_t(x).to_bits();
+                        } else if (in_bits == 16) {
+                            src_bits = float16_t(x).to_bits();
+                        } else if (in_bits == 32) {
+                            float f = static_cast<float>(x);
+                            std::memcpy(&src_bits, &f, 4);
+                        } else {
+                            std::memcpy(&src_bits, &x, 8);
+                        }
+                    } else {
+                        src_bits = static_cast<uint64_t>(x) & in_mask;
+                    }
+                },
+                args[0].lanes[j]);
+            int64_t lsb = std::visit(
+                [](auto x) -> int64_t { return static_cast<int64_t>(x); },
+                args[1].lanes[args[1].type.lanes() == 1 ? 0 : j]);
+            uint64_t extracted = 0;
+            if (lsb >= 0 && lsb < in_bits) {
+                extracted = src_bits >> static_cast<uint64_t>(lsb);
+            } else if (lsb < 0 && -lsb < in_bits) {
+                extracted = (src_bits << static_cast<uint64_t>(-lsb)) & in_mask;
+            }
+            if (op->type.is_int()) {
+                result.lanes[j] = static_cast<int64_t>(extracted);
+            } else if (op->type.is_uint()) {
+                result.lanes[j] = extracted;
+            } else {
+                internal_error << "extract_bits to float type unhandled in ExprInterpreter";
+            }
+        }
     } else {
         internal_error << "Unhandled Call intrinsic / function in ExprInterpreter: " << op->name;
     }

@@ -542,7 +542,7 @@ private:
         case OpKind::Intrinsic: {
             Expr a = random_expr_impl(t, depth, overflow_undef);
             Expr b = random_expr_impl(t, depth, overflow_undef);
-            switch (fuzz.ConsumeIntegralInRange<int>(0, 6)) {
+            switch (fuzz.ConsumeIntegralInRange<int>(0, 7)) {
             case 0:
                 e = halving_add(a, b);
                 break;
@@ -561,6 +561,17 @@ private:
             case 5:
                 e = likely(a);
                 break;
+            case 6: {
+                if (t.bits() <= 16) {
+                    Type wide = t.widen();
+                    Expr wa = random_expr_impl(wide, depth, false);
+                    int lsb = fuzz.ConsumeBool() ? 0 : t.bits();
+                    e = extract_bits(t, wa, lsb);
+                } else {
+                    e = likely(a);
+                }
+                break;
+            }
             default: {
                 if (t.bits() >= 16) {
                     Type narrow = t.narrow();
