@@ -3339,6 +3339,25 @@ int main(int argc, char **argv) {
         check(e3 + 3, 8);
     }
 
+    // promise_clamped must only lift broadcasts outwards when all three lane
+    // counts match.
+    {
+        Expr pc_mismatch = Call::make(
+            UInt(8, 8), Call::unsafe_promise_clamped,
+            {Broadcast::make(Ramp::make(make_const(UInt(8), 113), make_const(UInt(8), 32), 4), 2),
+             Broadcast::make(make_const(UInt(8), 243), 8),
+             Broadcast::make(Ramp::make(cast<uint8_t>(x), cast<uint8_t>(x), 2), 4)},
+            Call::Intrinsic);
+        check(pc_mismatch, pc_mismatch);
+
+        Expr z = Var("z");
+        Expr pc_match = Call::make(
+            Int(32, 4), Call::promise_clamped,
+            {Broadcast::make(x, 4), Broadcast::make(y, 4), Broadcast::make(z, 4)},
+            Call::Intrinsic);
+        check(pc_match, Broadcast::make(Call::make(Int(32), Call::promise_clamped, {x, y, z}, Call::Intrinsic), 4));
+    }
+
     printf("Success!\n");
 
     return 0;

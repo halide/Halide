@@ -639,12 +639,15 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
                 return l->args[0];
             }
             return arg;
-        } else if (b_arg && b_lower && b_upper) {
+        } else if (b_arg && b_lower && b_upper &&
+                   b_arg->lanes == b_lower->lanes &&
+                   b_arg->lanes == b_upper->lanes) {
             // Move broadcasts outwards
-            return Broadcast::make(Call::make(b_arg->value.type(), op->name,
-                                              {b_arg->value, b_lower->value, b_upper->value},
-                                              Call::Intrinsic),
-                                   b_arg->lanes);
+            return mutate(Broadcast::make(Call::make(b_arg->value.type(), op->name,
+                                                     {b_arg->value, b_lower->value, b_upper->value},
+                                                     Call::Intrinsic),
+                                          b_arg->lanes),
+                          info);
         } else if (arg.same_as(op->args[0]) &&
                    lower.same_as(op->args[1]) &&
                    upper.same_as(op->args[2])) {
