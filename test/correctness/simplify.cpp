@@ -3398,6 +3398,16 @@ int main(int argc, char **argv) {
         check(x * 2 < i32_max, x * 2 < i32_max);
     }
 
+    // Identity and lossless widening casts to no-overflow types must preserve ExprInfo.
+    {
+        Scope<Interval> bounds;
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(2, 0));
+        Expr e = Cast::make(UInt(1), Cast::make(Int(32), Cast::make(Int(64), x)));
+        Expr s = simplify(e, bounds, alignment);
+        internal_assert(equal(s, const_false())) << "Expected false, got: " << s;
+    }
+
     printf("Success!\n");
 
     return 0;
