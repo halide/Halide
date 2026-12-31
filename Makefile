@@ -231,6 +231,9 @@ endif
 # everything with -fno-exceptions.  Without -funwind-tables, libHalide.so fails
 # to propagate exceptions and causes a test failure.
 CXX_FLAGS += -funwind-tables
+ifeq ($(UNAME), Linux)
+CXX_FLAGS += -fno-semantic-interposition
+endif
 
 print-%:
 	@echo '$*=$($*)'
@@ -1060,7 +1063,7 @@ LIBHALIDE_SONAME_FLAGS=
 endif
 
 ifeq ($(UNAME), Linux)
-LIBHALIDE_EXPORTS=-Wl,--version-script=$(ROOT_DIR)/src/exported_symbols.ldscript
+LIBHALIDE_EXPORTS=-Wl,--version-script=$(ROOT_DIR)/src/exported_symbols.ldscript -Wl,-Bsymbolic-functions
 else
 LIBHALIDE_EXPORTS=-Wl,-exported_symbols_list $(ROOT_DIR)/src/exported_symbols.osx
 endif
