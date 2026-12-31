@@ -416,11 +416,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
         } else if (a.type().is_int() && a_info.bounds >= 0) {
             return mutate(cast(op->type, a), info);
         } else if (a.type().is_int() && a_info.bounds <= 0) {
-            if (info) {
-                // Preserve alignment info
-                info->alignment = negative_alignment;
-            }
-            return cast(op->type, -a);
+            return mutate(make_zero(op->type) - cast(op->type, a), info);
         } else if (a.same_as(op->args[0])) {
             return op;
         } else {

@@ -3358,6 +3358,17 @@ int main(int argc, char **argv) {
         check(pc_match, Broadcast::make(Call::make(Int(32), Call::promise_clamped, {x, y, z}, Call::Intrinsic), 4));
     }
 
+    // abs() of a non-positive signed integer must negate in the unsigned result
+    // type (avoiding signed overflow at INT_MIN) and remutate for idempotency.
+    {
+        check(abs(min(x, 0)), make_const(UInt(32), 0) - cast<uint32_t>(min(x, 0)));
+        Expr x64 = cast<int64_t>(x);
+        check(abs(min(x64, make_const(Int(64), 0))),
+              make_const(UInt(64), 0) - cast<uint64_t>(min(x64, make_const(Int(64), 0))));
+        Expr r = abs(Ramp::make(-97, 45, 3));
+        check(r, Broadcast::make(make_const(UInt(32), 0), 3) - Cast::make(UInt(32, 3), Ramp::make(-97, 45, 3)));
+    }
+
     printf("Success!\n");
 
     return 0;
