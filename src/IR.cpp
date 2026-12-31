@@ -1037,15 +1037,14 @@ bool Call::is_lanewise() const {
         break;
     }
 
-    auto op = lookup_intrinsic_op(name);
-    if (!op) {
+    if (intrinsic_op == IntrinsicOpCount) {
         // Unregistered string-named vector intrinsics (e.g. AMX "tile_*" or
         // LoopCarry's ad-hoc bundles) are conservatively not lanewise; scalar
         // calls with scalar args (checked above) are vacuously lanewise.
         return type.is_scalar();
     }
 
-    switch (*op) {
+    switch (intrinsic_op) {
     // Cross-lane or whole-vector intrinsics:
     case bundle:
     case cuda_bypass_registers:
@@ -1184,29 +1183,25 @@ bool Call::is_lanewise() const {
     return false;
 }
 
-Expr Call::make(Type type, Call::IntrinsicOp op, const std::vector<Expr> &args, CallType call_type,
-                FunctionPtr func, int value_index,
-                const Buffer<> &image, Parameter param) {
-    internal_assert(call_type == Call::Intrinsic || call_type == Call::PureIntrinsic);
-    return Call::make(type, intrinsic_op_names[op], args, call_type, std::move(func), value_index, image, std::move(param));
-}
+namespace {
 
-Expr Call::make(Type type, const std::string &name, const std::vector<Expr> &args, CallType call_type,
-                FunctionPtr func, int value_index,
-                Buffer<> image, Parameter param) {
-    if (name == intrinsic_op_names[Call::prefetch] && call_type == Call::Intrinsic) {
+Expr make_call_impl(Type type, const std::string &name, Call::IntrinsicOp intrinsic_op,
+                    const std::vector<Expr> &args, Call::CallType call_type,
+                    FunctionPtr func, int value_index,
+                    Buffer<> image, Parameter param) {
+    if (intrinsic_op == Call::prefetch && call_type == Call::Intrinsic) {
         internal_assert(args.size() % 2 == 0)
             << "Number of args to a prefetch call should be even: {base, offset, extent0, stride0, extent1, stride1, ...}\n";
     }
     for (size_t i = 0; i < args.size(); i++) {
         internal_assert(args[i].defined()) << "Call of " << name << " with argument " << i << " undefined.\n";
     }
-    if (call_type == Halide) {
+    if (call_type == Call::Halide) {
         for (const auto &arg : args) {
             internal_assert(arg.type() == Int(32))
                 << "Args to call to halide function must be type Int(32)\n";
         }
-    } else if (call_type == Image) {
+    } else if (call_type == Call::Image) {
         internal_assert((param.defined() || image.defined()))
             << "Call node to undefined image\n";
         for (const auto &arg : args) {
@@ -1228,16 +1223,37 @@ Expr Call::make(Type type, const std::string &name, const std::vector<Expr> &arg
     node->call_type = call_type;
     node->func = std::move(func);
     node->value_index = value_index;
+    node->intrinsic_op = intrinsic_op;
     node->image = std::move(image);
     node->param = std::move(param);
     return node;
+}
+
+}  // namespace
+
+Expr Call::make(Type type, Call::IntrinsicOp op, const std::vector<Expr> &args, CallType call_type,
+                FunctionPtr func, int value_index,
+                const Buffer<> &image, Parameter param) {
+    internal_assert(call_type == Call::Intrinsic || call_type == Call::PureIntrinsic);
+    return make_call_impl(type, intrinsic_op_names[op], op, args, call_type,
+                          std::move(func), value_index, image, std::move(param));
+}
+
+Expr Call::make(Type type, const std::string &name, const std::vector<Expr> &args, CallType call_type,
+                FunctionPtr func, int value_index,
+                Buffer<> image, Parameter param) {
+    const IntrinsicOp op = (call_type == Call::Intrinsic || call_type == Call::PureIntrinsic) ?
+                               lookup_intrinsic_op(name).value_or(Call::IntrinsicOpCount) :
+                               Call::IntrinsicOpCount;
+    return make_call_impl(type, name, op, args, call_type,
+                          std::move(func), value_index, std::move(image), std::move(param));
 }
 
 Expr Call::with(const std::vector<Expr> &args) const {
     if (all_same_as(args, this->args)) {
         return this;
     }
-    return make(type, name, args, call_type, func, value_index, image, param);
+    return make_call_impl(type, name, intrinsic_op, args, call_type, func, value_index, image, param);
 }
 
 Expr Variable::make(Type type, const std::string &name, Buffer<> image, Parameter param, ReductionDomain reduction_domain) {
