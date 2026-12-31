@@ -1157,17 +1157,145 @@ Expr strided_ramp_base(const Expr &e, int stride) {
 
 namespace {
 
-// Replace a specified list of intrinsics with their first arg.
-template<typename T>
-T remove_intrinsics(const T &e, const std::initializer_list<Call::IntrinsicOp> &ops) {
-    return mutate_with(
-        e,
-        [&](auto *self, const Call *op) {
-            if (op->is_intrinsic(ops)) {
-                return self->mutate(op->args[0]);
+bool expr_contains_intrinsics(const BaseExprNode *ep,
+                              const std::initializer_list<Call::IntrinsicOp> &ops) {
+    if (!ep) {
+        return false;
+    }
+    switch (ep->node_type) {
+    case IRNodeType::IntImm:
+    case IRNodeType::UIntImm:
+    case IRNodeType::FloatImm:
+    case IRNodeType::StringImm:
+    case IRNodeType::Variable:
+        return false;
+    case IRNodeType::Broadcast:
+        return expr_contains_intrinsics(((const Broadcast *)(ep))->value.get(), ops);
+    case IRNodeType::Cast:
+        return expr_contains_intrinsics(((const Cast *)(ep))->value.get(), ops);
+    case IRNodeType::Reinterpret:
+        return expr_contains_intrinsics(((const Reinterpret *)(ep))->value.get(), ops);
+    case IRNodeType::Not:
+        return expr_contains_intrinsics(((const Not *)(ep))->a.get(), ops);
+#define HALIDE_CONTAINS_INTRINSIC_BIN(T)                     \
+    case IRNodeType::T: {                                    \
+        const auto *op = (const T *)(ep);                    \
+        return expr_contains_intrinsics(op->a.get(), ops) || \
+               expr_contains_intrinsics(op->b.get(), ops);   \
+    }
+        HALIDE_CONTAINS_INTRINSIC_BIN(Add)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Sub)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Mod)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Mul)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Div)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Min)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Max)
+        HALIDE_CONTAINS_INTRINSIC_BIN(EQ)
+        HALIDE_CONTAINS_INTRINSIC_BIN(NE)
+        HALIDE_CONTAINS_INTRINSIC_BIN(LT)
+        HALIDE_CONTAINS_INTRINSIC_BIN(LE)
+        HALIDE_CONTAINS_INTRINSIC_BIN(GT)
+        HALIDE_CONTAINS_INTRINSIC_BIN(GE)
+        HALIDE_CONTAINS_INTRINSIC_BIN(And)
+        HALIDE_CONTAINS_INTRINSIC_BIN(Or)
+#undef HALIDE_CONTAINS_INTRINSIC_BIN
+    case IRNodeType::Select: {
+        const auto *op = (const Select *)(ep);
+        return expr_contains_intrinsics(op->condition.get(), ops) ||
+               expr_contains_intrinsics(op->true_value.get(), ops) ||
+               expr_contains_intrinsics(op->false_value.get(), ops);
+    }
+    case IRNodeType::Load: {
+        const auto *op = (const Load *)(ep);
+        return expr_contains_intrinsics(op->predicate.get(), ops) ||
+               expr_contains_intrinsics(op->index.get(), ops);
+    }
+    case IRNodeType::Ramp: {
+        const auto *op = (const Ramp *)(ep);
+        return expr_contains_intrinsics(op->base.get(), ops) ||
+               expr_contains_intrinsics(op->stride.get(), ops);
+    }
+    case IRNodeType::Call: {
+        const auto *op = (const Call *)(ep);
+        if (op->is_intrinsic(ops)) {
+            return true;
+        }
+        for (const Expr &arg : op->args) {
+            if (expr_contains_intrinsics(arg.get(), ops)) {
+                return true;
             }
-            return self->visit_base(op);
-        });
+        }
+        return false;
+    }
+    case IRNodeType::Let: {
+        const auto *op = (const Let *)(ep);
+        return expr_contains_intrinsics(op->value.get(), ops) ||
+               expr_contains_intrinsics(op->body.get(), ops);
+    }
+    case IRNodeType::Shuffle: {
+        const auto *op = (const Shuffle *)(ep);
+        for (const Expr &v : op->vectors) {
+            if (expr_contains_intrinsics(v.get(), ops)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    case IRNodeType::VectorReduce:
+        return expr_contains_intrinsics(((const VectorReduce *)(ep))->value.get(), ops);
+    default:
+        return true;
+    }
+}
+
+class RemoveIntrinsics : public IRMutator {
+    const std::initializer_list<Call::IntrinsicOp> &ops;
+    bool in_expr = false;
+
+    using IRMutator::visit;
+
+    Expr visit(const Call *op) override {
+        if (op->is_intrinsic(ops)) {
+            return mutate(op->args[0]);
+        }
+        return IRMutator::visit(op);
+    }
+
+public:
+    using IRMutator::mutate;
+
+    explicit RemoveIntrinsics(const std::initializer_list<Call::IntrinsicOp> &ops)
+        : ops(ops) {
+    }
+
+    Expr mutate(const Expr &e) override {
+        if (!in_expr) {
+            if (!e.defined() || !expr_contains_intrinsics(e.get(), ops)) {
+                return e;
+            }
+            struct Guard {
+                bool &flag;
+                ~Guard() {
+                    flag = false;
+                }
+            } guard{in_expr};
+            in_expr = true;
+            return IRMutator::mutate(e);
+        }
+        return IRMutator::mutate(e);
+    }
+};
+
+// Replace a specified list of intrinsics with their first arg.
+Expr remove_intrinsics(const Expr &e, const std::initializer_list<Call::IntrinsicOp> &ops) {
+    if (!e.defined() || !expr_contains_intrinsics(e.get(), ops)) {
+        return e;
+    }
+    return RemoveIntrinsics(ops)(e);
+}
+
+Stmt remove_intrinsics(const Stmt &s, const std::initializer_list<Call::IntrinsicOp> &ops) {
+    return RemoveIntrinsics(ops)(s);
 }
 
 }  // namespace

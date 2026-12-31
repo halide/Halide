@@ -93,8 +93,20 @@ protected:
     // that are constant in loop_var.
     BoundsTracker tracker;
 
+    using IRMutator::mutate;
+
+    Expr mutate(const Expr &e) override {
+        // When not inside any For loop's cancellation pass, no Expr node is
+        // ever modified and no For loops can exist inside an Expr.
+        if (loop_var.empty()) {
+            return e;
+        }
+        return IRMutator::mutate(e);
+    }
+
     template<typename LetStmtOrLet>
     auto visit_let(const LetStmtOrLet *op) -> decltype(op->body) {
+        decltype(op->body) orig = op;
         // Visit an entire chain of lets in a single method to conserve stack space.
         struct Frame {
             const LetStmtOrLet *op;
@@ -113,6 +125,7 @@ protected:
         };
         std::vector<Frame> frames;
         decltype(op->body) result;
+        bool values_unchanged = true;
 
         // Note that we must add *everything* that depends on the loop
         // var to the monotonic scope and the list of lets, even
@@ -136,6 +149,7 @@ protected:
             if (!pure || expr_uses_vars(op->value, monotonic) || monotonic.contains(op->name)) {
                 frames.emplace_back(op, loop_var, monotonic, tracker);
                 Expr new_value = mutate(op->value);
+                values_unchanged &= new_value.same_as(op->value);
                 bool may_substitute_in = new_value.type() == Int(32) && pure;
                 lets.emplace_back(OuterLet{op->name, new_value, may_substitute_in});
                 frames.back().new_value = std::move(new_value);
@@ -147,7 +161,17 @@ protected:
             }
         } while ((op = result.template as<LetStmtOrLet>()));
 
+        decltype(op->body) orig_body = result;
         result = mutate(result);
+
+        if (values_unchanged && result.same_as(orig_body)) {
+            for (const auto &frame : reverse_view(frames)) {
+                if (frame.binding.bound()) {
+                    lets.pop_back();
+                }
+            }
+            return orig;
+        }
 
         for (const auto &frame : reverse_view(frames)) {
             if (frame.new_value.defined()) {
@@ -235,7 +259,13 @@ protected:
     }
 
     Expr cancel_correlated_subexpression(Expr e, const Expr &a, const Expr &b, bool correlated) {
+        if (a.as<IntImm>() || b.as<IntImm>()) {
+            return e;
+        }
         auto ma = is_monotonic(a, loop_var, monotonic);
+        if (ma != Monotonic::Increasing && ma != Monotonic::Decreasing) {
+            return e;
+        }
         auto mb = is_monotonic(b, loop_var, monotonic);
 
         if ((ma == Monotonic::Increasing && mb == Monotonic::Increasing && correlated) ||
