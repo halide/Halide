@@ -142,6 +142,12 @@ public:
                 const int64_t hi = (t.bits() == 64) ?
                                        std::numeric_limits<int64_t>::max() :
                                        (int64_t{1} << (t.bits() - 1)) - 1;
+                if (t.bits() == 64) {
+                    const int64_t interesting_64[] = {
+                        lo, lo + 1, -(int64_t{1} << 32), -128, -16, -4, -2, -1, 0,
+                        1, 2, 3, 4, 8, 16, 127, (int64_t{1} << 32), hi - 1, hi};
+                    return IntImm::make(t, fuzz.PickValueInArray(interesting_64));
+                }
                 const int64_t interesting_small[] = {
                     lo, lo + 1, -128, -16, -4, -2, -1, 0, 1, 2, 3, 4, 8, 16, 127, hi - 1, hi};
                 return IntImm::make(t, fuzz.PickValueInArray(interesting_small));

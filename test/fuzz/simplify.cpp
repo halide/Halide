@@ -38,8 +38,8 @@ struct VarDomain {
     }
 
     int32_t sample(FuzzingContext &fuzz, bool small, bool boundary = false) const {
-        int32_t lo = has_min ? min_val : (small ? -128 : std::numeric_limits<int32_t>::min());
-        int32_t hi = has_max ? max_val : (small ? 127 : std::numeric_limits<int32_t>::max());
+        int32_t lo = has_min ? min_val : (small ? -128 : (boundary ? std::numeric_limits<int32_t>::min() : -10000));
+        int32_t hi = has_max ? max_val : (small ? 127 : (boundary ? std::numeric_limits<int32_t>::max() : 10000));
         if (lo > hi) {
             std::swap(lo, hi);
         }

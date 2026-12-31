@@ -47,13 +47,17 @@ public:
         if (max <= min) {
             return min;
         }
-        using U = std::make_unsigned_t<T>;
-        U range = static_cast<U>(max) - static_cast<U>(min);
-        if (range == std::numeric_limits<U>::max()) {
-            return static_cast<T>(rng());
+        if constexpr (std::is_same_v<T, bool>) {
+            return min == max ? min : ConsumeBool();
+        } else {
+            using U = std::make_unsigned_t<T>;
+            const U range = static_cast<U>(max) - static_cast<U>(min);
+            if (range == std::numeric_limits<U>::max()) {
+                return static_cast<T>(rng());
+            }
+            const U offset = static_cast<U>(rng() % (static_cast<uint64_t>(range) + 1));
+            return static_cast<T>(static_cast<U>(min) + offset);
         }
-        return static_cast<T>(static_cast<U>(min) +
-                              static_cast<U>(rng() % (static_cast<uint64_t>(range) + 1)));
     }
 
     size_t remaining_bytes() const {
