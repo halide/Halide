@@ -604,10 +604,18 @@ private:
 
         case OpKind::ControlIntrinsic: {
             if (fuzz.ConsumeBool()) {
-                // promise_clamped / unsafe_promise_clamped
-                Expr a = random_expr_impl(t, depth, overflow_undef);
-                Expr lo = random_expr_impl(t, depth, overflow_undef);
-                Expr hi = random_expr_impl(t, depth, overflow_undef);
+                // promise_clamped / unsafe_promise_clamped (often with
+                // broadcast/leaf bounds in real Halide IR).
+                auto make_pc_arg = [&]() {
+                    if (t.is_vector() && fuzz.ConsumeBool()) {
+                        int b_lanes = get_random_divisor(t.lanes());
+                        return Broadcast::make(random_leaf(t.with_lanes(t.lanes() / b_lanes), overflow_undef), b_lanes);
+                    }
+                    return random_expr_impl(t, depth, overflow_undef);
+                };
+                Expr a = make_pc_arg();
+                Expr lo = make_pc_arg();
+                Expr hi = make_pc_arg();
                 auto intrin = fuzz.ConsumeBool() ? Call::promise_clamped : Call::unsafe_promise_clamped;
                 e = Call::make(t, intrin, {a, lo, hi}, Call::Intrinsic);
             } else {

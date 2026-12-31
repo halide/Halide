@@ -554,6 +554,7 @@ void ExprInterpreter::visit(const Let *op) {
 
     var_env[op->name] = val;
     result = eval(op->body);
+    result.did_overflow |= val.did_overflow;
 
     if (had_old) {
         var_env[op->name] = old;
@@ -754,8 +755,31 @@ void ExprInterpreter::visit(const Call *op) {
         return;
     }
     if (op->is_arithmetic_intrinsic()) {
-        Expr lower = lower_intrinsic(op);
-        lower.accept(this);
+        // Evaluate arguments first so side-conditions (e.g. overflow or
+        // unreachable in an argument) are observed before lower_intrinsic
+        // runs simplify() on the lowered expression, and bind them to fresh
+        // variables so lower_intrinsic never simplifies arbitrary subtrees.
+        std::vector<Expr> var_args;
+        std::vector<std::string> names;
+        var_args.reserve(op->args.size());
+        names.reserve(op->args.size());
+        bool arg_overflow = false;
+        const size_t base_id = var_env.size();
+        for (size_t i = 0; i < op->args.size(); i++) {
+            EvalValue av = eval(op->args[i]);
+            arg_overflow |= av.did_overflow;
+            std::string name = "__ei_intrin_" + std::to_string(base_id) + "_" + std::to_string(i);
+            var_env[name] = std::move(av);
+            var_args.push_back(Variable::make(op->args[i].type(), name));
+            names.push_back(std::move(name));
+        }
+        Expr synthetic = Call::make(op->type, op->name, var_args, op->call_type);
+        Expr lower = lower_intrinsic(synthetic.as<Call>());
+        result = eval(lower);
+        result.did_overflow |= arg_overflow;
+        for (const std::string &name : names) {
+            var_env.erase(name);
+        }
         return;
     }
 
@@ -881,7 +905,14 @@ void ExprInterpreter::visit(const Call *op) {
                 result.lanes[j] = args[2].lanes[j];
             }
         }
-    } else if (op->is_intrinsic({Call::likely, Call::likely_if_innermost, Call::promise_clamped, Call::unsafe_promise_clamped})) {
+    } else if (op->is_intrinsic({Call::likely, Call::likely_if_innermost})) {
+        result = args[0];
+    } else if (op->is_intrinsic({Call::promise_clamped, Call::unsafe_promise_clamped})) {
+        internal_assert(op->args.size() == 3 &&
+                        op->args[0].type() == op->type &&
+                        op->args[1].type() == op->type &&
+                        op->args[2].type() == op->type)
+            << "Mismatched argument types in " << Expr(op);
         result = args[0];
     } else if (op->is_intrinsic({Call::return_second, Call::require})) {
         result = args[1];
