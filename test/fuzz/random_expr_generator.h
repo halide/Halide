@@ -520,7 +520,7 @@ private:
             int input_lanes = t.lanes() * factor;
             auto op = t.is_bool() ?
                           fuzz.PickValueInArray({VectorReduce::And, VectorReduce::Or}) :
-                          fuzz.PickValueInArray({VectorReduce::Add, VectorReduce::Min, VectorReduce::Max});
+                          fuzz.PickValueInArray({VectorReduce::Add, VectorReduce::Mul, VectorReduce::Min, VectorReduce::Max});
             Expr val = random_expr_impl(t.with_lanes(input_lanes), depth, false);
             e = VectorReduce::make(op, val, t.lanes());
             break;
