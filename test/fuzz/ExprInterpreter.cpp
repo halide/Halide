@@ -566,12 +566,22 @@ void ExprInterpreter::visit(const Not *op) {
 void ExprInterpreter::visit(const Select *op) {
     EvalValue cond = eval(op->condition), t = eval(op->true_value), f = eval(op->false_value);
     result = EvalValue(op->type);
-    result.did_overflow = cond.did_overflow || t.did_overflow || f.did_overflow;
+    bool any_true = false;
+    bool any_false = false;
     const int cond_lanes = cond.type.lanes();
     for (int j = 0; j < op->type.lanes(); j++) {
         bool c = std::visit([](auto x) { return x != 0; }, cond.lanes[cond_lanes == 1 ? 0 : j]);
-        result.lanes[j] = c ? t.lanes[j] : f.lanes[j];
+        if (c) {
+            any_true = true;
+            result.lanes[j] = t.lanes[j];
+        } else {
+            any_false = true;
+            result.lanes[j] = f.lanes[j];
+        }
     }
+    result.did_overflow = cond.did_overflow ||
+                          (any_true && t.did_overflow) ||
+                          (any_false && f.did_overflow);
 }
 
 void ExprInterpreter::visit(const Load *op) {

@@ -331,70 +331,74 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
 
 SimplifyContext build_context(RandomExpressionGenerator &reg) {
     SimplifyContext ctx;
-    ctx.scoped = reg.fuzz.ConsumeBool();
+    const int ctx_mode = reg.fuzz.ConsumeIntegralInRange<int>(0, 2);
+    ctx.scoped = (ctx_mode != 0);
     if (!ctx.scoped) {
         return ctx;
     }
 
     ctx.domains.resize(reg.fuzz_vars.size());
-    for (size_t i = 0; i < reg.fuzz_vars.size(); i++) {
-        VarDomain &d = ctx.domains[i];
-        int kind = reg.fuzz.ConsumeIntegralInRange<int>(0, 4);
-        int32_t a = reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64);
-        int32_t b = reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64);
-        if (a > b) {
-            std::swap(a, b);
-        }
-        if (kind == 0) {
-            // Bounded [a, b]
-            d.has_min = d.has_max = true;
-            d.min_val = a;
-            d.max_val = b;
-        } else if (kind == 1) {
-            // Single point [a, a]
-            d.has_min = d.has_max = true;
-            d.min_val = d.max_val = a;
-        } else if (kind == 2) {
-            // Lower-bounded [a, +inf)
-            d.has_min = true;
-            d.min_val = a;
-        } else if (kind == 3) {
-            // Upper-bounded (-inf, b]
-            d.has_max = true;
-            d.max_val = b;
-        }
-        // kind == 4: unbounded
-
-        if (reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0 && (!d.has_min || !d.has_max || d.min_val < d.max_val)) {
-            int64_t m = reg.fuzz.PickValueInArray({2, 3, 4, 8});
-            int64_t r = reg.fuzz.ConsumeIntegralInRange<int64_t>(0, m - 1);
-            // Only attach alignment if the interval actually contains a congruent point.
-            bool feasible = true;
-            if (d.has_min && d.has_max) {
-                int64_t first = d.min_val + mod_imp(r - mod_imp(static_cast<int64_t>(d.min_val), m), m);
-                feasible = (first <= d.max_val);
+    if (ctx_mode == 1) {
+        for (size_t i = 0; i < reg.fuzz_vars.size(); i++) {
+            VarDomain &d = ctx.domains[i];
+            int kind = reg.fuzz.ConsumeIntegralInRange<int>(0, 4);
+            int32_t a = reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64);
+            int32_t b = reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64);
+            if (a > b) {
+                std::swap(a, b);
             }
-            if (feasible) {
-                d.modulus = m;
-                d.remainder = r;
+            if (kind == 0) {
+                // Bounded [a, b]
+                d.has_min = d.has_max = true;
+                d.min_val = a;
+                d.max_val = b;
+            } else if (kind == 1) {
+                // Single point [a, a]
+                d.has_min = d.has_max = true;
+                d.min_val = d.max_val = a;
+            } else if (kind == 2) {
+                // Lower-bounded [a, +inf)
+                d.has_min = true;
+                d.min_val = a;
+            } else if (kind == 3) {
+                // Upper-bounded (-inf, b]
+                d.has_max = true;
+                d.max_val = b;
             }
-        }
+            // kind == 4: unbounded
 
-        const string &name = reg.fuzz_vars[i].name();
-        if (d.has_min || d.has_max) {
-            ctx.bounds.push(name, d.to_interval());
-        }
-        if (d.modulus > 1) {
-            ctx.alignment.push(name, d.to_alignment());
+            if (reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0 && (!d.has_min || !d.has_max || d.min_val < d.max_val)) {
+                int64_t m = reg.fuzz.PickValueInArray({2, 3, 4, 8});
+                int64_t r = reg.fuzz.ConsumeIntegralInRange<int64_t>(0, m - 1);
+                // Only attach alignment if the interval actually contains a congruent point.
+                bool feasible = true;
+                if (d.has_min && d.has_max) {
+                    int64_t first = d.min_val + mod_imp(r - mod_imp(static_cast<int64_t>(d.min_val), m), m);
+                    feasible = (first <= d.max_val);
+                }
+                if (feasible) {
+                    d.modulus = m;
+                    d.remainder = r;
+                }
+            }
+
+            const string &name = reg.fuzz_vars[i].name();
+            if (d.has_min || d.has_max) {
+                ctx.bounds.push(name, d.to_interval());
+            }
+            if (d.modulus > 1) {
+                ctx.alignment.push(name, d.to_alignment());
+            }
         }
     }
 
-    // Occasionally add a simple, already-simplified relational assumption.
-    if (reg.fuzz_vars.size() >= 2 && reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0) {
-        Expr v0 = Variable::make(Int(32), reg.fuzz_vars[0].name());
-        Expr v1 = Variable::make(Int(32), reg.fuzz_vars[1].name());
+    // Add a simple, already-simplified relational assumption (always in
+    // assumption-only mode, occasionally alongside bounds/alignment).
+    if (reg.fuzz_vars.size() >= 2 && (ctx_mode == 2 || reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0)) {
+        Expr v0 = reg.fuzz_vars[0];
+        Expr v1 = reg.fuzz_vars[1];
         Expr raw;
-        switch (reg.fuzz.ConsumeIntegralInRange<int>(0, 3)) {
+        switch (reg.fuzz.ConsumeIntegralInRange<int>(0, 6)) {
         case 0:
             raw = (v0 <= v1);
             break;
@@ -404,8 +408,17 @@ SimplifyContext build_context(RandomExpressionGenerator &reg) {
         case 2:
             raw = (v0 != 0);
             break;
-        default:
+        case 3:
             raw = (v0 + v1 >= 0);
+            break;
+        case 4:
+            raw = (cast(UInt(8), v0) < cast(UInt(8), v1));
+            break;
+        case 5:
+            raw = (cast(UInt(8), v0) == make_zero(UInt(8)));
+            break;
+        default:
+            raw = (v0 + v1 == 0);
             break;
         }
         Expr assump = simplify(raw, ctx.bounds, ctx.alignment);
@@ -438,7 +451,7 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
         // Test several small scalar algebraic DAGs per iteration (very cheap
         // compared to deep vector trees, giving high coverage of multi-term
         // algebraic rewrite rules).
-        reg.gen_native_typed_vars = fuzz.ConsumeBool();
+        reg.gen_native_typed_vars = ctx.assumptions.empty() && fuzz.ConsumeBool();
         for (int k = 0; k < 8; k++) {
             reg.random_algebraic_dag(reg.random_scalar_type(), candidates);
         }

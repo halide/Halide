@@ -490,6 +490,9 @@ public:
         if (is_bool_root) {
             Expr a = pool.back();
             Expr b = pick_operand();
+            if (fuzz.ConsumeBool()) {
+                std::swap(a, b);
+            }
             out.push_back(fuzz.PickValueInArray(cmps)(a, b));
         }
     }
