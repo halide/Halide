@@ -308,18 +308,18 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(min(y + x, z), w + x), min(min(y, w) + x, z)) ||
            rewrite(min(min(z, y + x), w + x), min(min(y, w) + x, z)) ||
 
-           rewrite(min((x + w) + y, x + z), x + min(w + y, z)) ||
-           rewrite(min((w + x) + y, x + z), min(w + y, z) + x) ||
-           rewrite(min((x + w) + y, z + x), x + min(w + y, z)) ||
-           rewrite(min((w + x) + y, z + x), min(w + y, z) + x) ||
-           rewrite(min((x + w) + y, x), x + min(w + y, 0)) ||
-           rewrite(min((w + x) + y, x), x + min(w + y, 0)) ||
-           rewrite(min(x + y, (w + x) + z), x + min(w + z, y)) ||
-           rewrite(min(x + y, (x + w) + z), x + min(w + z, y)) ||
-           rewrite(min(y + x, (w + x) + z), min(w + z, y) + x) ||
-           rewrite(min(y + x, (x + w) + z), min(w + z, y) + x) ||
-           rewrite(min(x, (w + x) + z), x + min(w + z, 0)) ||
-           rewrite(min(x, (x + w) + z), x + min(w + z, 0)) ||
+           rewrite(min((x + w) + y, x + z), x + min(w + y, z), !const_add_overflows(w, y)) ||
+           rewrite(min((w + x) + y, x + z), min(w + y, z) + x, !const_add_overflows(w, y)) ||
+           rewrite(min((x + w) + y, z + x), x + min(w + y, z), !const_add_overflows(w, y)) ||
+           rewrite(min((w + x) + y, z + x), min(w + y, z) + x, !const_add_overflows(w, y)) ||
+           rewrite(min((x + w) + y, x), x + min(w + y, 0), !const_add_overflows(w, y)) ||
+           rewrite(min((w + x) + y, x), x + min(w + y, 0), !const_add_overflows(w, y)) ||
+           rewrite(min(x + y, (w + x) + z), x + min(w + z, y), !const_add_overflows(w, z)) ||
+           rewrite(min(x + y, (x + w) + z), x + min(w + z, y), !const_add_overflows(w, z)) ||
+           rewrite(min(y + x, (w + x) + z), min(w + z, y) + x, !const_add_overflows(w, z)) ||
+           rewrite(min(y + x, (x + w) + z), min(w + z, y) + x, !const_add_overflows(w, z)) ||
+           rewrite(min(x, (w + x) + z), x + min(w + z, 0), !const_add_overflows(w, z)) ||
+           rewrite(min(x, (x + w) + z), x + min(w + z, 0), !const_add_overflows(w, z)) ||
 
            rewrite(min(y - x, z - x), min(y, z) - x) ||
            rewrite(min(x - y, x - z), x - max(y, z)) ||

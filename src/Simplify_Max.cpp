@@ -306,18 +306,18 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(max(y + x, z), w + x), max(max(y, w) + x, z)) ||
            rewrite(max(max(z, y + x), w + x), max(max(y, w) + x, z)) ||
 
-           rewrite(max((x + w) + y, x + z), x + max(w + y, z)) ||
-           rewrite(max((w + x) + y, x + z), max(w + y, z) + x) ||
-           rewrite(max((x + w) + y, z + x), x + max(w + y, z)) ||
-           rewrite(max((w + x) + y, z + x), max(w + y, z) + x) ||
-           rewrite(max((x + w) + y, x), x + max(w + y, 0)) ||
-           rewrite(max((w + x) + y, x), x + max(w + y, 0)) ||
-           rewrite(max(x + y, (w + x) + z), x + max(w + z, y)) ||
-           rewrite(max(x + y, (x + w) + z), x + max(w + z, y)) ||
-           rewrite(max(y + x, (w + x) + z), max(w + z, y) + x) ||
-           rewrite(max(y + x, (x + w) + z), max(w + z, y) + x) ||
-           rewrite(max(x, (w + x) + z), x + max(w + z, 0)) ||
-           rewrite(max(x, (x + w) + z), x + max(w + z, 0)) ||
+           rewrite(max((x + w) + y, x + z), x + max(w + y, z), !const_add_overflows(w, y)) ||
+           rewrite(max((w + x) + y, x + z), max(w + y, z) + x, !const_add_overflows(w, y)) ||
+           rewrite(max((x + w) + y, z + x), x + max(w + y, z), !const_add_overflows(w, y)) ||
+           rewrite(max((w + x) + y, z + x), max(w + y, z) + x, !const_add_overflows(w, y)) ||
+           rewrite(max((x + w) + y, x), x + max(w + y, 0), !const_add_overflows(w, y)) ||
+           rewrite(max((w + x) + y, x), x + max(w + y, 0), !const_add_overflows(w, y)) ||
+           rewrite(max(x + y, (w + x) + z), x + max(w + z, y), !const_add_overflows(w, z)) ||
+           rewrite(max(x + y, (x + w) + z), x + max(w + z, y), !const_add_overflows(w, z)) ||
+           rewrite(max(y + x, (w + x) + z), max(w + z, y) + x, !const_add_overflows(w, z)) ||
+           rewrite(max(y + x, (x + w) + z), max(w + z, y) + x, !const_add_overflows(w, z)) ||
+           rewrite(max(x, (w + x) + z), x + max(w + z, 0), !const_add_overflows(w, z)) ||
+           rewrite(max(x, (x + w) + z), x + max(w + z, 0), !const_add_overflows(w, z)) ||
 
            rewrite(max(y - x, z - x), max(y, z) - x) ||
            rewrite(max(x - y, x - z), x - min(y, z)) ||

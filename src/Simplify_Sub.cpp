@@ -149,20 +149,20 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite((x + y) - (z + x), y - z) ||
          rewrite((y + x) - (x + z), y - z) ||
          rewrite((y + x) - (z + x), y - z) ||
-         rewrite(((x + y) + z) - x, y + z) ||
-         rewrite(((y + x) + z) - x, y + z) ||
-         rewrite((z + (x + y)) - x, z + y) ||
-         rewrite((z + (y + x)) - x, z + y) ||
+         rewrite(((x + y) + z) - x, y + z, !const_add_overflows(y, z)) ||
+         rewrite(((y + x) + z) - x, y + z, !const_add_overflows(y, z)) ||
+         rewrite((z + (x + y)) - x, z + y, !const_add_overflows(z, y)) ||
+         rewrite((z + (y + x)) - x, z + y, !const_add_overflows(z, y)) ||
 
          rewrite(x - (y + (x - z)), z - y) ||
          rewrite(x - ((x - y) + z), y - z) ||
          rewrite((x + (y - z)) - y, x - z) ||
          rewrite(((x - y) + z) - x, z - y) ||
 
-         rewrite(x - (y + (x + z)), 0 - (y + z)) ||
-         rewrite(x - (y + (z + x)), 0 - (y + z)) ||
-         rewrite(x - ((x + y) + z), 0 - (y + z)) ||
-         rewrite(x - ((y + x) + z), 0 - (y + z)) ||
+         rewrite(x - (y + (x + z)), 0 - (y + z), !const_add_overflows(y, z)) ||
+         rewrite(x - (y + (z + x)), 0 - (y + z), !const_add_overflows(y, z)) ||
+         rewrite(x - ((x + y) + z), 0 - (y + z), !const_add_overflows(y, z)) ||
+         rewrite(x - ((y + x) + z), 0 - (y + z), !const_add_overflows(y, z)) ||
          rewrite((x + y) - (z + (w + x)), y - (z + w)) ||
          rewrite((x + y) - (z + (w + y)), x - (z + w)) ||
          rewrite((x + y) - (z + (x + w)), y - (z + w)) ||
@@ -231,10 +231,10 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite(z - max(min(x - y, c0), c1), z + min(max(y - x, fold(-c0)), fold(-c1))) ||
            rewrite(z - min(max(x - y, c0), c1), z + max(min(y - x, fold(-c0)), fold(-c1))) ||
 
-           rewrite(x * y - x, x * (y - 1)) ||
-           rewrite(x * y - y, (x - 1) * y) ||
-           rewrite(x - x * y, x * (1 - y)) ||
-           rewrite(x - y * x, (1 - y) * x) ||
+           rewrite(x * y - x, x * (y - 1), !const_sub_overflows(y, 1)) ||
+           rewrite(x * y - y, (x - 1) * y, !const_sub_overflows(x, 1)) ||
+           rewrite(x - x * y, x * (1 - y), !const_sub_overflows(1, y)) ||
+           rewrite(x - y * x, (1 - y) * x, !const_sub_overflows(1, y)) ||
 
            // Cancel a term from one side of a min or max. Some of
            // these rules introduce a new constant zero, so we require

@@ -31,28 +31,37 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
         std::swap(a_info, b_info);
     }
 
-    // Reassociate/commute Param variables to the right.
+    // Reassociate/commute Param variables to the right, unless doing so would
+    // fold two constants into signed integer overflow.
     auto is_param = [](const Expr &e) {
         const auto *v = e.as<Variable>();
         return v && v->param.defined();
     };
+    auto would_const_add_overflow = [&](const Expr &x, const Expr &y) {
+        if (!no_overflow_int(op->type)) {
+            return false;
+        }
+        auto cx = as_const_int(x);
+        auto cy = as_const_int(y);
+        return cx && cy && add_would_overflow(op->type.bits(), *cx, *cy);
+    };
     if (!is_param(b) && !is_const(b)) {
         if (const Add *add_a = a.as<Add>()) {
-            if (is_param(add_a->a)) {
+            if (is_param(add_a->a) && !would_const_add_overflow(add_a->b, b)) {
                 // (p + x) + y => (x + y) + p
                 return mutate((add_a->b + b) + add_a->a, info);
             }
-            if (is_param(add_a->b)) {
+            if (is_param(add_a->b) && !would_const_add_overflow(add_a->a, b)) {
                 // (x + p) + y => (x + y) + p
                 return mutate((add_a->a + b) + add_a->b, info);
             }
         }
         if (const Add *add_b = b.as<Add>()) {
-            if (is_param(add_b->a)) {
+            if (is_param(add_b->a) && !would_const_add_overflow(a, add_b->b)) {
                 // x + (p + y) => (x + y) + p
                 return mutate((a + add_b->b) + add_b->a, info);
             }
-            if (is_param(add_b->b)) {
+            if (is_param(add_b->b) && !would_const_add_overflow(a, add_b->a)) {
                 // x + (y + p) => (x + y) + p
                 return mutate((a + add_b->a) + add_b->b, info);
             }
@@ -80,12 +89,12 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
         (rewrite(c0 + c1, fold(c0 + c1)) ||
          // Simple linear combinations of one Expr:
          rewrite(x + x, x * 2) ||
-         rewrite(x * y + x, x * (y + 1)) ||
-         rewrite(x + x * y, x * (y + 1)) ||
-         rewrite(x * y + z * y, (x + z) * y) ||
-         rewrite(x * y + y * z, (x + z) * y) ||
-         rewrite(y * x + z * y, y * (x + z)) ||
-         rewrite(y * x + y * z, y * (x + z)) ||
+         rewrite(x * y + x, x * (y + 1), !const_add_overflows(y, 1)) ||
+         rewrite(x + x * y, x * (y + 1), !const_add_overflows(y, 1)) ||
+         rewrite(x * y + z * y, (x + z) * y, !const_add_overflows(x, z)) ||
+         rewrite(x * y + y * z, (x + z) * y, !const_add_overflows(x, z)) ||
+         rewrite(y * x + z * y, y * (x + z), !const_add_overflows(x, z)) ||
+         rewrite(y * x + y * z, y * (x + z), !const_add_overflows(x, z)) ||
 
          rewrite(ramp(x, y, c0) + ramp(z, w, c0), ramp(x + z, y + w, c0),
                  !const_add_overflows(x, z) && !const_add_overflows(y, w)) ||

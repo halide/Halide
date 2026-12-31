@@ -71,8 +71,8 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite(x + c0 == y + c1, x == y + fold(c1 - c0)) ||
 
          // Turn subtracts into additions on the other side
-         rewrite(x - y == z, x == y + z) ||
-         rewrite(x == y - z, x + z == y) ||
+         rewrite(x - y == z, x == y + z, !const_add_overflows(y, z)) ||
+         rewrite(x == y - z, x + z == y, !const_add_overflows(x, z)) ||
 
          rewrite((x + (y - z)) == w, x + y == w + z) ||
          rewrite(((y - z) + x) == w, x + y == w + z) ||

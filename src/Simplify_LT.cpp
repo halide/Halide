@@ -80,6 +80,7 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
          (EVAL_IN_LAMBDA  //
           (rewrite(ramp(x, y, c0) < ramp(z, y, c0), broadcast(x < z, c0)) ||
            // Move constants to the RHS
+           rewrite(x + c0 < x + c1, fold(c0 < c1)) ||
            rewrite(x + c0 < c1, x < fold(c1 - c0)) ||
            rewrite(x + c0 < y, x < y + fold(-c0), !const_sub_overflows(y, c0)) ||
            rewrite(c0 < c1 - x, x < fold(c1 - c0)) ||
@@ -88,8 +89,8 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(c0 < x + c1, fold(c0 - c1) < x) ||
 
            // Normalize subtractions to additions to cut down on cases to consider
-           rewrite(x - y < z, x < z + y) ||
-           rewrite(z < x - y, z + y < x) ||
+           rewrite(x - y < z, x < z + y, !const_add_overflows(z, y)) ||
+           rewrite(z < x - y, z + y < x, !const_add_overflows(z, y)) ||
 
            rewrite((x - y) + z < w, x + z < y + w) ||
            rewrite(z + (x - y) < w, x + z < y + w) ||
@@ -117,16 +118,16 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(y + x < x, y < 0) ||
 
            // 1 < 3
-           rewrite(x < (x + y) + z, 0 < y + z) ||
-           rewrite(x < (y + x) + z, 0 < y + z) ||
-           rewrite(x < z + (x + y), 0 < z + y) ||
-           rewrite(x < z + (y + x), 0 < z + y) ||
+           rewrite(x < (x + y) + z, 0 < y + z, !const_add_overflows(y, z)) ||
+           rewrite(x < (y + x) + z, 0 < y + z, !const_add_overflows(y, z)) ||
+           rewrite(x < z + (x + y), 0 < z + y, !const_add_overflows(z, y)) ||
+           rewrite(x < z + (y + x), 0 < z + y, !const_add_overflows(z, y)) ||
 
            // 3 < 1
-           rewrite((x + y) + z < x, y + z < 0) ||
-           rewrite((y + x) + z < x, y + z < 0) ||
-           rewrite(z + (x + y) < x, z + y < 0) ||
-           rewrite(z + (y + x) < x, z + y < 0) ||
+           rewrite((x + y) + z < x, y + z < 0, !const_add_overflows(y, z)) ||
+           rewrite((y + x) + z < x, y + z < 0, !const_add_overflows(y, z)) ||
+           rewrite(z + (x + y) < x, z + y < 0, !const_add_overflows(z, y)) ||
+           rewrite(z + (y + x) < x, z + y < 0, !const_add_overflows(z, y)) ||
 
            // 2 < 2
            rewrite(x + y < x + z, y < z) ||

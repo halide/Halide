@@ -228,8 +228,8 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          rewrite(select(x, y + z, y), y + select(x, z, 0)) ||
          rewrite(select(x, y, y + z), y + select(x, 0, z)) ||
 
-         rewrite(select(x, y - z, y), y + select(x, 0 - z, 0), !is_const(y)) ||
-         rewrite(select(x, y, y - z), y + select(x, 0, 0 - z), !is_const(y)) ||
+         rewrite(select(x, y - z, y), y + select(x, 0 - z, 0), !is_const(y) && !const_sub_overflows(0, z)) ||
+         rewrite(select(x, y, y - z), y + select(x, 0, 0 - z), !is_const(y) && !const_sub_overflows(0, z)) ||
 
          (no_overflow_int(op->type) &&
           (rewrite(select(x, y * c0, c1), select(x, y, fold(c1 / c0)) * c0, c1 % c0 == 0) ||
