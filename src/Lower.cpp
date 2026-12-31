@@ -151,13 +151,32 @@ public:
 
 // Rebuild every node of s, so that no node is used in more than one place.
 // Rebuilding the nodes that have no IR in them forces all others to be
-// rebuilt too.
+// rebuilt too. Small constants are interned in {Int,UInt,Float}Imm::make(),
+// so allocate fresh uninterned copies directly here.
 Stmt copy_shared_nodes(const Stmt &s) {
     return mutate_with(
         s,
-        [](auto *self, const IntImm *op) { return IntImm::make(op->type, op->value); },
-        [](auto *self, const UIntImm *op) { return UIntImm::make(op->type, op->value); },
-        [](auto *self, const FloatImm *op) { return FloatImm::make(op->type, op->value); },
+        [](auto *self, const IntImm *op) {
+            IntImm *node = new IntImm;
+            node->type = op->type;
+            node->value = op->value;
+            node->hash = op->hash;
+            return Expr(node);
+        },
+        [](auto *self, const UIntImm *op) {
+            UIntImm *node = new UIntImm;
+            node->type = op->type;
+            node->value = op->value;
+            node->hash = op->hash;
+            return Expr(node);
+        },
+        [](auto *self, const FloatImm *op) {
+            FloatImm *node = new FloatImm;
+            node->type = op->type;
+            node->value = op->value;
+            node->hash = op->hash;
+            return Expr(node);
+        },
         [](auto *self, const StringImm *op) { return StringImm::make(op->value); },
         [](auto *self, const Variable *op) {
             return Variable::make(op->type, op->name, op->image, op->param, op->reduction_domain);

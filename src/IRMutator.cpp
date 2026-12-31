@@ -357,7 +357,7 @@ Stmt IRGraphMutator::mutate(const Stmt &s) {
 }
 
 Expr IRGraphMutator::mutate(const Expr &e) {
-    if (e.is_sole_reference()) {
+    if (e.is_sole_reference() || (e.defined() && e.get()->node_type <= IRNodeType::FloatImm)) {
         return IRMutator::mutate(e);
     } else {
         auto p = expr_replacements.emplace(e, Expr());

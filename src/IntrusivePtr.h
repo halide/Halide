@@ -20,20 +20,29 @@ class RefCount {
     std::atomic<int> count;
 
 public:
+    /** Sentinel base count for statically allocated immortal nodes (e.g. small
+     * interned constants). Starting at kImmortal ensures balanced incref/decref
+     * never reaches zero and triggers destroy(), without adding a branch to
+     * increment()/decrement(). */
+    static constexpr int kImmortal = 0x40000000;
+
     RefCount() noexcept
         : count(0) {
     }
-    int increment() {
-        return ++count;
+    void mark_immortal() noexcept {
+        count.store(kImmortal, std::memory_order_relaxed);
+    }
+    HALIDE_ALWAYS_INLINE int increment() {
+        return count.fetch_add(1, std::memory_order_relaxed) + 1;
     }  // Increment and return new value
-    int decrement() {
-        return --count;
+    HALIDE_ALWAYS_INLINE int decrement() {
+        return count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     }  // Decrement and return new value
     bool is_const_zero() const {
-        return count == 0;
+        return count.load(std::memory_order_relaxed) == 0;
     }
     int atomic_get() const {
-        return count;
+        return count.load(std::memory_order_acquire);
     }
 };
 
