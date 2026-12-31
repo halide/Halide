@@ -51,7 +51,7 @@ public:
     explicit RandomExpressionGenerator(FuzzingContext &fuzz)
         : fuzz(fuzz) {
         for (int i = 0; i < 5; i++) {
-            fuzz_vars.emplace_back("a" + std::to_string(i));
+            fuzz_vars.emplace_back("fv" + std::to_string(i));
         }
     }
 
@@ -339,7 +339,12 @@ public:
         const int n_consts = (profile == 0) ? 1 : fuzz.ConsumeIntegralInRange<int>(2, 3);
         const size_t consts_start = pool.size();
         for (int i = 0; i < n_consts; i++) {
-            pool.push_back(random_scalar_const(val_t, val_overflow_undef));
+            if (i == 1 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) {
+                int unit = fuzz.ConsumeIntegralInRange<int>(-1, 1);
+                pool.push_back(make_const(val_t, unit));
+            } else {
+                pool.push_back(random_scalar_const(val_t, val_overflow_undef));
+            }
         }
         const size_t consts_end = pool.size();
 
@@ -354,10 +359,14 @@ public:
             Expr c = fuzz.ConsumeBool() ?
                          primary_const :
                          pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
+            Expr c2 = (consts_end - consts_start >= 2 && fuzz.ConsumeBool()) ?
+                          pool[consts_start + 1] :
+                          pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
             Expr atom;
-            int atom_kind = (profile == 0) ? fuzz.PickValueInArray({0, 3, 4, 5}) :
-                            (profile == 1) ? fuzz.PickValueInArray({0, 1, 2, 4}) :
-                                             fuzz.ConsumeIntegralInRange<int>(0, 5);
+            int atom_kind = (profile == 0) ? fuzz.PickValueInArray({0, 3, 4, 5, 6}) :
+                            (profile == 1) ? fuzz.PickValueInArray({0, 1, 2, 4, 6}) :
+                            (profile == 2) ? fuzz.PickValueInArray({0, 1, 4, 6}) :
+                                             fuzz.ConsumeIntegralInRange<int>(0, 6);
             switch (atom_kind) {
             case 0:
                 atom = Mul::make(v1, c);
@@ -374,8 +383,11 @@ public:
             case 4:
                 atom = Add::make(Mul::make(v1, c), v2);
                 break;
-            default:
+            case 5:
                 atom = Mul::make(Sub::make(v1, v2), c);
+                break;
+            default:
+                atom = Add::make(Mul::make(v1, c), c2);
                 break;
             }
             pool.push_back(std::move(atom));
@@ -397,8 +409,7 @@ public:
         static make_bin_op_fn cmps[] = {
             EQ::make, NE::make, LT::make, LE::make, GT::make, GE::make};
 
-        const int steps = (profile == 2) ? fuzz.ConsumeIntegralInRange<int>(2, 3) :
-                                           fuzz.ConsumeIntegralInRange<int>(2, 4);
+        const int steps = (profile == 2) ? 2 : fuzz.ConsumeIntegralInRange<int>(2, 4);
         for (int s = 0; s < steps; s++) {
             int op_kind;
             if (profile == 0) {
@@ -406,7 +417,7 @@ public:
             } else if (profile == 1) {
                 op_kind = fuzz.PickValueInArray({0, 1, 2, 3, 4, 5, 6});  // Arith + Div/Mod
             } else if (profile == 2) {
-                // Build 1-2 arithmetic terms, then wrap in Select on the final step.
+                // Build one arithmetic term, then wrap in Select on the final step.
                 op_kind = (s + 1 == steps) ? 7 : fuzz.PickValueInArray({0, 1, 2, 3, 5, 6});
             } else {
                 op_kind = fuzz.ConsumeIntegralInRange<int>(0, 7);
@@ -419,7 +430,7 @@ public:
                                                                              pool[fuzz.ConsumeIntegralInRange<size_t>(atoms_start, pool.size() - 1)] :
                                                                              pick_operand();
                 b = fuzz.ConsumeIntegralInRange<int>(0, 3) != 0 ? pick_const_or_var() : pick_operand();
-            } else if (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) {
+            } else if (op_kind == 7 || (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0)) {
                 if (fuzz.ConsumeBool()) {
                     a = pool.back();
                     b = pick_operand();
@@ -575,7 +586,7 @@ private:
                 ops[num_ops++] = OpKind::Cast;
             }
         }
-        if (gen_reinterpret && (t.bits() * t.lanes() % 8 == 0)) {
+        if (gen_reinterpret && !t.is_float() && (t.bits() * t.lanes() % 8 == 0)) {
             ops[num_ops++] = OpKind::Reinterpret;
         }
         if (gen_broadcast_of_vector && t.lanes() != 1) {

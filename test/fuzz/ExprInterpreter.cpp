@@ -949,6 +949,23 @@ void ExprInterpreter::visit(const Call *op) {
                         op->args[2].type() == op->type)
             << "Mismatched argument types in " << Expr(op);
         result = args[0];
+        // Evaluating promise_clamped when its precondition (lo <= x <= hi) does
+        // not hold is undefined behavior in Halide.
+        for (int j = 0; j < op->type.lanes(); j++) {
+            bool violated = std::visit(
+                [](auto x, auto lo, auto hi) -> bool {
+                    if constexpr (std::is_same_v<decltype(x), decltype(lo)> &&
+                                  std::is_same_v<decltype(x), decltype(hi)>) {
+                        return !(x >= lo && x <= hi);
+                    }
+                    return true;
+                },
+                args[0].lanes[j], args[1].lanes[j], args[2].lanes[j]);
+            if (violated) {
+                result.did_overflow = true;
+                break;
+            }
+        }
     } else if (op->is_intrinsic({Call::return_second, Call::require})) {
         result = args[1];
     } else if (starts_with(op->name, "sin_")) {
@@ -961,6 +978,16 @@ void ExprInterpreter::visit(const Call *op) {
         result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::log(a); });
     } else if (starts_with(op->name, "sqrt_")) {
         result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::sqrt(a); });
+    } else if (starts_with(op->name, "floor_")) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::floor(a); });
+    } else if (starts_with(op->name, "ceil_")) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::ceil(a); });
+    } else if (starts_with(op->name, "trunc_")) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::trunc(a); });
+    } else if (op->is_intrinsic(Call::round)) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::nearbyint(static_cast<double>(a)); });
+    } else if (op->is_intrinsic(Call::round_half_away)) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::round(a); });
     } else if (starts_with(op->name, "is_finite_")) {
         result = apply_unary(op->type, args[0], [](auto a, bool &) {
             return std::isfinite(static_cast<double>(a)) ? uint64_t{1} : uint64_t{0};
