@@ -3301,6 +3301,22 @@ int main(int argc, char **argv) {
         internal_assert(equal(s1, s2)) << "Not idempotent: " << s1 << " vs " << s2;
     }
 
+    // VectorReduce::Mul alignment combines the per-lane alignment `factor` times.
+    {
+        Expr vr_const = VectorReduce::make(VectorReduce::Mul, Broadcast::make(make_const(UInt(32), 4), 2), 1);
+        check(Cast::make(UInt(8), vr_const), make_const(UInt(8), 16));
+
+        Expr vr_neg = VectorReduce::make(VectorReduce::Mul, Broadcast::make(-6, 8), 4);
+        check(vr_neg / Broadcast::make(2, 4), Broadcast::make(18, 4));
+
+        Expr vr_ramp = VectorReduce::make(VectorReduce::Mul, Ramp::make(x * 4 + 2, 4, 2), 1);
+        check(vr_ramp % 4, 0);
+
+        // Wrapping uint8 product: (20 * 20) mod 256 == 144.
+        Expr vr_wrap = VectorReduce::make(VectorReduce::Mul, Broadcast::make(make_const(UInt(8), 20), 2), 1);
+        check(Cast::make(Int(32), vr_wrap), 144);
+    }
+
     printf("Success!\n");
 
     return 0;

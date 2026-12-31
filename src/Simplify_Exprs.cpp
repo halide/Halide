@@ -111,12 +111,21 @@ Expr Simplify::visit(const VectorReduce *op, ExprInfo *info) {
             }
             break;
         }
-        case VectorReduce::Mul:
-            // Don't try to infer anything about bounds. Leave the
-            // alignment unchanged even though we could theoretically
-            // upgrade it.
+        case VectorReduce::Mul: {
+            // A horizontal product of `factor` lanes each with alignment
+            // `one_lane` has alignment `one_lane^factor`.
+            ModulusRemainder one_lane = info->alignment;
             info->bounds = ConstantInterval{};
+            for (int i = 1; i < factor; i++) {
+                info->alignment = info->alignment * one_lane;
+                if (info->alignment.modulus == 1) {
+                    break;
+                }
+            }
+            info->cast_to(op->type);
+            info->trim_bounds_using_alignment();
             break;
+        }
         case VectorReduce::Min:
         case VectorReduce::Max:
             // Bounds and alignment of the result are just the bounds and alignment of the arg.
