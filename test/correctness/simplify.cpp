@@ -3556,6 +3556,32 @@ int main(int argc, char **argv) {
         check(select(0 < x, ((x * 8) + -1) / x, y), select(0 < x, 7, y));
     }
 
+    // EQ and LT must check truths/falsehoods on the mutated/commuted node
+    // (and complementary NE/LE/LT forms) so simplification with assumptions
+    // is idempotent on the first pass.
+    {
+        Scope<Interval> empty_bounds;
+        Scope<ModulusRemainder> empty_alignment;
+        Expr xu8 = cast<uint8_t>(x);
+        Expr yu8 = cast<uint8_t>(y);
+
+        Expr eq_assump = simplify(xu8 == make_zero(UInt(8)));
+        check(simplify(make_zero(UInt(8)) == xu8, empty_bounds, empty_alignment, {eq_assump}), const_true());
+        check(simplify(make_zero(UInt(8)) != xu8, empty_bounds, empty_alignment, {eq_assump}), const_false());
+
+        Expr ne_assump = simplify(x != 0);
+        check(simplify(0 == x, empty_bounds, empty_alignment, {ne_assump}), const_false());
+        check(simplify(0 != x, empty_bounds, empty_alignment, {ne_assump}), const_true());
+
+        Expr lt_assump = simplify(xu8 < yu8);
+        check(simplify((xu8 + make_zero(UInt(8))) < yu8, empty_bounds, empty_alignment, {lt_assump}), const_true());
+        check(simplify(yu8 < xu8, empty_bounds, empty_alignment, {lt_assump}), const_false());
+
+        Expr le_assump = simplify(xu8 <= yu8);
+        check(simplify((xu8 + make_zero(UInt(8))) <= yu8, empty_bounds, empty_alignment, {le_assump}), const_true());
+        check(simplify(yu8 < xu8, empty_bounds, empty_alignment, {le_assump}), const_false());
+    }
+
     printf("Success!\n");
 
     return 0;

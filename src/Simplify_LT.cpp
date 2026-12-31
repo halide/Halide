@@ -21,10 +21,13 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
                                    std::numeric_limits<int64_t>::min() :
                                    std::numeric_limits<int32_t>::min();
 
-    if (truths.count(op)) {
-        return const_true(lanes, info);
-    } else if (falsehoods.count(op)) {
-        return const_false(lanes, info);
+    if (!truths.empty() || !falsehoods.empty()) {
+        Expr mutated = (a.same_as(op->a) && b.same_as(op->b)) ? Expr(op) : LT::make(a, b);
+        if (truths.count(mutated) || falsehoods.count(LE::make(b, a))) {
+            return const_true(lanes, info);
+        } else if (falsehoods.count(mutated) || truths.count(LE::make(b, a)) || truths.count(LT::make(b, a))) {
+            return const_false(lanes, info);
+        }
     }
 
     // Prove or disprove using bounds analysis

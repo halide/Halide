@@ -29,6 +29,16 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
         std::swap(a_info, b_info);
     }
 
+    if (!truths.empty() || !falsehoods.empty()) {
+        Expr mutated = (a.same_as(op->a) && b.same_as(op->b)) ? Expr(op) : EQ::make(a, b);
+        Expr ne = NE::make(a, b);
+        if (truths.count(mutated) || falsehoods.count(ne)) {
+            return const_true(op->type.lanes(), info);
+        } else if (falsehoods.count(mutated) || truths.count(ne)) {
+            return const_false(op->type.lanes(), info);
+        }
+    }
+
     if (a.type().is_bool()) {
         auto rewrite = IRMatcher::rewriter(IRMatcher::eq(a, b), op->type, this);
         if (rewrite(x == x, true) ||
