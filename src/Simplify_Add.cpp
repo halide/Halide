@@ -139,12 +139,12 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite(max(x, y * c0 + z) + (u - y) * c0, max(x - y * c0, z) + u * c0) ||
 
          // Collect a repeated term across a nested sum.
-         rewrite((x + y) + y, x + y * 2) ||
-         rewrite((y + x) + y, x + y * 2) ||
-         rewrite((x + (y + z)) + z, z * 2 + (x + y)) ||
-         rewrite((x + (z + y)) + z, z * 2 + (x + y)) ||
-         rewrite(((y + z) + x) + z, z * 2 + (x + y)) ||
-         rewrite(((z + y) + x) + z, z * 2 + (x + y)) ||
+         rewrite((x + y) + y, x + y * 2, !const_mul_overflows(y, 2)) ||
+         rewrite((y + x) + y, x + y * 2, !const_mul_overflows(y, 2)) ||
+         rewrite((x + (y + z)) + z, z * 2 + (x + y), !const_mul_overflows(z, 2) && !const_add_overflows(x, y)) ||
+         rewrite((x + (z + y)) + z, z * 2 + (x + y), !const_mul_overflows(z, 2) && !const_add_overflows(x, y)) ||
+         rewrite(((y + z) + x) + z, z * 2 + (x + y), !const_mul_overflows(z, 2) && !const_add_overflows(x, y)) ||
+         rewrite(((z + y) + x) + z, z * 2 + (x + y), !const_mul_overflows(z, 2) && !const_add_overflows(x, y)) ||
 
          rewrite((x - y) + y, x) ||
          rewrite(x + (y - x), y) ||
