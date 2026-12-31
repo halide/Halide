@@ -5,9 +5,11 @@
  * Defines a base class for passes over the IR that modify it
  */
 
+#include <cstdint>
 #include <map>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "IR.h"
 
@@ -73,13 +75,156 @@ protected:
 #undef HALIDE_DECL_VISIT_STMT
 };
 
+/** Flat open-addressed hash map keyed by non-null IRHandle pointer identity
+ * (Expr or Stmt). Zero allocations when empty; backward-shift erase keeps
+ * the table free of tombstones. */
+template<typename Key, typename Val>
+class FlatIRHandleMap {
+    struct Entry {
+        Key key;
+        Val val;
+    };
+    std::vector<Entry> slots;
+    size_t count = 0;
+
+    static HALIDE_ALWAYS_INLINE size_t hash_ptr(const void *p) {
+        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        return static_cast<size_t>(x);
+    }
+
+    void rehash(size_t new_cap) {
+        const size_t new_mask = new_cap - 1;
+        std::vector<Entry> new_slots(new_cap);
+        for (Entry &e : slots) {
+            if (e.key.defined()) {
+                size_t idx = hash_ptr(e.key.get()) & new_mask;
+                while (new_slots[idx].key.defined()) {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_slots[idx] = std::move(e);
+            }
+        }
+        slots = std::move(new_slots);
+    }
+
+public:
+    FlatIRHandleMap() = default;
+
+    bool empty() const {
+        return count == 0;
+    }
+
+    size_t size() const {
+        return count;
+    }
+
+    void clear() {
+        slots.clear();
+        count = 0;
+    }
+
+    void swap(FlatIRHandleMap &other) noexcept {
+        slots.swap(other.slots);
+        std::swap(count, other.count);
+    }
+
+    void reserve(size_t expected) {
+        size_t cap = 16;
+        while (cap * 7 < expected * 10) {
+            cap *= 2;
+        }
+        if (cap > slots.size()) {
+            rehash(cap);
+        }
+    }
+
+    HALIDE_ALWAYS_INLINE const Val *find(const Key &k) const {
+        if (slots.empty() || !k.defined()) {
+            return nullptr;
+        }
+        const size_t mask = slots.size() - 1;
+        size_t idx = hash_ptr(k.get()) & mask;
+        while (true) {
+            const Entry &e = slots[idx];
+            if (!e.key.defined()) {
+                return nullptr;
+            }
+            if (e.key.same_as(k)) {
+                return &e.val;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    HALIDE_ALWAYS_INLINE Val *find(const Key &k) {
+        return const_cast<Val *>(static_cast<const FlatIRHandleMap *>(this)->find(k));
+    }
+
+    void insert_or_assign(const Key &k, Val v) {
+        internal_assert(k.defined());
+        if (slots.empty()) {
+            rehash(16);
+        } else if ((count + 1) * 10 > slots.size() * 7) {
+            rehash(slots.size() * 2);
+        }
+        const size_t mask = slots.size() - 1;
+        size_t idx = hash_ptr(k.get()) & mask;
+        while (true) {
+            Entry &e = slots[idx];
+            if (!e.key.defined()) {
+                e.key = k;
+                e.val = std::move(v);
+                count++;
+                return;
+            }
+            if (e.key.same_as(k)) {
+                e.val = std::move(v);
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    void erase(const Key &k) {
+        if (slots.empty() || !k.defined()) {
+            return;
+        }
+        const size_t mask = slots.size() - 1;
+        size_t idx = hash_ptr(k.get()) & mask;
+        while (true) {
+            if (!slots[idx].key.defined()) {
+                return;
+            }
+            if (slots[idx].key.same_as(k)) {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        count--;
+        size_t hole = idx;
+        size_t cur = (hole + 1) & mask;
+        while (slots[cur].key.defined()) {
+            const size_t home = hash_ptr(slots[cur].key.get()) & mask;
+            if (((hole - home) & mask) < ((cur - home) & mask)) {
+                slots[hole] = std::move(slots[cur]);
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots[hole] = Entry{};
+    }
+};
+
 /** A mutator that caches and reapplies previously done mutations so
  * that it can handle graphs of IR that have not had CSE done to
  * them. */
 class IRGraphMutator : public IRMutator {
 protected:
-    std::map<Expr, Expr, ExprCompare> expr_replacements;
-    std::map<Stmt, Stmt, Stmt::Compare> stmt_replacements;
+    FlatIRHandleMap<Expr, Expr> expr_replacements;
+    FlatIRHandleMap<Stmt, Stmt> stmt_replacements;
 
     using IRMutator::mutate;
     Stmt mutate(const Stmt &s) override;
