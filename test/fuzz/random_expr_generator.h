@@ -125,12 +125,13 @@ public:
             return UIntImm::make(UInt(1), fuzz.ConsumeBool() ? 1 : 0);
         }
         if (t.is_float()) {
+            // Use exact powers of two (plus 0) so fast-math reciprocal rewrites
+            // (x / c => x * (1 / c)) are bit-exact and do not trigger spurious
+            // discontinuity mismatches in float mod/comparisons.
             static constexpr double interesting_f[] = {
-                -256.0, -16.0, -2.0, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0, 2.0, 16.0, 256.0};
-            double v = fuzz.ConsumeBool() ?
-                           fuzz.PickValueInArray(interesting_f) :
-                           static_cast<double>(fuzz.ConsumeIntegralInRange<int>(-64, 64)) * 0.25;
-            return make_const(t, v);
+                -16.0, -8.0, -4.0, -2.0, -1.0, -0.5, -0.25, 0.0,
+                0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0};
+            return make_const(t, fuzz.PickValueInArray(interesting_f));
         }
         if (overflow_undef && t.is_int() && t.bits() >= 32) {
             // For no-overflow signed types, bias toward small signed values
@@ -283,7 +284,6 @@ public:
     // naturally at high density.
     void random_algebraic_dag(Type t, std::vector<Expr> &out) {
         internal_assert(t.is_scalar());
-        native_vars.clear();
         const bool is_bool_root = t.is_bool();
         Type val_t = t;
         if (is_bool_root) {
@@ -432,6 +432,9 @@ public:
                         pool[fuzz.ConsumeIntegralInRange<size_t>(atoms_start, pool.size() - 1)] :
                         pick_operand();
                 b = pick_operand();
+                if (fuzz.ConsumeBool()) {
+                    std::swap(a, b);
+                }
             }
             Expr next;
             switch (op_kind) {
@@ -714,9 +717,36 @@ private:
             e = Not::make(random_expr_impl(t, depth, false));
             break;
 
-        case OpKind::BoolCond:
-            e = random_condition(random_type(t.lanes()), depth, false);
+        case OpKind::BoolCond: {
+            bool has_float = false;
+            Type float_t = Float(32);
+            for (const Type &ft : fuzz_types) {
+                if (ft.is_float()) {
+                    has_float = true;
+                    float_t = ft;
+                    if (fuzz.ConsumeBool()) {
+                        break;
+                    }
+                }
+            }
+            if (has_float && fuzz.ConsumeIntegralInRange<int>(0, 4) == 0) {
+                Expr arg = random_expr_impl(float_t.with_lanes(t.lanes()), depth, false);
+                switch (fuzz.ConsumeIntegralInRange<int>(0, 2)) {
+                case 0:
+                    e = Halide::is_finite(arg);
+                    break;
+                case 1:
+                    e = Halide::is_inf(arg);
+                    break;
+                default:
+                    e = Halide::is_nan(arg);
+                    break;
+                }
+            } else {
+                e = random_condition(random_type(t.lanes()), depth, false);
+            }
             break;
+        }
 
         case OpKind::ShuffleInterleave: {
             int half = t.lanes() / 2;

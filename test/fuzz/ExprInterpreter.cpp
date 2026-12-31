@@ -41,7 +41,22 @@ bool ExprInterpreter::EvalValue::is_close(const ExprInterpreter::EvalValue &o, d
     internal_assert(type.is_float());
     internal_assert(type == o.type);
     for (size_t i = 0; i < lanes.size(); ++i) {
-        if (std::abs(std::get<double>(lanes[i]) - std::get<double>(o.lanes[i])) > threshold) {
+        double a = std::get<double>(lanes[i]);
+        double b = std::get<double>(o.lanes[i]);
+        if (std::isnan(a) || std::isnan(b)) {
+            if (!(std::isnan(a) && std::isnan(b))) {
+                return false;
+            }
+            continue;
+        }
+        if (std::isinf(a) || std::isinf(b)) {
+            if (a != b) {
+                return false;
+            }
+            continue;
+        }
+        double scale = std::max(1.0, std::max(std::abs(a), std::abs(b)));
+        if (std::abs(a - b) > threshold * scale) {
             return false;
         }
     }
@@ -184,6 +199,12 @@ void ExprInterpreter::truncate(EvalValue &v) {
                 x = static_cast<double>(static_cast<float>(x));
             }
         }
+        for (int j = 0; j < v.type.lanes(); j++) {
+            if (!std::isfinite(std::get<double>(v.lanes[j]))) {
+                saw_non_finite = true;
+                break;
+            }
+        }
         return;
     }
 
@@ -246,6 +267,20 @@ void ExprInterpreter::visit(const Variable *op) {
 
 void ExprInterpreter::visit(const Cast *op) {
     result = apply_unary(op->type, eval(op->value), [&op](auto x, bool &overflow) {
+        if constexpr (std::is_floating_point_v<decltype(x)>) {
+            if (!op->type.is_float()) {
+                // Guard against C++ UB casting NaN/Inf/out-of-range float to int/uint.
+                if (!std::isfinite(x) ||
+                    (op->type.is_int() &&
+                     (x < static_cast<double>(std::numeric_limits<int64_t>::min()) ||
+                      x >= 9223372036854775808.0)) ||
+                    (op->type.is_uint() &&
+                     (x < 0.0 || x >= 18446744073709551616.0))) {
+                    overflow = true;
+                    return decltype(x){0};
+                }
+            }
+        }
         if (has_undefined_overflow(op->type)) {
             if (!op->type.can_represent(x)) {
                 overflow = true;
@@ -662,7 +697,7 @@ void ExprInterpreter::visit(const VectorReduce *op) {
                     if constexpr (std::is_same_v<decltype(a), decltype(b)>) {
                         switch (op->op) {
                         case VectorReduce::Add:
-                            if constexpr (std::is_signed_v<decltype(a)>) {
+                            if constexpr (std::is_integral_v<decltype(a)> && std::is_signed_v<decltype(a)>) {
                                 if (check_overflow) {
                                     int64_t r = 0;
                                     result.did_overflow |= !add_with_overflow(bits, a, b, &r);
@@ -673,7 +708,7 @@ void ExprInterpreter::visit(const VectorReduce *op) {
                                 return a + b;
                             }
                         case VectorReduce::Mul:
-                            if constexpr (std::is_signed_v<decltype(a)>) {
+                            if constexpr (std::is_integral_v<decltype(a)> && std::is_signed_v<decltype(a)>) {
                                 if (check_overflow) {
                                     int64_t r = 0;
                                     result.did_overflow |= !mul_with_overflow(bits, a, b, &r);
@@ -926,6 +961,18 @@ void ExprInterpreter::visit(const Call *op) {
         result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::log(a); });
     } else if (starts_with(op->name, "sqrt_")) {
         result = apply_unary(op->type, args[0], [](auto a, bool &) { return std::sqrt(a); });
+    } else if (starts_with(op->name, "is_finite_")) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) {
+            return std::isfinite(static_cast<double>(a)) ? uint64_t{1} : uint64_t{0};
+        });
+    } else if (starts_with(op->name, "is_inf_")) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) {
+            return std::isinf(static_cast<double>(a)) ? uint64_t{1} : uint64_t{0};
+        });
+    } else if (starts_with(op->name, "is_nan_")) {
+        result = apply_unary(op->type, args[0], [](auto a, bool &) {
+            return std::isnan(static_cast<double>(a)) ? uint64_t{1} : uint64_t{0};
+        });
     } else if (op->is_intrinsic(Call::strict_fma)) {
         internal_assert(op->args.size() == 3);
         internal_assert(op->args[0].type().is_float());

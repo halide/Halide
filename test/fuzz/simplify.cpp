@@ -140,6 +140,22 @@ bool contains_signed_integer_overflow(const Expr &e) {
     return found;
 }
 
+bool contains_float(const Expr &e) {
+    bool found = false;
+    visit_with(e, [&](auto *self, const auto *op) {
+        if (!found) {
+            if constexpr (std::is_base_of_v<BaseExprNode, std::decay_t<decltype(*op)>>) {
+                if (op->type.is_float()) {
+                    found = true;
+                    return;
+                }
+            }
+            self->visit_base(op);
+        }
+    });
+    return found;
+}
+
 bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
                      const SimplifyContext &ctx, int samples, bool verbose) {
     Expr simplified;
@@ -154,6 +170,7 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
     }
 
     const bool simplified_has_sio = contains_signed_integer_overflow(simplified);
+    const bool has_float = contains_float(test) || contains_float(simplified);
 
     bool proved_true = false;
     if (test.type().is_bool() && test.type().is_scalar() && ctx.assumptions.empty()) {
@@ -179,7 +196,11 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
         for (size_t v = 0; v < reg.fuzz_vars.size(); v++) {
             ExprInterpreter::EvalValue val(Int(32));
             if (ctx.scoped) {
-                val.lanes[0] = static_cast<int64_t>(ctx.domains[v].sample(reg.fuzz, use_small, use_boundary));
+                val.lanes[0] = static_cast<int64_t>(ctx.domains[v].sample(reg.fuzz, use_small || has_float, use_boundary && !has_float));
+            } else if (has_float) {
+                // Keep float inputs exact and moderate to avoid fast-math
+                // catastrophic cancellation on unrelated large integers.
+                val.lanes[0] = static_cast<int64_t>(reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64));
             } else if (use_boundary) {
                 static constexpr int32_t edges[] = {
                     std::numeric_limits<int32_t>::min(),
@@ -196,6 +217,23 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
             }
             ei.var_env[reg.fuzz_vars[v].name()] = std::move(val);
         }
+        for (const auto &[name, vt] : reg.native_vars) {
+            ExprInterpreter::EvalValue val(vt);
+            if (vt.is_float()) {
+                static constexpr double float_edges[] = {
+                    -16.0, -3.5, -2.5, -2.0, -1.5, -1.0, -0.5, -0.25,
+                    0.0, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.5, 16.0};
+                double fv = use_boundary ?
+                                reg.fuzz.PickValueInArray(float_edges) :
+                                static_cast<double>(reg.fuzz.ConsumeIntegralInRange<int>(-64, 64)) * 0.25;
+                val.lanes[0] = (vt.bits() <= 32) ? static_cast<double>(static_cast<float>(fv)) : fv;
+            } else if (vt.is_int()) {
+                val.lanes[0] = static_cast<int64_t>(reg.fuzz.ConsumeIntegralInRange<int32_t>(-128, 127));
+            } else {
+                val.lanes[0] = static_cast<uint64_t>(reg.fuzz.ConsumeIntegralInRange<uint32_t>(0, 255));
+            }
+            ei.var_env[name] = std::move(val);
+        }
 
         // Verify any assumptions hold for this sample; skip samples violating them.
         bool assumptions_ok = true;
@@ -210,9 +248,13 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
             continue;
         }
 
+        ei.saw_non_finite = false;
         ExprInterpreter::EvalValue eval_test = ei.eval(test);
+        const bool test_non_finite = ei.saw_non_finite;
+        ei.saw_non_finite = false;
         ExprInterpreter::EvalValue eval_simplified = ei.eval(simplified);
-        if (eval_test.did_overflow) {
+        const bool simplified_non_finite = ei.saw_non_finite;
+        if (eval_test.did_overflow || test_non_finite) {
             continue;
         }
         if (eval_simplified.did_overflow) {
@@ -231,6 +273,11 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
             }
             continue;
         }
+        if (simplified_non_finite && !eval_simplified.type.is_float()) {
+            // Non-strict float simplifier assumes finite values; skip if a
+            // float subexpression overflowed to Inf/NaN only after fast-math rewrite.
+            continue;
+        }
 
         if (proved_true && std::get<uint64_t>(eval_test.lanes[0]) == 0) {
             if (verbose) {
@@ -246,7 +293,8 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
         bool good = (eval_test.type == eval_simplified.type);
         if (good) {
             if (eval_test.type.is_float()) {
-                good = eval_test.is_close(eval_simplified, 1e-5);
+                const double tol = (eval_test.type.bits() <= 32) ? 1e-3 : 1e-6;
+                good = eval_test.is_close(eval_simplified, tol);
             } else {
                 good = (eval_test == eval_simplified);
             }
@@ -378,7 +426,7 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
 
     RandomExpressionGenerator reg{fuzz};
     // FIXME: UInt64 fails in Simplify.
-    reg.fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), Int(8), Int(16), Int(32), Int(64)};
+    reg.fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), Int(8), Int(16), Int(32), Int(64), Float(32), Float(64)};
     reg.gen_dag_reuse = true;
 
     const bool scalar_dag_mode = fuzz.ConsumeBool();
@@ -390,6 +438,7 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
         // Test several small scalar algebraic DAGs per iteration (very cheap
         // compared to deep vector trees, giving high coverage of multi-term
         // algebraic rewrite rules).
+        reg.gen_native_typed_vars = fuzz.ConsumeBool();
         for (int k = 0; k < 8; k++) {
             reg.random_algebraic_dag(reg.random_scalar_type(), candidates);
         }
