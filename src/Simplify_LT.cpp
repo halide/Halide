@@ -80,7 +80,8 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
          (EVAL_IN_LAMBDA  //
           (rewrite(ramp(x, y, c0) < ramp(z, y, c0), broadcast(x < z, c0)) ||
            // Move constants to the RHS
-           rewrite(x + c0 < y, x < y + fold(-c0)) ||
+           rewrite(x + c0 < c1, x < fold(c1 - c0)) ||
+           rewrite(x + c0 < y, x < y + fold(-c0), !is_const(y)) ||
            rewrite(c0 < c1 - x, x < fold(c1 - c0)) ||
 
            // Merge RHS constant additions with a constant LHS

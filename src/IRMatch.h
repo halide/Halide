@@ -96,6 +96,9 @@ struct MatcherState {
     // learned facts (can_prove, min_diff, in_range, ...) require it.
     Simplify *simplifier = nullptr;
 
+    // Set by Fold::make when constant folding a rewrite RHS overflows.
+    bool fold_overflow = false;
+
     HALIDE_ALWAYS_INLINE
     void set_binding(int i, const BaseExprNode &n) noexcept {
         bindings[i] = &n;
@@ -1026,6 +1029,18 @@ HALIDE_ALWAYS_INLINE auto div(A &&a, B &&b) -> decltype(IRMatcher::operator/(a, 
 
 template<>
 HALIDE_ALWAYS_INLINE int64_t constant_fold_bin_op<Div>(Type &t, int64_t a, int64_t b, bool &overflow) noexcept {
+    if (b == -1 && t.bits() > 0) {
+        int64_t min_val = (t.bits() == 64) ?
+                              std::numeric_limits<int64_t>::min() :
+                              -(int64_t{1} << (t.bits() - 1));
+        if (a == min_val) {
+            if (t.bits() >= 32) {
+                overflow = true;
+                return 0;
+            }
+            return min_val;
+        }
+    }
     return div_imp(a, b);
 }
 
@@ -2400,6 +2415,7 @@ struct Fold {
         bool overflow = false;
         overflow |= a.make_folded_const(c, ty, state);
         if (overflow) {
+            state.fold_overflow = true;
             return make_signed_integer_overflow(ty);
         }
 
@@ -3305,7 +3321,16 @@ struct Rewriter {
         fuzz_test_rule(before, after, true, wildcard_type, output_type, state.simplifier);
 #endif
         if (before.template match<0>(unwrap(instance), state)) {
+            if constexpr (!Before::foldable) {
+                state.fold_overflow = false;
+            }
             build_replacement(after);
+            if constexpr (!Before::foldable) {
+                if (state.fold_overflow) {
+                    result = Expr();
+                    return false;
+                }
+            }
 #if HALIDE_DEBUG_MATCHED_RULES
             debug(0) << instance << " -> " << result << " via " << before << " -> " << after << "\n";
 #endif
@@ -3375,7 +3400,16 @@ struct Rewriter {
 #endif
         if (before.template match<0>(unwrap(instance), state) &&
             evaluate_predicate(pred, state)) {
+            if constexpr (!Before::foldable) {
+                state.fold_overflow = false;
+            }
             build_replacement(after);
+            if constexpr (!Before::foldable) {
+                if (state.fold_overflow) {
+                    result = Expr();
+                    return false;
+                }
+            }
 #if HALIDE_DEBUG_MATCHED_RULES
             debug(0) << instance << " -> " << result << " via " << before << " -> " << after << " when " << pred << "\n";
 #endif

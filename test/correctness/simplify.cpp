@@ -3369,6 +3369,35 @@ int main(int argc, char **argv) {
         check(r, Broadcast::make(make_const(UInt(32), 0), 3) - Cast::make(UInt(32, 3), Ramp::make(-97, 45, 3)));
     }
 
+    // Non-constant rewrite rules must not emit signed_integer_overflow() when
+    // RHS constant folding overflows, and constant_fold_bin_op<Div> must detect
+    // INT_MIN / -1 overflow instead of wrapping.
+    {
+        Expr i32_min = make_const(Int(32), INT32_MIN);
+        Expr i32_max = make_const(Int(32), INT32_MAX);
+        Expr i64_min = make_const(Int(64), INT64_MIN);
+        Expr i64_max = make_const(Int(64), INT64_MAX);
+        Expr x64 = cast<int64_t>(x);
+
+        check_is_sio(i32_min / -1);
+        check_is_sio(i64_min / make_const(Int(64), -1));
+
+        check((x64 + make_const(Int(64), 2)) < make_const(Int(64), INT64_MIN + 1),
+              (x64 + make_const(Int(64), 2)) < make_const(Int(64), INT64_MIN + 1));
+        check(min(x64 + make_const(Int(64), -INT64_MAX), make_const(Int(64), 3)),
+              min(x64 + make_const(Int(64), -INT64_MAX), make_const(Int(64), 3)));
+        check((0 - x) * i32_min, 0 - x * i32_min);
+        check((1 - x) * i32_min, (1 - x) * i32_min);
+        check(x / i32_min - x, x / i32_min - x);
+        check((y - x) / i32_max - x, (y - x) / i32_max - x);
+        check(((x + i32_min) / -1) % 3, ((0 - x) - i32_min) % 3);
+        check((i32_min - x) / -1, x - i32_min);
+        check(Ramp::make(x, i32_min, 2) / Broadcast::make(-1, 2),
+              Ramp::make(x, i32_min, 2) / Broadcast::make(-1, 2));
+        check((x + i32_min) % -3 == 1, (x + i32_min) % -3 == 1);
+        check(x * 2 < i32_max, x * 2 < i32_max);
+    }
+
     printf("Success!\n");
 
     return 0;

@@ -178,7 +178,8 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
                This is a sufficient and necessary condition for the case when x_mod % c1 == 0.
            */
            (no_overflow_int(op->type) &&
-            (rewrite((x + c0) / c1, x / c1 + fold(a_rem / c1 - (a_rem - c0) / c1), a_mod % c1 == 0) ||
+            (rewrite((x + c0) / c1, x / c1 + fold(a_rem / c1 - (a_rem - c0) / c1),
+                     c1 != 0 && a_mod % c1 == 0 && !overflows(a_rem / c1 - (a_rem - c0) / c1)) ||
 
              /**
                 Now do the same thing for subtraction from a constant.
@@ -198,12 +199,13 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
                 c2 == a_rem / c1 + (c0 - a_rem) / c1
 
              */
-             rewrite((c0 - x) / c1, fold(a_rem / c1 + (c0 - a_rem) / c1) - x / c1, a_mod % c1 == 0) ||
+             rewrite((c0 - x) / c1, fold(a_rem / c1 + (c0 - a_rem) / c1) - x / c1,
+                     c1 != 0 && a_mod % c1 == 0 && !overflows(a_rem / c1 + (c0 - a_rem) / c1)) ||
 
              // We can also pull it out when the constant is a
              // multiple of the denominator.
-             rewrite((x + c0) / c1, x / c1 + fold(c0 / c1), c0 % c1 == 0) ||
-             rewrite((c0 - x) / c1, fold(c0 / c1) - x / c1, (c0 + 1) % c1 == 0))) ||
+             rewrite((x + c0) / c1, x / c1 + fold(c0 / c1), c1 != 0 && c0 % c1 == 0 && !overflows(c0 / c1)) ||
+             rewrite((c0 - x) / c1, fold(c0 / c1) - x / c1, c1 != 0 && (c0 + 1) % c1 == 0 && !overflows(c0 / c1)))) ||
 
            (denominator_non_zero &&
             (rewrite((x + y) / x, y / x + 1) ||
@@ -228,7 +230,8 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
 
            (op->type.is_float() && rewrite(x / c0, x * fold(1 / c0))))) ||
          (no_overflow_int(op->type) &&
-          (rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes), ramp(x / c1, fold(c0 / c1), lanes), (c0 % c1 == 0)) ||
+          (rewrite(ramp(x, c0, lanes) / broadcast(c1, lanes), ramp(x / c1, fold(c0 / c1), lanes),
+                   c1 != 0 && c0 % c1 == 0 && !overflows(c0 / c1)) ||
            // Every lane gives the same quotient when the base is a multiple of
            // the denominator and the ramp doesn't span far enough to reach the
            // next one. In the affine case the offset just has to leave room

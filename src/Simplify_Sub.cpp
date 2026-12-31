@@ -98,7 +98,7 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite((x + c0) - c1, x + fold(c0 - c1)) ||
          rewrite((x + c0) - (c1 - y), (x + y) + fold(c0 - c1)) ||
          rewrite((x + c0) - (y + c1), (x - y) + fold(c0 - c1)) ||
-         rewrite((x + c0) - y, (x - y) + c0) ||
+         rewrite((x + c0) - y, (x - y) + c0, !is_const(y)) ||
          rewrite((c0 - x) - (c1 - y), (y - x) + fold(c0 - c1)) ||
          rewrite((c0 - x) - (y + c1), fold(c0 - c1) - (x + y)) ||
          rewrite(x - (y - z), x + (z - y)) ||
@@ -431,11 +431,11 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite(x - (x - y) / c0, (x * fold(c0 - 1) + y + fold(c0 - 1)) / c0, c0 > 0) ||
            rewrite(x - (y + x) / c0, (x * fold(c0 - 1) - y + fold(c0 - 1)) / c0, c0 > 0) ||
            rewrite(x - (y - x) / c0, (x * fold(c0 + 1) - y + fold(c0 - 1)) / c0, c0 > 0) ||
-           rewrite(x / c0 - x, (x * fold(1 - c0)) / c0) ||
-           rewrite((x + y) / c0 - x, (x * fold(1 - c0) + y) / c0) ||
-           rewrite((y + x) / c0 - x, (y + x * fold(1 - c0)) / c0) ||
-           rewrite((x - y) / c0 - x, (x * fold(1 - c0) - y) / c0) ||
-           rewrite((y - x) / c0 - x, (y - x * fold(1 + c0)) / c0) ||
+           rewrite(x / c0 - x, (x * fold(1 - c0)) / c0, c0 != 0 && !overflows(1 - c0)) ||
+           rewrite((x + y) / c0 - x, (x * fold(1 - c0) + y) / c0, c0 != 0 && !overflows(1 - c0)) ||
+           rewrite((y + x) / c0 - x, (y + x * fold(1 - c0)) / c0, c0 != 0 && !overflows(1 - c0)) ||
+           rewrite((x - y) / c0 - x, (x * fold(1 - c0) - y) / c0, c0 != 0 && !overflows(1 - c0)) ||
+           rewrite((y - x) / c0 - x, (y - x * fold(1 + c0)) / c0, c0 != 0 && !overflows(1 + c0)) ||
 
            rewrite((x / c0) * c0 - x, -(x % c0), c0 > 0) ||
            rewrite(x - (x / c0) * c0, x % c0, c0 > 0) ||

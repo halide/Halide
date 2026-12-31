@@ -125,7 +125,8 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite(min(x, c0) == c1, false, c0 < c1) ||
          rewrite(min(x, c0) == c1, x == c1, c1 < c0) ||
 
-         rewrite(ramp(x, y, c0) == ramp(z, c1, c0), ramp(x, y + fold(-c1), c0) == broadcast(z, c0)) ||
+         rewrite(ramp(x, c2, c0) == ramp(z, c1, c0), ramp(x, fold(c2 - c1), c0) == broadcast(z, c0)) ||
+         rewrite(ramp(x, y, c0) == ramp(z, c1, c0), ramp(x, y + fold(-c1), c0) == broadcast(z, c0), !is_const(y)) ||
 
          rewrite(ramp(x, y, c0) == broadcast(z, c0),
                  ramp(x - z, y, c0) == broadcast(0, c0), !is_const(z)) ||
@@ -309,13 +310,13 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
 
         (no_overflow_int(a.type()) &&
          (rewrite((x + c0) % c1 == c2, x % c1 == fold((c2 - c0) % c1),
-                  0 <= c2 && c2 < max(c1, -c1)) ||
+                  c1 != 0 && 0 <= c2 && c2 < max(c1, -c1) && !overflows(c2 - c0)) ||
           rewrite(x == x % c0, x / c0 == 0, c0 != 0) ||
           rewrite(x % c0 == x, x / c0 == 0, c0 != 0) ||
           rewrite(x == (x / c0) * c0, x % c0 == 0, c0 != 0) ||
           rewrite((x / c0) * c0 == x, x % c0 == 0, c0 != 0) ||
-          rewrite(x * c0 == y * c1, x * fold(c0 / c1) == y, c0 % c1 == 0) ||
-          rewrite(x * c0 == y * c1, x == y * fold(c1 / c0), c1 % c0 == 0) ||
+          rewrite(x * c0 == y * c1, x * fold(c0 / c1) == y, c1 != 0 && c0 % c1 == 0 && !overflows(c0 / c1)) ||
+          rewrite(x * c0 == y * c1, x == y * fold(c1 / c0), c0 != 0 && c1 % c0 == 0 && !overflows(c1 / c0)) ||
 
           false)) ||
 

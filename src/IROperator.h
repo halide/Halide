@@ -303,7 +303,7 @@ inline T div_imp(T a, T b) {
         ib -= b_zero;
         ia -= a_neg;
         int64_t q = ia / ib;
-        q += a_neg & (~b_neg - b_neg);
+        q = (int64_t)((uint64_t)q + (uint64_t)(a_neg & (~b_neg - b_neg)));
         q &= ~b_zero;
         return (T)q;
     } else {
