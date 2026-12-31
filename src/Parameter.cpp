@@ -268,16 +268,6 @@ void Parameter::set_scalar(const Type &val_type, halide_scalar_value_t val) {
     contents->scalar_data = std::optional<halide_scalar_value_t>(val);
 }
 
-/** Tests if this handle is the same as another handle */
-bool Parameter::same_as(const Parameter &other) const {
-    return contents.same_as(other.contents);
-}
-
-/** Tests if this handle is non-nullptr */
-bool Parameter::defined() const {
-    return contents.defined();
-}
-
 // Helper function to remove any references in a parameter constraint to the
 // parameter itself, to avoid creating a reference count cycle and causing a
 // leak. Note that it's still possible to create a cycle by having two different

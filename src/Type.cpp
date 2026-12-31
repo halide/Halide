@@ -262,36 +262,24 @@ bool Type::can_represent(Type other) const {
     }
 }
 
-bool Type::can_represent(const Internal::ConstantInterval &in) const {
-    return in.is_bounded() && can_represent(in.min) && can_represent(in.max);
-}
-
-bool Type::can_represent(int64_t x) const {
-    if (is_int()) {
-        return x >= min_int(bits()) && x <= max_int(bits());
-    } else if (is_uint()) {
-        return x >= 0 && (uint64_t)x <= max_uint(bits());
-    } else if (is_float()) {
-        // Round-trip from int64_t to the float type and back to see if the
-        // value was preserved. Conversions to and from the 16-bit types must
-        // go via float.
-        double y;
-        if (is_bfloat() && bits() == 16) {
-            y = (float)(bfloat16_t)(float)x;
-        } else if (bits() == 16) {
-            y = (float)(float16_t)(float)x;
-        } else if (bits() == 32) {
-            y = (float)x;
-        } else if (bits() == 64) {
-            y = (double)x;
-        } else {
-            return false;
-        }
-        // Converting an out-of-range y back to int64_t is UB
-        return y >= -0x1p63 && y < 0x1p63 && (int64_t)y == x;
+bool Type::can_represent_float_i64(int64_t x) const {
+    // Round-trip from int64_t to the float type and back to see if the
+    // value was preserved. Conversions to and from the 16-bit types must
+    // go via float.
+    double y;
+    if (is_bfloat() && bits() == 16) {
+        y = (float)(bfloat16_t)(float)x;
+    } else if (bits() == 16) {
+        y = (float)(float16_t)(float)x;
+    } else if (bits() == 32) {
+        y = (float)x;
+    } else if (bits() == 64) {
+        y = (double)x;
     } else {
         return false;
     }
+    // Converting an out-of-range y back to int64_t is UB
+    return y >= -0x1p63 && y < 0x1p63 && (int64_t)y == x;
 }
 
 bool Type::can_represent(uint64_t x) const {

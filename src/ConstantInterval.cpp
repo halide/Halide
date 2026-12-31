@@ -9,88 +9,6 @@
 namespace Halide {
 namespace Internal {
 
-ConstantInterval::ConstantInterval(int64_t min, int64_t max)
-    : min(min), max(max), min_defined(true), max_defined(true) {
-    internal_assert(min <= max);
-}
-
-ConstantInterval ConstantInterval::everything() {
-    return ConstantInterval();
-}
-
-ConstantInterval ConstantInterval::single_point(int64_t x) {
-    return ConstantInterval(x, x);
-}
-
-ConstantInterval ConstantInterval::bounded_below(int64_t min) {
-    ConstantInterval result(min, min);
-    result.max_defined = false;
-    result.max = 0;
-    return result;
-}
-
-ConstantInterval ConstantInterval::bounded_above(int64_t max) {
-    ConstantInterval result(max, max);
-    result.min_defined = false;
-    result.min = 0;
-    return result;
-}
-
-bool ConstantInterval::is_everything() const {
-    return !min_defined && !max_defined;
-}
-
-bool ConstantInterval::is_single_point() const {
-    return min_defined && max_defined && min == max;
-}
-
-bool ConstantInterval::is_single_point(int64_t x) const {
-    return min_defined && max_defined && min == x && max == x;
-}
-
-bool ConstantInterval::is_bounded() const {
-    return max_defined && min_defined;
-}
-
-bool ConstantInterval::operator==(const ConstantInterval &other) const {
-    if (min_defined != other.min_defined || max_defined != other.max_defined) {
-        return false;
-    }
-    return (!min_defined || min == other.min) && (!max_defined || max == other.max);
-}
-
-void ConstantInterval::include(const ConstantInterval &i) {
-    if (max_defined && i.max_defined) {
-        max = std::max(max, i.max);
-    } else {
-        max_defined = false;
-    }
-    if (min_defined && i.min_defined) {
-        min = std::min(min, i.min);
-    } else {
-        min_defined = false;
-    }
-}
-
-void ConstantInterval::include(int64_t x) {
-    if (max_defined) {
-        max = std::max(max, x);
-    }
-    if (min_defined) {
-        min = std::min(min, x);
-    }
-}
-
-bool ConstantInterval::contains(int64_t x) const {
-    const bool too_small = min_defined && x < min;
-    const bool too_large = max_defined && x > max;
-    return !(too_small || too_large);
-}
-
-bool ConstantInterval::contains(int32_t x) const {
-    return contains((int64_t)x);
-}
-
 bool ConstantInterval::contains(uint64_t x) const {
     if (x <= (uint64_t)std::numeric_limits<int64_t>::max()) {
         // Representable as an int64_t, so just defer to that method.
@@ -101,20 +19,6 @@ bool ConstantInterval::contains(uint64_t x) const {
         // the best we can do is checking if the interval is unbounded above.
         return !max_defined;
     }
-}
-
-bool ConstantInterval::contains(const ConstantInterval &other) const {
-    // Every value in `other` must lie within this interval. Where `other` is
-    // unbounded, this must be unbounded on the same side to contain it.
-    const bool too_small = min_defined && (!other.min_defined || other.min < min);
-    const bool too_large = max_defined && (!other.max_defined || other.max > max);
-    return !(too_small || too_large);
-}
-
-ConstantInterval ConstantInterval::make_union(const ConstantInterval &a, const ConstantInterval &b) {
-    ConstantInterval result = a;
-    result.include(b);
-    return result;
 }
 
 namespace {
@@ -221,27 +125,6 @@ void ConstantInterval::operator%=(int64_t x) {
     (*this) = (*this) % x;
 }
 
-bool operator<=(const ConstantInterval &a, const ConstantInterval &b) {
-    return a.max_defined && b.min_defined && a.max <= b.min;
-}
-bool operator<(const ConstantInterval &a, const ConstantInterval &b) {
-    return a.max_defined && b.min_defined && a.max < b.min;
-}
-
-bool operator<=(const ConstantInterval &a, int64_t b) {
-    return a.max_defined && a.max <= b;
-}
-bool operator<(const ConstantInterval &a, int64_t b) {
-    return a.max_defined && a.max < b;
-}
-
-bool operator<=(int64_t a, const ConstantInterval &b) {
-    return b.min_defined && a <= b.min;
-}
-bool operator<(int64_t a, const ConstantInterval &b) {
-    return b.min_defined && a < b.min;
-}
-
 void ConstantInterval::cast_to(const Type &t) {
     if (!t.can_represent(*this)) {
         // We have potential overflow or underflow, return the entire bounds of
@@ -282,29 +165,6 @@ ConstantInterval ConstantInterval::operator-() const {
 
 ConstantInterval ConstantInterval::bounds_of_type(Type t) {
     return cast(t, ConstantInterval::everything());
-}
-
-ConstantInterval operator+(const ConstantInterval &a, const ConstantInterval &b) {
-    ConstantInterval result;
-    result.min_defined = a.min_defined &&
-                         b.min_defined &&
-                         add_with_overflow(64, a.min, b.min, &result.min);
-
-    result.max_defined = a.max_defined &&
-                         b.max_defined &&
-                         add_with_overflow(64, a.max, b.max, &result.max);
-    return result;
-}
-
-ConstantInterval operator-(const ConstantInterval &a, const ConstantInterval &b) {
-    ConstantInterval result;
-    result.min_defined = a.min_defined &&
-                         b.max_defined &&
-                         sub_with_overflow(64, a.min, b.max, &result.min);
-    result.max_defined = a.max_defined &&
-                         b.min_defined &&
-                         sub_with_overflow(64, a.max, b.min, &result.max);
-    return result;
 }
 
 ConstantInterval operator/(const ConstantInterval &a, const ConstantInterval &b) {
@@ -537,14 +397,6 @@ ConstantInterval operator%(const ConstantInterval &a, const ConstantInterval &b)
     return result;
 }
 
-ConstantInterval operator+(const ConstantInterval &a, int64_t b) {
-    return a + ConstantInterval::single_point(b);
-}
-
-ConstantInterval operator-(const ConstantInterval &a, int64_t b) {
-    return a - ConstantInterval::single_point(b);
-}
-
 ConstantInterval operator/(const ConstantInterval &a, int64_t b) {
     return a / ConstantInterval::single_point(b);
 }
@@ -557,23 +409,6 @@ ConstantInterval operator%(const ConstantInterval &a, int64_t b) {
     return a % ConstantInterval::single_point(b);
 }
 
-ConstantInterval min(const ConstantInterval &a, const ConstantInterval &b) {
-    ConstantInterval result;
-    result.max_defined = a.max_defined || b.max_defined;
-    result.min_defined = a.min_defined && b.min_defined;
-    if (a.max_defined && b.max_defined) {
-        result.max = std::min(a.max, b.max);
-    } else if (a.max_defined) {
-        result.max = a.max;
-    } else if (b.max_defined) {
-        result.max = b.max;
-    }
-    if (a.min_defined && b.min_defined) {
-        result.min = std::min(a.min, b.min);
-    }
-    return result;
-}
-
 ConstantInterval min(const ConstantInterval &a, int64_t b) {
     ConstantInterval result = a;
     if (result.max_defined) {
@@ -584,23 +419,6 @@ ConstantInterval min(const ConstantInterval &a, int64_t b) {
     }
     if (result.min_defined) {
         result.min = std::min(a.min, b);
-    }
-    return result;
-}
-
-ConstantInterval max(const ConstantInterval &a, const ConstantInterval &b) {
-    ConstantInterval result;
-    result.min_defined = a.min_defined || b.min_defined;
-    result.max_defined = a.max_defined && b.max_defined;
-    if (a.min_defined && b.min_defined) {
-        result.min = std::max(a.min, b.min);
-    } else if (a.min_defined) {
-        result.min = a.min;
-    } else if (b.min_defined) {
-        result.min = b.min;
-    }
-    if (a.max_defined && b.max_defined) {
-        result.max = std::max(a.max, b.max);
     }
     return result;
 }
