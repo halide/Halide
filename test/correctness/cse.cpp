@@ -174,6 +174,34 @@ int main(int argc, char **argv) {
         check(e, correct);
     }
 
+    {
+        // Shared non-extractable wrapper (Add(..., 1)) around an extractable
+        // subexpression (min(x, 20)): CSE must still extract min(x, 20).
+        Expr m = min(x, 20);
+        Expr wrapped = m + 1;
+        e = max(wrapped, wrapped + 2);
+        correct = Let::make("t0", min(x, 20), max(t[0] + 1, (t[0] + 1) + 2));
+        check(e, correct);
+    }
+
+    {
+        // Deep cascade of shared non-extractable wrappers around extractable
+        // min/max nodes must extract lets at every level instead of expanding
+        // exponentially.
+        Expr cur = min(x, 20);
+        for (int i = 0; i < 30; i++) {
+            Expr wrapped = cur + 1;
+            cur = max(wrapped, wrapped + 2);
+        }
+        Expr result_cascade = common_subexpression_elimination(cur);
+        int let_count = 0;
+        for (const Let *l = result_cascade.as<Let>(); l; l = l->body.as<Let>()) {
+            let_count++;
+        }
+        internal_assert(let_count == 30)
+            << "Expected 30 extracted lets in shared-wrapper cascade, got " << let_count << "\n";
+    }
+
     printf("Success!\n");
     return 0;
 }
