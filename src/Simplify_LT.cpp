@@ -291,10 +291,10 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(x < select(y, z, x + c0), y && (x < z), c0 <= 0) ||
            rewrite(x < select(y, z, x + c0), !y || (x < z), c0 > 0) ||
 
-           rewrite(x < select(y, x + c0, z) + c1, !y && (x < z + c1), c0 + c1 <= 0) ||
-           rewrite(x < select(y, x + c0, z) + c1, y || (x < z + c1), c0 + c1 > 0) ||
-           rewrite(x < select(y, z, x + c0) + c1, y && (x < z + c1), c0 + c1 <= 0) ||
-           rewrite(x < select(y, z, x + c0) + c1, !y || (x < z + c1), c0 + c1 > 0) ||
+           rewrite(x < select(y, x + c0, z) + c1, !y && (x < z + c1), c0 + c1 <= 0 && !const_add_overflows(z, c1)) ||
+           rewrite(x < select(y, x + c0, z) + c1, y || (x < z + c1), c0 + c1 > 0 && !const_add_overflows(z, c1)) ||
+           rewrite(x < select(y, z, x + c0) + c1, y && (x < z + c1), c0 + c1 <= 0 && !const_add_overflows(z, c1)) ||
+           rewrite(x < select(y, z, x + c0) + c1, !y || (x < z + c1), c0 + c1 > 0 && !const_add_overflows(z, c1)) ||
 
            rewrite(select(y, x + c0, z) < x, !y && (z < x), c0 >= 0) ||
            rewrite(select(y, x + c0, z) < x, y || (z < x), c0 < 0) ||
