@@ -249,12 +249,15 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
         }
 
         ei.saw_non_finite = false;
+        ei.saw_unreachable = false;
         ExprInterpreter::EvalValue eval_test = ei.eval(test);
         const bool test_non_finite = ei.saw_non_finite;
+        const bool test_unreachable = ei.saw_unreachable;
         ei.saw_non_finite = false;
+        ei.saw_unreachable = false;
         ExprInterpreter::EvalValue eval_simplified = ei.eval(simplified);
         const bool simplified_non_finite = ei.saw_non_finite;
-        if (eval_test.did_overflow || test_non_finite) {
+        if (eval_test.did_overflow || test_non_finite || test_unreachable) {
             continue;
         }
         if (eval_simplified.did_overflow) {

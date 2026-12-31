@@ -791,6 +791,9 @@ void ExprInterpreter::visit(const Call *op) {
         op->is_intrinsic(Call::unreachable)) {
         result = EvalValue(op->type);
         result.did_overflow = true;
+        if (op->is_intrinsic(Call::unreachable)) {
+            saw_unreachable = true;
+        }
         return;
     }
     if (op->is_intrinsic(Call::if_then_else) && op->args.size() >= 2 && op->args[0].type().is_scalar()) {
@@ -985,6 +988,7 @@ void ExprInterpreter::visit(const Call *op) {
                 args[0].lanes[j], args[1].lanes[j], args[2].lanes[j]);
             if (violated) {
                 result.did_overflow = true;
+                saw_unreachable = true;
                 break;
             }
         }

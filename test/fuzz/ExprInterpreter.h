@@ -33,6 +33,7 @@ public:
     std::map<std::string, EvalValue> var_env;
     EvalValue result;
     bool saw_non_finite{false};
+    bool saw_unreachable{false};
 
     EvalValue eval(const Expr &e);
 
