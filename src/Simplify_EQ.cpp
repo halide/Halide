@@ -204,8 +204,6 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
           rewrite(x == x * y, (x == 0) || (y == 1)) ||
           rewrite(y * x == x, (x == 0) || (y == 1)) ||
           rewrite(x == y * x, (x == 0) || (y == 1)) ||
-          rewrite(x * c0 == c1, x == fold(c1 / c0), c1 % c0 == 0) ||
-          rewrite(x * c0 == c1, false, c1 % c0 != 0) ||
 
           rewrite(x == min(x - y, 0), max(x, y) == 0) ||
           rewrite(x == max(x - y, 0), min(x, y) == 0) ||
@@ -309,7 +307,9 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
           false)) ||
 
         (no_overflow_int(a.type()) &&
-         (rewrite((x + c0) % c1 == c2, x % c1 == fold((c2 - c0) % c1),
+         (rewrite(x * c0 == c1, x == fold(c1 / c0), c0 != 0 && c1 % c0 == 0 && !overflows(c1 / c0)) ||
+          rewrite(x * c0 == c1, false, c0 != 0 && c1 % c0 != 0) ||
+          rewrite((x + c0) % c1 == c2, x % c1 == fold((c2 - c0) % c1),
                   c1 != 0 && 0 <= c2 && c2 < max(c1, -c1) && !overflows(c2 - c0)) ||
           rewrite(x == x % c0, x / c0 == 0, c0 != 0) ||
           rewrite(x % c0 == x, x / c0 == 0, c0 != 0) ||

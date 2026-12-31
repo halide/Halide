@@ -3524,6 +3524,38 @@ int main(int argc, char **argv) {
         check(substitute("x", -1, substitute("y", 2147483647, s5)), IntImm::make(Int(32), -2147483648));
     }
 
+    // Integer-division rewrite rules must not fire on floats or wrapping ints.
+    {
+        Expr xf32 = Variable::make(Float(32), "xf32");
+        Expr xf64 = Variable::make(Float(64), "xf64");
+        Expr yf64 = Variable::make(Float(64), "yf64");
+        Expr xi8 = Variable::make(Int(8), "xi8");
+        Expr yi8 = Variable::make(Int(8), "yi8");
+
+        // Sub: x - x % c0 must not rewrite to (x / c0) * c0 on floats.
+        check(xf32 - xf32 % 2.0f, xf32 - xf32 % 2.0f);
+        check(x - x % 2, (x / 2) * 2);
+
+        // EQ: x * c0 == c1 divisibility rule must not fire on floats.
+        Expr eq_f64 = simplify(xf64 * Expr(3.0) == Expr(10.5));
+        check(substitute("xf64", Expr(3.5), eq_f64), const_true());
+        check(x * 3 == 10, const_false());
+        check(x * 3 == 12, x == 4);
+
+        // Select: select(0 < x, (x * c0 + -1) / x, y) must only fire on
+        // no-overflow integers.
+        Expr sel_f64 = simplify(select(Expr(0.0) < xf64, ((xf64 * Expr(8.0)) + Expr(-1.0)) / xf64, yf64));
+        check(substitute("xf64", Expr(2.0), substitute("yf64", Expr(0.0), sel_f64)), Expr(7.5));
+
+        Expr sel_i8 = simplify(select(IntImm::make(Int(8), 0) < xi8,
+                                      ((xi8 * IntImm::make(Int(8), 2)) + IntImm::make(Int(8), -1)) / xi8,
+                                      yi8));
+        check(substitute("xi8", IntImm::make(Int(8), 100), substitute("yi8", IntImm::make(Int(8), 0), sel_i8)),
+              IntImm::make(Int(8), -1));
+
+        check(select(0 < x, ((x * 8) + -1) / x, y), select(0 < x, 7, y));
+    }
+
     printf("Success!\n");
 
     return 0;

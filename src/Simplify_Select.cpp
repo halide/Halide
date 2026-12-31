@@ -186,7 +186,8 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          (no_overflow(op->type) &&
           rewrite(select(0 < x, min(x * c0, c1), x * c0), min(x * c0, c1), c1 >= 0 && c0 >= 0)) ||
          rewrite(select(x < c0, 0, min(x, c0) + c1), 0, c0 == -c1) ||
-         rewrite(select(0 < x, ((x * c0) + c1) / x, y), select(0 < x, c0 - 1, y), c1 == -1) ||
+         (no_overflow_int(op->type) &&
+          rewrite(select(0 < x, ((x * c0) + c1) / x, y), select(0 < x, fold(c0 - 1), y), c1 == -1 && !overflows(c0 - 1))) ||
 
          rewrite(select(x, select(y, z, min(w, z)), min(u, z)), min(select(x, select(y, z, w), u), z)) ||
          rewrite(select(x, select(y, min(w, z), z), min(u, z)), min(select(x, select(y, w, z), u), z)) ||

@@ -196,8 +196,9 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite(0 - ((x - y) + z), y - (x + z)) ||
          rewrite(((x - y) - z) - x, 0 - (y + z)) ||
 
-         rewrite(x - x % c0, (x / c0) * c0) ||
-         rewrite(x - ((x + c0) / c1) * c1, (x + c0) % c1 - c0, c1 > 0) ||
+         (op->type.is_int_or_uint() &&
+          (rewrite(x - x % c0, (x / c0) * c0, c0 != 0) ||
+           rewrite(x - ((x + c0) / c1) * c1, (x + c0) % c1 - c0, c1 > 0))) ||
 
          // Hoist shuffles. The Shuffle visitor wants to sink
          // extract_elements to the leaves, and those count as degenerate
