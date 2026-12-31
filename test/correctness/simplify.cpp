@@ -3418,6 +3418,18 @@ int main(int argc, char **argv) {
         internal_assert(equal(s, const_false())) << "Expected false, got: " << s;
     }
 
+    // (INT_MAX - x) < z and z < (INT_MIN - x) must not fold to false via
+    // ty.max() < z + x or z + x < ty.min().
+    {
+        Expr i32_min = make_const(Int(32), INT32_MIN);
+        Expr i32_max = make_const(Int(32), INT32_MAX);
+        check((i32_max - x) >= i32_max, x <= 0);
+        check((i32_max - x) < i32_max, 0 < x);
+        check((i32_max - x) < y, (i32_max - x) < y);
+        check(y < (i32_min - x), y < (i32_min - x));
+        check(i32_min < (i32_min - x), x < 0);
+    }
+
     printf("Success!\n");
 
     return 0;

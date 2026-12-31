@@ -14,6 +14,12 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
 
     const int lanes = op->type.lanes();
     Type ty = a.type();
+    const int64_t ty_int_max = (ty.is_int() && ty.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::max() :
+                                   std::numeric_limits<int32_t>::max();
+    const int64_t ty_int_min = (ty.is_int() && ty.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::min() :
+                                   std::numeric_limits<int32_t>::min();
 
     if (truths.count(op)) {
         return const_true(lanes, info);
@@ -84,13 +90,16 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(x + c0 < c1, x < fold(c1 - c0)) ||
            rewrite(x + c0 < y, x < y + fold(-c0), !const_sub_overflows(y, c0)) ||
            rewrite(c0 < c1 - x, x < fold(c1 - c0)) ||
+           rewrite(c1 - x < c0, fold(c1 - c0) < x) ||
 
            // Merge RHS constant additions with a constant LHS
            rewrite(c0 < x + c1, fold(c0 - c1) < x) ||
 
-           // Normalize subtractions to additions to cut down on cases to consider
-           rewrite(x - y < z, x < z + y, !const_add_overflows(z, y)) ||
-           rewrite(z < x - y, z + y < x, !const_add_overflows(z, y)) ||
+           // Normalize subtractions to additions to cut down on cases to consider.
+           // Avoid creating ty.max() < z + y or z + y < ty.min(), which would
+           // fold to false even when the subtraction was in-bounds.
+           rewrite(x - y < z, x < z + y, (!ty.is_int() || !is_const(x, ty_int_max)) && !const_add_overflows(z, y)) ||
+           rewrite(z < x - y, z + y < x, (!ty.is_int() || !is_const(x, ty_int_min)) && !const_add_overflows(z, y)) ||
 
            rewrite((x - y) + z < w, x + z < y + w) ||
            rewrite(z + (x - y) < w, x + z < y + w) ||
