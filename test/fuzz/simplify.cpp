@@ -48,7 +48,7 @@ struct VarDomain {
             static constexpr int32_t edge_candidates[] = {
                 std::numeric_limits<int32_t>::min(),
                 std::numeric_limits<int32_t>::min() + 1,
-                -128, -1, 0, 1, 127,
+                -128, -100, -10, -1, 0, 1, 10, 100, 127, 255,
                 std::numeric_limits<int32_t>::max() - 1,
                 std::numeric_limits<int32_t>::max()};
             int32_t c = fuzz.PickValueInArray(edge_candidates);
@@ -168,10 +168,14 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
         }
     }
 
+    if (!proved_true && equal(test, simplified)) {
+        return true;
+    }
+
     for (int i = 0; i < samples; ++i) {
         ExprInterpreter ei;
-        const bool use_boundary = (i == 0);
-        const bool use_small = (i > 0 && i + 1 < samples);
+        const bool use_boundary = (i < 2);
+        const bool use_small = (i >= 2 && i * 2 < samples);
         for (size_t v = 0; v < reg.fuzz_vars.size(); v++) {
             ExprInterpreter::EvalValue val(Int(32));
             if (ctx.scoped) {
@@ -180,14 +184,14 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
                 static constexpr int32_t edges[] = {
                     std::numeric_limits<int32_t>::min(),
                     std::numeric_limits<int32_t>::min() + 1,
-                    -128, -1, 0, 1, 127,
+                    -32768, -128, -100, -10, -1, 0, 1, 10, 100, 127, 255, 32767, 65535,
                     std::numeric_limits<int32_t>::max() - 1,
                     std::numeric_limits<int32_t>::max()};
                 val.lanes[0] = static_cast<int64_t>(reg.fuzz.PickValueInArray(edges));
             } else {
                 val.lanes[0] = static_cast<int64_t>(
                     use_small ?
-                        reg.fuzz.ConsumeIntegralInRange<int32_t>(-128, 127) :
+                        reg.fuzz.ConsumeIntegralInRange<int32_t>(-256, 255) :
                         reg.fuzz.ConsumeIntegral<int32_t>());
             }
             ei.var_env[reg.fuzz_vars[v].name()] = std::move(val);
@@ -338,7 +342,7 @@ SimplifyContext build_context(RandomExpressionGenerator &reg) {
     }
 
     // Occasionally add a simple, already-simplified relational assumption.
-    if (reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0) {
+    if (reg.fuzz_vars.size() >= 2 && reg.fuzz.ConsumeIntegralInRange<int>(0, 2) == 0) {
         Expr v0 = Variable::make(Int(32), reg.fuzz_vars[0].name());
         Expr v1 = Variable::make(Int(32), reg.fuzz_vars[1].name());
         Expr raw;
@@ -369,32 +373,48 @@ SimplifyContext build_context(RandomExpressionGenerator &reg) {
 
 FUZZ_TEST(simplify, FuzzingContext &fuzz) {
     constexpr int depth = 6;
-    constexpr int samples = 4;
+    constexpr int samples = 8;
     constexpr int samples_during_minimization = 50;
 
     RandomExpressionGenerator reg{fuzz};
     // FIXME: UInt64 fails in Simplify.
     reg.fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), Int(8), Int(16), Int(32), Int(64)};
-    reg.gen_shuffles = true;
-    reg.gen_let = true;
     reg.gen_dag_reuse = true;
-    reg.gen_intrinsics = true;
-    reg.gen_control_intrinsics = true;
 
+    const bool scalar_dag_mode = fuzz.ConsumeBool();
     SimplifyContext ctx = build_context(reg);
 
-    int width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
-    Expr test = reg.random_expr(reg.random_type(width), depth);
-    debug(1) << "Testing " << test << "\n";
+    std::vector<Expr> candidates;
+    int eval_samples = samples;
+    if (scalar_dag_mode) {
+        // Test several small scalar algebraic DAGs per iteration (very cheap
+        // compared to deep vector trees, giving high coverage of multi-term
+        // algebraic rewrite rules).
+        for (int k = 0; k < 8; k++) {
+            reg.random_algebraic_dag(reg.random_scalar_type(), candidates);
+        }
+        eval_samples = 16;
+    } else {
+        reg.gen_shuffles = true;
+        reg.gen_let = true;
+        reg.gen_intrinsics = true;
+        reg.gen_control_intrinsics = true;
+        int width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
+        candidates.push_back(reg.random_expr(reg.random_type(width), depth));
+    }
 
-    if (!test_expression(reg, test, ctx, samples, true)) {
-        std::cerr << "Minimizing failing expression...\n";
-        Expr minimal = minimize_failing_expr(test, [&](const Expr &candidate) {
-            return !test_expression(reg, candidate, ctx, samples_during_minimization, false);
-        });
-        test_expression(reg, minimal, ctx, samples_during_minimization, true);
-        print_expr_repro(std::cerr, minimal);
-        return 1;
+    for (const Expr &test : candidates) {
+        debug(1) << "Testing " << test << "\n";
+
+        if (!test_expression(reg, test, ctx, eval_samples, true)) {
+            std::cerr << "Minimizing failing expression...\n";
+            Expr minimal = minimize_failing_expr(test, [&](const Expr &candidate) {
+                return !test_expression(reg, candidate, ctx, samples_during_minimization, false);
+            });
+            test_expression(reg, minimal, ctx, samples_during_minimization, true);
+            print_expr_repro(std::cerr, minimal);
+            return 1;
+        }
     }
 
     return 0;
