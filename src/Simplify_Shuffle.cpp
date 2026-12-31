@@ -282,7 +282,8 @@ Expr Simplify::visit(const Shuffle *op, ExprInfo *info) {
                 bool can_collapse = base.type().bits() == n * op->type.bits();
                 for (int i = 1; can_collapse && i < n; i++) {
                     const Call *c = new_vectors[i].as<Call>();
-                    if (!(c->is_intrinsic(Call::extract_bits) &&
+                    if (!c ||
+                        !(c->is_intrinsic(Call::extract_bits) &&
                           is_const(c->args[1], i * op->type.bits()) &&
                           equal(base, c->args[0]))) {
                         can_collapse = false;

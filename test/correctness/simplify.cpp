@@ -3317,6 +3317,15 @@ int main(int argc, char **argv) {
         check(Cast::make(Int(32), vr_wrap), 144);
     }
 
+    // Interleaving extract_bits with a non-Call vector must not crash.
+    {
+        Expr e = Shuffle::make_interleave({
+            extract_bits(UInt(8, 2), Broadcast::make(cast<uint16_t>(x), 2), 0),
+            Broadcast::make(cast<uint8_t>(y), 2),
+        });
+        check(e, e);
+    }
+
     printf("Success!\n");
 
     return 0;
