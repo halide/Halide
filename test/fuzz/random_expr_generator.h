@@ -136,7 +136,7 @@ public:
             // For no-overflow signed types, bias toward small signed values
             // (including negatives and 0/±1) that rarely trigger spurious
             // overflow, while still sampling type-min/max boundaries.
-            if (interesting_constants && fuzz.ConsumeIntegralInRange<int>(0, 3) == 0) {
+            if (interesting_constants && fuzz.ConsumeBool()) {
                 const int64_t lo = (t.bits() == 64) ?
                                        std::numeric_limits<int64_t>::min() :
                                        -(int64_t{1} << (t.bits() - 1));
@@ -304,25 +304,23 @@ public:
         std::vector<Expr> pool;
         pool.reserve(16);
 
+        // Pick a generation profile (grammar slice) so each DAG explores a
+        // focused operator subset densely instead of diluting every step across
+        // all 8 operators at once:
+        //   0: linear + min/max algebra
+        //   1: affine + div/mod algebra
+        //   2: conditional select over arithmetic terms
+        //   3: unrestricted mix of all 8 operators
+        const int profile = fuzz.ConsumeIntegralInRange<int>(0, 3);
+
         const size_t max_vars = std::min<size_t>(fuzz_vars.size(), 4);
-        // Bias toward 1-2 variables (so single/two-variable identities hit densely)
-        // while still exercising 3-4 variable patterns.
         size_t n_vars = 1;
-        switch (fuzz.ConsumeIntegralInRange<int>(0, 5)) {
-        case 0:
-        case 1:
-            n_vars = 1;
-            break;
-        case 2:
-        case 3:
-            n_vars = std::min<size_t>(2, max_vars);
-            break;
-        case 4:
-            n_vars = std::min<size_t>(3, max_vars);
-            break;
-        default:
-            n_vars = max_vars;
-            break;
+        if (profile == 0) {
+            n_vars = fuzz.ConsumeIntegralInRange<size_t>(std::min<size_t>(2, max_vars), max_vars);
+        } else if (profile == 1 || profile == 2) {
+            n_vars = fuzz.ConsumeIntegralInRange<size_t>(1, std::min<size_t>(2, max_vars));
+        } else {
+            n_vars = fuzz.ConsumeIntegralInRange<size_t>(1, max_vars);
         }
         for (size_t i = 0; i < n_vars; i++) {
             const Param<int> &v = fuzz_vars[i];
@@ -335,26 +333,93 @@ public:
             }
         }
 
-        if (fuzz.ConsumeBool()) {
+        if (profile != 1 && fuzz.ConsumeBool()) {
             pool.push_back(make_zero(val_t));
         }
-        const int n_consts = fuzz.ConsumeIntegralInRange<int>(1, 2);
+        const int n_consts = (profile == 0) ? 1 : fuzz.ConsumeIntegralInRange<int>(2, 3);
+        const size_t consts_start = pool.size();
         for (int i = 0; i < n_consts; i++) {
             pool.push_back(random_scalar_const(val_t, val_overflow_undef));
+        }
+        const size_t consts_end = pool.size();
+
+        // Seed 1..2 affine/linear/quotient atoms from the pool's variables and
+        // constants, often sharing the primary constant c0 across atoms.
+        const int n_atoms = fuzz.ConsumeIntegralInRange<int>(1, 2);
+        const Expr primary_const = pool[consts_start];
+        const size_t atoms_start = pool.size();
+        for (int i = 0; i < n_atoms; i++) {
+            Expr v1 = pool[fuzz.ConsumeIntegralInRange<size_t>(0, n_vars - 1)];
+            Expr v2 = pool[fuzz.ConsumeIntegralInRange<size_t>(0, n_vars - 1)];
+            Expr c = fuzz.ConsumeBool() ?
+                         primary_const :
+                         pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
+            Expr atom;
+            int atom_kind = (profile == 0) ? fuzz.PickValueInArray({0, 3, 4, 5}) :
+                            (profile == 1) ? fuzz.PickValueInArray({0, 1, 2, 4}) :
+                                             fuzz.ConsumeIntegralInRange<int>(0, 5);
+            switch (atom_kind) {
+            case 0:
+                atom = Mul::make(v1, c);
+                break;
+            case 1:
+                atom = Div::make(v1, c);
+                break;
+            case 2:
+                atom = Mod::make(v1, c);
+                break;
+            case 3:
+                atom = Sub::make(v1, v2);
+                break;
+            case 4:
+                atom = Add::make(Mul::make(v1, c), v2);
+                break;
+            default:
+                atom = Mul::make(Sub::make(v1, v2), c);
+                break;
+            }
+            pool.push_back(std::move(atom));
         }
 
         auto pick_operand = [&]() -> Expr {
             return pool[fuzz.ConsumeIntegralInRange<size_t>(0, pool.size() - 1)];
         };
+        auto pick_var = [&]() -> Expr {
+            return pool[fuzz.ConsumeIntegralInRange<size_t>(0, n_vars - 1)];
+        };
+        auto pick_const_or_var = [&]() -> Expr {
+            if (fuzz.ConsumeBool()) {
+                return pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
+            }
+            return pick_var();
+        };
 
         static make_bin_op_fn cmps[] = {
             EQ::make, NE::make, LT::make, LE::make, GT::make, GE::make};
 
-        const int steps = fuzz.ConsumeIntegralInRange<int>(2, 5);
+        const int steps = (profile == 2) ? fuzz.ConsumeIntegralInRange<int>(2, 3) :
+                                           fuzz.ConsumeIntegralInRange<int>(2, 4);
         for (int s = 0; s < steps; s++) {
+            int op_kind;
+            if (profile == 0) {
+                op_kind = fuzz.PickValueInArray({0, 1, 5, 6});  // Add, Sub, Min, Max
+            } else if (profile == 1) {
+                op_kind = fuzz.PickValueInArray({0, 1, 2, 3, 4, 5, 6});  // Arith + Div/Mod
+            } else if (profile == 2) {
+                // Build 1-2 arithmetic terms, then wrap in Select on the final step.
+                op_kind = (s + 1 == steps) ? 7 : fuzz.PickValueInArray({0, 1, 2, 3, 5, 6});
+            } else {
+                op_kind = fuzz.ConsumeIntegralInRange<int>(0, 7);
+            }
+
             Expr a, b;
-            if (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) {
-                // Keep the DAG connected by feeding the latest value into most steps.
+            if (op_kind == 2 || op_kind == 3 || op_kind == 4) {
+                a = (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) ? pool.back() :
+                    (atoms_start < pool.size() && fuzz.ConsumeBool()) ?
+                                                                             pool[fuzz.ConsumeIntegralInRange<size_t>(atoms_start, pool.size() - 1)] :
+                                                                             pick_operand();
+                b = fuzz.ConsumeIntegralInRange<int>(0, 3) != 0 ? pick_const_or_var() : pick_operand();
+            } else if (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) {
                 if (fuzz.ConsumeBool()) {
                     a = pool.back();
                     b = pick_operand();
@@ -363,11 +428,13 @@ public:
                     b = pool.back();
                 }
             } else {
-                a = pick_operand();
+                a = (atoms_start < pool.size() && fuzz.ConsumeBool()) ?
+                        pool[fuzz.ConsumeIntegralInRange<size_t>(atoms_start, pool.size() - 1)] :
+                        pick_operand();
                 b = pick_operand();
             }
             Expr next;
-            switch (fuzz.ConsumeIntegralInRange<int>(0, 7)) {
+            switch (op_kind) {
             case 0:
                 next = Add::make(a, b);
                 break;
@@ -390,8 +457,11 @@ public:
                 next = Max::make(a, b);
                 break;
             default: {
-                Expr c1 = pick_operand();
-                Expr c2 = fuzz.ConsumeBool() ? make_zero(val_t) : pick_operand();
+                Expr c1 = fuzz.ConsumeIntegralInRange<int>(0, 3) != 0 ? pick_var() : pick_operand();
+                Expr c2 = fuzz.ConsumeBool() ? make_zero(val_t) : pick_const_or_var();
+                if (fuzz.ConsumeBool()) {
+                    std::swap(c1, c2);
+                }
                 Expr cond = fuzz.PickValueInArray(cmps)(c1, c2);
                 next = Select::make(cond, a, b);
                 break;
