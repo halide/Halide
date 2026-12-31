@@ -178,8 +178,9 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite(((x + y) - z) - x, y - z) ||
          rewrite(((x + y) - z) - y, x - z) ||
 
-         rewrite(x - min(x - y, 0), max(x, y)) ||
-         rewrite(x - max(x - y, 0), min(x, y)) ||
+         (no_overflow(op->type) &&
+          (rewrite(x - min(x - y, 0), max(x, y)) ||
+           rewrite(x - max(x - y, 0), min(x, y)))) ||
          rewrite((x + y) - min(x, y), max(y, x)) ||
          rewrite((x + y) - min(y, x), max(y, x)) ||
          rewrite((x + y) - max(x, y), min(y, x)) ||

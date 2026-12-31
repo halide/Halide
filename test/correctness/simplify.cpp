@@ -3439,6 +3439,45 @@ int main(int argc, char **argv) {
         check(e2, e2);
     }
 
+    // Algebraic rules that are unsound on wrapping integer types must not fire
+    // on Int(8)/Int(16)/UInt(8)/UInt(16)/UInt(32).
+    {
+        Expr x8 = cast<int8_t>(x), y8 = cast<int8_t>(y);
+        Expr z = Var("z"), w = Var("w");
+        Expr z8 = cast<int8_t>(z), w8 = cast<int8_t>(w);
+        Expr u8 = cast<uint8_t>(x);
+
+        // Simplify_Add: max(x, y * c0 + z) + (u - y) * c0
+        Expr x8_mul = x8 * make_const(Int(8), 3);
+        Expr add_wrap = max(x8_mul, y8 * make_const(Int(8), 127) + z8) + (w8 - y8) * make_const(Int(8), 127);
+        check(add_wrap, add_wrap);
+        check(max(x * 3, y * 127 + z) + (w - y) * 127, max(x * 3 - y * 127, z) + w * 127);
+
+        // Simplify_Sub: x - min(x - y, 0) and x - max(x - y, 0)
+        check(x8 - min(x8 - y8, make_const(Int(8), 0)), x8 - min(x8 - y8, make_const(Int(8), 0)));
+        check(x8 - max(x8 - y8, make_const(Int(8), 0)), x8 - max(x8 - y8, make_const(Int(8), 0)));
+        check(x - min(x - y, 0), max(x, y));
+        check(x - max(x - y, 0), min(x, y));
+
+        // Simplify_Min / Simplify_Max: min/max((x / c0) * c0, x)
+        Expr stair8 = (x8 / make_const(Int(8), 3)) * make_const(Int(8), 3);
+        check(min(stair8, x8), min(stair8, x8));
+        check(max(stair8, x8), max(stair8, x8));
+        // Still valid on Int(32) and unsigned integers (which cannot underflow).
+        check(min((x / 3) * 3, x), (x / 3) * 3);
+        check(max((x / 3) * 3, x), x);
+        check(min((u8 / make_const(UInt(8), 3)) * make_const(UInt(8), 3), u8),
+              (u8 / make_const(UInt(8), 3)) * make_const(UInt(8), 3));
+        check(max((u8 / make_const(UInt(8), 3)) * make_const(UInt(8), 3), u8), u8);
+
+        // Simplify_Select: select(0 < x, min(x * c0, c1), x * c0)
+        Expr sel_wrap = select(make_const(Int(8), 0) < x8,
+                               min(x8 * make_const(Int(8), 2), make_const(Int(8), 10)),
+                               x8 * make_const(Int(8), 2));
+        check(sel_wrap, sel_wrap);
+        check(select(0 < x, min(x * 2, 11), x * 2), min(x * 2, 11));
+    }
+
     printf("Success!\n");
 
     return 0;

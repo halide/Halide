@@ -136,7 +136,8 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite(x + (y + c0), (x + y) + c0) ||
          rewrite((c0 - x) + c1, fold(c0 + c1) - x) ||
          rewrite((c0 - x) + y, (y - x) + c0, !const_add_overflows(c0, y)) ||
-         rewrite(max(x, y * c0 + z) + (u - y) * c0, max(x - y * c0, z) + u * c0) ||
+         (no_overflow(op->type) &&
+          rewrite(max(x, y * c0 + z) + (u - y) * c0, max(x - y * c0, z) + u * c0)) ||
 
          // Collect a repeated term across a nested sum.
          rewrite((x + y) + y, x + y * 2, !const_mul_overflows(y, 2)) ||

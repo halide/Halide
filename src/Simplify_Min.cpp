@@ -90,8 +90,9 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
         (rewrite(min(x, x), a) ||
          rewrite(min(x, c0), b, is_min_value(c0)) ||
          rewrite(min(x, c0), a, is_max_value(c0)) ||
-         rewrite(min((x / c0) * c0, x), a, c0 > 0) ||
-         rewrite(min(x, (x / c0) * c0), b, c0 > 0) ||
+         ((no_overflow_int(op->type) || op->type.is_uint()) &&
+          (rewrite(min((x / c0) * c0, x), a, c0 > 0) ||
+           rewrite(min(x, (x / c0) * c0), b, c0 > 0))) ||
          rewrite(min(min(x, y), x), a) ||
          rewrite(min(min(x, y), y), a) ||
          rewrite(min(min(min(x, y), z), x), a) ||

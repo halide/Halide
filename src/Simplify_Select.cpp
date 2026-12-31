@@ -183,7 +183,8 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          rewrite(select(x, max(w, y), max(z, w)), max(w, select(x, y, z))) ||
          rewrite(select(x, max(w, y), max(w, z)), max(w, select(x, y, z))) ||
 
-         rewrite(select(0 < x, min(x * c0, c1), x * c0), min(x * c0, c1), c1 >= 0 && c0 >= 0) ||
+         (no_overflow(op->type) &&
+          rewrite(select(0 < x, min(x * c0, c1), x * c0), min(x * c0, c1), c1 >= 0 && c0 >= 0)) ||
          rewrite(select(x < c0, 0, min(x, c0) + c1), 0, c0 == -c1) ||
          rewrite(select(0 < x, ((x * c0) + c1) / x, y), select(0 < x, c0 - 1, y), c1 == -1) ||
 
