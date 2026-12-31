@@ -3486,6 +3486,21 @@ int main(int argc, char **argv) {
         check(Halide::is_nan(Broadcast::make(Expr(0.25f), 4)), const_false(4));
     }
 
+    // Float VectorReduce (Add/Mul) must not inherit per-lane bounds from op->value.
+    {
+        Expr neg_one_f32x4 = Cast::make(Float(32, 4), Broadcast::make(IntImm::make(Int(64), -1), 4));
+        Expr mul_red = VectorReduce::make(VectorReduce::Mul, neg_one_f32x4, 2);
+        Expr mul_cast = Cast::make(Int(32, 2), mul_red);
+        // Must not fold to x2(-1); (-1.0f) * (-1.0f) == 1.0f.
+        Expr s_mul = simplify(mul_cast);
+        check(s_mul, Cast::make(Int(32, 2), VectorReduce::make(VectorReduce::Mul, Broadcast::make(Expr(-1.0f), 4), 2)));
+
+        Expr one_f32x4 = Cast::make(Float(32, 4), Broadcast::make(Expr(1), 4));
+        Expr add_red = VectorReduce::make(VectorReduce::Add, one_f32x4, 2);
+        Expr add_cast = Cast::make(Int(32, 2), add_red);
+        check(add_cast, Broadcast::make(Expr(2), 2));
+    }
+
     printf("Success!\n");
 
     return 0;
