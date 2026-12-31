@@ -21,12 +21,24 @@ struct Interval {
     static HALIDE_ALWAYS_INLINE Expr neg_inf() {
         return neg_inf_expr;
     }
+    static HALIDE_ALWAYS_INLINE const Expr &pos_inf_ref() {
+        return pos_inf_expr;
+    }
+    static HALIDE_ALWAYS_INLINE const Expr &neg_inf_ref() {
+        return neg_inf_expr;
+    }
 #else
     static Expr pos_inf() {
         return pos_inf_noinline();
     }
     static Expr neg_inf() {
         return neg_inf_noinline();
+    }
+    static const Expr &pos_inf_ref() {
+        return pos_inf_noinline_ref();
+    }
+    static const Expr &neg_inf_ref() {
+        return neg_inf_noinline_ref();
     }
 #endif
 
@@ -35,30 +47,40 @@ struct Interval {
     Expr min, max;
 
     /** A default-constructed Interval is everything */
-    Interval()
-        : min(neg_inf()), max(pos_inf()) {
+    HALIDE_ALWAYS_INLINE Interval()
+        : min(neg_inf_ref()), max(pos_inf_ref()) {
     }
 
     /** Construct an interval from a lower and upper bound. */
-    Interval(const Expr &min, const Expr &max)
+    HALIDE_ALWAYS_INLINE Interval(const Expr &min, const Expr &max)
         : min(min), max(max) {
         internal_assert(min.defined() && max.defined());
     }
 
     /** The interval representing everything. */
-    static Interval everything();
+    static HALIDE_ALWAYS_INLINE Interval everything() {
+        return Interval(neg_inf_ref(), pos_inf_ref());
+    }
 
     /** The interval representing nothing. */
-    static Interval nothing();
+    static HALIDE_ALWAYS_INLINE Interval nothing() {
+        return Interval(pos_inf_ref(), neg_inf_ref());
+    }
 
     /** Construct an interval representing a single point */
-    static Interval single_point(const Expr &e);
+    static HALIDE_ALWAYS_INLINE Interval single_point(const Expr &e) {
+        return Interval(e, e);
+    }
 
     /** Is the interval the empty set */
-    bool is_empty() const;
+    HALIDE_ALWAYS_INLINE bool is_empty() const {
+        return min.same_as(pos_inf_ref()) || max.same_as(neg_inf_ref());
+    }
 
     /** Is the interval the entire range */
-    bool is_everything() const;
+    HALIDE_ALWAYS_INLINE bool is_everything() const {
+        return min.same_as(neg_inf_ref()) && max.same_as(pos_inf_ref());
+    }
 
     /** Is the interval just a single value (min == max) */
     bool is_single_point() const;
@@ -67,16 +89,24 @@ struct Interval {
     bool is_single_point(const Expr &e) const;
 
     /** Does the interval have a finite least upper bound */
-    bool has_upper_bound() const;
+    HALIDE_ALWAYS_INLINE bool has_upper_bound() const {
+        return !max.same_as(pos_inf_ref()) && !is_empty();
+    }
 
     /** Does the interval have a finite greatest lower bound */
-    bool has_lower_bound() const;
+    HALIDE_ALWAYS_INLINE bool has_lower_bound() const {
+        return !min.same_as(neg_inf_ref()) && !is_empty();
+    }
 
     /** Does the interval have a finite upper and lower bound */
-    bool is_bounded() const;
+    HALIDE_ALWAYS_INLINE bool is_bounded() const {
+        return !max.same_as(pos_inf_ref()) && !min.same_as(neg_inf_ref()) && !is_empty();
+    }
 
     /** Is the interval the same as another interval */
-    bool same_as(const Interval &other) const;
+    HALIDE_ALWAYS_INLINE bool same_as(const Interval &other) const {
+        return min.same_as(other.min) && max.same_as(other.max);
+    }
 
     /** Expand the interval to include another Interval */
     void include(const Interval &i);
@@ -99,7 +129,9 @@ struct Interval {
     /** Equivalent to same_as. Exists so that the autoscheduler can
      * compare two map<string, Interval> for equality in order to
      * cache computations. */
-    bool operator==(const Interval &other) const;
+    HALIDE_ALWAYS_INLINE bool operator==(const Interval &other) const {
+        return min.same_as(other.min) && max.same_as(other.max);
+    }
 
 private:
     static Expr neg_inf_expr, pos_inf_expr;
@@ -108,6 +140,8 @@ private:
     // data fields in some build environments.
     static Expr pos_inf_noinline();
     static Expr neg_inf_noinline();
+    static const Expr &pos_inf_noinline_ref();
+    static const Expr &neg_inf_noinline_ref();
 };
 
 }  // namespace Internal

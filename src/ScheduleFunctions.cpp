@@ -2695,26 +2695,50 @@ void validate_fused_groups_schedule(const vector<vector<string>> &fused_groups, 
 }
 
 class RemoveLoopsOverOutermost : public IRMutator {
+    Scope<Expr> replacements;
     using IRMutator::visit;
 
+    Expr visit(const Variable *op) override {
+        if (const Expr *e = replacements.find(op->name)) {
+            if (e->defined()) {
+                return *e;
+            }
+        }
+        return op;
+    }
+
     Stmt visit(const For *op) override {
+        Expr new_min = mutate(op->min);
+        Expr new_max = mutate(op->max);
         if (ends_with(op->name, ".__outermost") &&
             op->for_type != ForType::Parallel &&
-            can_prove(op->min == op->max) &&
-            op->device_api == DeviceAPI::None) {
-            return mutate(substitute(op->name, op->min, op->body));
-        } else {
-            return IRMutator::visit(op);
+            op->device_api == DeviceAPI::None &&
+            can_prove(new_min == new_max)) {
+            ScopedBinding<Expr> bind(replacements, op->name, new_min);
+            return mutate(op->body);
         }
+        ScopedBinding<Expr> shadow(replacements.contains(op->name), replacements, op->name, Expr());
+        Stmt new_body = mutate(op->body);
+        return op->with(new_min, new_max, new_body);
     }
 
     Stmt visit(const LetStmt *op) override {
+        Expr new_value = mutate(op->value);
         if (ends_with(op->name, ".__outermost.loop_min") ||
             ends_with(op->name, ".__outermost.loop_max")) {
-            return mutate(substitute(op->name, simplify(op->value), op->body));
-        } else {
-            return IRMutator::visit(op);
+            ScopedBinding<Expr> bind(replacements, op->name, simplify(new_value));
+            return mutate(op->body);
         }
+        ScopedBinding<Expr> shadow(replacements.contains(op->name), replacements, op->name, Expr());
+        Stmt new_body = mutate(op->body);
+        return op->with(new_value, new_body);
+    }
+
+    Expr visit(const Let *op) override {
+        Expr new_value = mutate(op->value);
+        ScopedBinding<Expr> shadow(replacements.contains(op->name), replacements, op->name, Expr());
+        Expr new_body = mutate(op->body);
+        return op->with(new_value, new_body);
     }
 };
 
