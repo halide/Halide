@@ -50,9 +50,12 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          (!op->type.is_uint() && rewrite(x - c0, x + fold(-c0), !overflows(-c0))) ||
          rewrite(x - x, 0) ||  // We want to remutate this just to get better bounds
 
-         rewrite(ramp(x, y, c0) - ramp(z, w, c0), ramp(x - z, y - w, c0)) ||
-         rewrite(ramp(x, y, c0) - broadcast(z, c0), ramp(x - z, y, c0)) ||
-         rewrite(broadcast(x, c0) - ramp(z, w, c0), ramp(x - z, -w, c0)) ||
+         rewrite(ramp(x, y, c0) - ramp(z, w, c0), ramp(x - z, y - w, c0),
+                 !const_sub_overflows(x, z) && !const_sub_overflows(y, w)) ||
+         rewrite(ramp(x, y, c0) - broadcast(z, c0), ramp(x - z, y, c0),
+                 !const_sub_overflows(x, z)) ||
+         rewrite(broadcast(x, c0) - ramp(z, w, c0), ramp(x - z, -w, c0),
+                 !const_sub_overflows(x, z) && !const_sub_overflows(0, w)) ||
          rewrite(broadcast(x, c0) - broadcast(y, c0), broadcast(x - y, c0)) ||
          rewrite(broadcast(x, c0) - broadcast(y, c1), broadcast(x - broadcast(y, fold(c1 / c0)), c0), c1 % c0 == 0) ||
          rewrite(broadcast(y, c1) - broadcast(x, c0), broadcast(broadcast(y, fold(c1 / c0)) - x, c0), c1 % c0 == 0) ||
@@ -61,11 +64,12 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
 
          rewrite(ramp(broadcast(x, c0), y, c1) - broadcast(z, c2), ramp(broadcast(x - z, c0), y, c1), c2 == c0 * c1) ||
          rewrite(ramp(ramp(x, y, c0), z, c1) - broadcast(w, c2), ramp(ramp(x - w, y, c0), z, c1), c2 == c0 * c1) ||
-         rewrite(select(x, y, z) - select(x, w, u), select(x, y - w, z - u)) ||
-         rewrite(select(x, y, z) - y, select(x, 0, z - y)) ||
-         rewrite(select(x, y, z) - z, select(x, y - z, 0)) ||
-         rewrite(y - select(x, y, z), select(x, 0, y - z)) ||
-         rewrite(z - select(x, y, z), select(x, z - y, 0)) ||
+         rewrite(select(x, y, z) - select(x, w, u), select(x, y - w, z - u),
+                 !const_sub_overflows(y, w) && !const_sub_overflows(z, u)) ||
+         rewrite(select(x, y, z) - y, select(x, 0, z - y), !const_sub_overflows(z, y)) ||
+         rewrite(select(x, y, z) - z, select(x, y - z, 0), !const_sub_overflows(y, z)) ||
+         rewrite(y - select(x, y, z), select(x, 0, y - z), !const_sub_overflows(y, z)) ||
+         rewrite(z - select(x, y, z), select(x, z - y, 0), !const_sub_overflows(z, y)) ||
 
          rewrite(select(x, y + w, z) - y, select(x, w, z - y)) ||
          rewrite(select(x, w + y, z) - y, select(x, w, z - y)) ||
@@ -98,7 +102,7 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite((x + c0) - c1, x + fold(c0 - c1)) ||
          rewrite((x + c0) - (c1 - y), (x + y) + fold(c0 - c1)) ||
          rewrite((x + c0) - (y + c1), (x - y) + fold(c0 - c1)) ||
-         rewrite((x + c0) - y, (x - y) + c0, !is_const(y)) ||
+         rewrite((x + c0) - y, (x - y) + c0, !const_sub_overflows(c0, y)) ||
          rewrite((c0 - x) - (c1 - y), (y - x) + fold(c0 - c1)) ||
          rewrite((c0 - x) - (y + c1), fold(c0 - c1) - (x + y)) ||
          rewrite(x - (y - z), x + (z - y)) ||

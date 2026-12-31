@@ -2494,6 +2494,68 @@ std::ostream &operator<<(std::ostream &s, const Overflows<A> &op) {
     return s;
 }
 
+template<typename Op, typename A, typename B>
+struct ConstOpOverflows {
+    struct pattern_tag {};
+    A a;
+    B b;
+
+    constexpr static uint32_t binds = bindings<A>::mask | bindings<B>::mask;
+    constexpr static IRNodeType min_node_type = IRNodeType::UIntImm;
+    constexpr static IRNodeType max_node_type = IRNodeType::UIntImm;
+    constexpr static bool canonical = true;
+    constexpr static bool foldable = true;
+
+    template<typename A1 = A>
+    [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
+        Expr ea, eb;
+        if constexpr (std::is_same_v<A, IntLiteral>) {
+            eb = b.make(state, {});
+            ea = a.make(state, eb.type());
+        } else {
+            ea = a.make(state, {});
+            eb = b.make(state, ea.type());
+        }
+        ty = UInt(64, 1);
+        val.u.u64 = 0;
+        if (ea.type().is_int() && ea.type().bits() >= 32) {
+            if (auto ca = as_const_int(ea)) {
+                if (auto cb = as_const_int(eb)) {
+                    bool ov = false;
+                    Type t = ea.type();
+                    (void)constant_fold_bin_op<Op>(t, *ca, *cb, ov);
+                    val.u.u64 = ov ? 1 : 0;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+template<typename A, typename B>
+HALIDE_ALWAYS_INLINE auto const_add_overflows(A &&a, B &&b) noexcept
+    -> ConstOpOverflows<Add, decltype(pattern_arg(a)), decltype(pattern_arg(b))> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), pattern_arg(b)};
+}
+
+template<typename A, typename B>
+HALIDE_ALWAYS_INLINE auto const_sub_overflows(A &&a, B &&b) noexcept
+    -> ConstOpOverflows<Sub, decltype(pattern_arg(a)), decltype(pattern_arg(b))> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), pattern_arg(b)};
+}
+
+template<typename A, typename B>
+HALIDE_ALWAYS_INLINE auto const_mul_overflows(A &&a, B &&b) noexcept
+    -> ConstOpOverflows<Mul, decltype(pattern_arg(a)), decltype(pattern_arg(b))> {
+    assert_is_lvalue_if_expr<A>();
+    assert_is_lvalue_if_expr<B>();
+    return {pattern_arg(a), pattern_arg(b)};
+}
+
 struct Overflow {
     struct pattern_tag {};
 

@@ -125,8 +125,8 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite(min(x, c0) == c1, false, c0 < c1) ||
          rewrite(min(x, c0) == c1, x == c1, c1 < c0) ||
 
-         rewrite(ramp(x, c2, c0) == ramp(z, c1, c0), ramp(x, fold(c2 - c1), c0) == broadcast(z, c0)) ||
-         rewrite(ramp(x, y, c0) == ramp(z, c1, c0), ramp(x, y + fold(-c1), c0) == broadcast(z, c0), !is_const(y)) ||
+         rewrite(ramp(x, y, c0) == ramp(z, c1, c0), ramp(x, y + fold(-c1), c0) == broadcast(z, c0),
+                 !const_sub_overflows(y, c1)) ||
 
          rewrite(ramp(x, y, c0) == broadcast(z, c0),
                  ramp(x - z, y, c0) == broadcast(0, c0), !is_const(z)) ||

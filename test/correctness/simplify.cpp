@@ -3396,6 +3396,16 @@ int main(int argc, char **argv) {
               Ramp::make(x, i32_min, 2) / Broadcast::make(-1, 2));
         check((x + i32_min) % -3 == 1, (x + i32_min) % -3 == 1);
         check(x * 2 < i32_max, x * 2 < i32_max);
+        check(Ramp::make(make_const(Int(64), -58), make_const(Int(64), 1), 2) <
+                  Ramp::make(make_const(Int(64), INT64_MAX - 1), x64, 2),
+              Ramp::make(make_const(Int(64), -58), make_const(Int(64), 1), 2) <
+                  Ramp::make(make_const(Int(64), INT64_MAX - 1), x64, 2));
+        check(select(x < -70, 74, i32_min) - i32_min,
+              select(x < -70, 74, i32_min) - i32_min);
+        check(Ramp::make(make_const(Int(64), 94), make_const(Int(64), -100), 2) -
+                  Ramp::make(x64, make_const(Int(64), INT64_MAX - 1), 2),
+              Ramp::make(make_const(Int(64), 94), make_const(Int(64), -100), 2) -
+                  Ramp::make(x64, make_const(Int(64), INT64_MAX - 1), 2));
     }
 
     // Identity and lossless widening casts to no-overflow types must preserve ExprInfo.

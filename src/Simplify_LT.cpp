@@ -81,7 +81,7 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
           (rewrite(ramp(x, y, c0) < ramp(z, y, c0), broadcast(x < z, c0)) ||
            // Move constants to the RHS
            rewrite(x + c0 < c1, x < fold(c1 - c0)) ||
-           rewrite(x + c0 < y, x < y + fold(-c0), !is_const(y)) ||
+           rewrite(x + c0 < y, x < y + fold(-c0), !const_sub_overflows(y, c0)) ||
            rewrite(c0 < c1 - x, x < fold(c1 - c0)) ||
 
            // Merge RHS constant additions with a constant LHS
@@ -304,9 +304,10 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(z < select(x, max(y, z), y) + c0, z < y + c0, c0 <= 0) ||
            rewrite(z < select(x, max(z, y), y) + c0, z < y + c0, c0 <= 0)) ||
 
-          // Normalize comparison of ramps to a comparison of a ramp and a broadacst
+          // Normalize comparison of ramps to a comparison of a ramp and a broadcast
           EVAL_IN_LAMBDA  //
-          (rewrite(ramp(x, y, lanes) < ramp(z, w, lanes), ramp(x - z, y - w, lanes) < 0) ||
+          (rewrite(ramp(x, y, lanes) < ramp(z, w, lanes), ramp(x - z, y - w, lanes) < 0,
+                   !const_sub_overflows(x, z) && !const_sub_overflows(y, w)) ||
 
            // Rules of the form:
            // rewrite(ramp(x, y, lanes) < broadcast(z, lanes), ramp(x - z, y, lanes) < 0) ||

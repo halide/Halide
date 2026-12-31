@@ -87,8 +87,10 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite(y * x + z * y, y * (x + z)) ||
          rewrite(y * x + y * z, y * (x + z)) ||
 
-         rewrite(ramp(x, y, c0) + ramp(z, w, c0), ramp(x + z, y + w, c0)) ||
-         rewrite(ramp(x, y, c0) + broadcast(z, c0), ramp(x + z, y, c0)) ||
+         rewrite(ramp(x, y, c0) + ramp(z, w, c0), ramp(x + z, y + w, c0),
+                 !const_add_overflows(x, z) && !const_add_overflows(y, w)) ||
+         rewrite(ramp(x, y, c0) + broadcast(z, c0), ramp(x + z, y, c0),
+                 !const_add_overflows(x, z)) ||
          rewrite(broadcast(x, c0) + broadcast(y, c1), broadcast(x + broadcast(y, fold(c1 / c0)), c0), c1 % c0 == 0) ||
          rewrite(broadcast(y, c1) + broadcast(x, c0), broadcast(x + broadcast(y, fold(c1 / c0)), c0), c1 % c0 == 0) ||
 
@@ -100,7 +102,8 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite((x - broadcast(z, c1)) + broadcast(y, c0), x + broadcast(y - broadcast(z, fold(c1 / c0)), c0), c1 % c0 == 0) ||
          rewrite((broadcast(y, c0) - x) + broadcast(z, c1), broadcast(y + broadcast(z, fold(c1 / c0)), c0) - x, c1 % c0 == 0) ||
          rewrite((broadcast(z, c1) - x) + broadcast(y, c0), broadcast(y + broadcast(z, fold(c1 / c0)), c0) - x, c1 % c0 == 0) ||
-         rewrite(select(x, y, z) + select(x, w, u), select(x, y + w, z + u)) ||
+         rewrite(select(x, y, z) + select(x, w, u), select(x, y + w, z + u),
+                 !const_add_overflows(y, w) && !const_add_overflows(z, u)) ||
          rewrite(select(x, c0, c1) + c2, select(x, fold(c0 + c2), fold(c1 + c2))) ||
          rewrite(select(x, y + c0, c1) + c2, select(x, y + fold(c0 + c2), fold(c1 + c2))) ||
          rewrite(select(x, c0, z + c1) + c2, select(x, fold(c0 + c2), z + fold(c1 + c2))) ||
@@ -113,17 +116,17 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite(select(x, y, z) + (select(x, u, v) - w), select(x, y + u, z + v) - w) ||
          rewrite(select(x, y, z) + (w - select(x, u, v)), select(x, y - u, z - v) + w) ||
          rewrite(select(x, c0 - y, c1) + c2, select(x, fold(c0 + c2) - y, fold(c1 + c2))) ||
-         rewrite(select(x, y, z + c0) + c1, select(x, y + c1, z), !is_const(y) && (c0 + c1) == 0) ||
+         rewrite(select(x, y, z + c0) + c1, select(x, y + c1, z), !const_add_overflows(y, c1) && (c0 + c1) == 0) ||
          rewrite(select(x, c0 - y, c1) + c2, fold(c0 + c2) - select(x, y, fold(c0 - c1))) ||
 
          rewrite(x + y * (-1), x - y) ||
          rewrite(x * (-1) + y, y - x) ||
 
          rewrite((x + c0) + c1, x + fold(c0 + c1)) ||
-         rewrite((x + c0) + y, (x + y) + c0, !is_const(y)) ||
+         rewrite((x + c0) + y, (x + y) + c0, !const_add_overflows(c0, y)) ||
          rewrite(x + (y + c0), (x + y) + c0) ||
          rewrite((c0 - x) + c1, fold(c0 + c1) - x) ||
-         rewrite((c0 - x) + y, (y - x) + c0, !is_const(y)) ||
+         rewrite((c0 - x) + y, (y - x) + c0, !const_add_overflows(c0, y)) ||
          rewrite(max(x, y * c0 + z) + (u - y) * c0, max(x - y * c0, z) + u * c0) ||
 
          // Collect a repeated term across a nested sum.

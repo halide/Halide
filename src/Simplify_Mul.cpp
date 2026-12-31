@@ -80,7 +80,8 @@ Expr Simplify::visit(const Mul *op, ExprInfo *info) {
         rewrite(broadcast(x, c0) * broadcast(y, c0), broadcast(x * y, c0)) ||
         rewrite(broadcast(x, c0) * broadcast(y, c1), broadcast(x * broadcast(y, fold(c1 / c0)), c0), c1 % c0 == 0) ||
         rewrite(broadcast(y, c1) * broadcast(x, c0), broadcast(broadcast(y, fold(c1 / c0)) * x, c0), c1 % c0 == 0) ||
-        rewrite(ramp(x, y, c0) * broadcast(z, c0), ramp(x * z, y * z, c0)) ||
+        rewrite(ramp(x, y, c0) * broadcast(z, c0), ramp(x * z, y * z, c0),
+                !const_mul_overflows(x, z) && !const_mul_overflows(y, z)) ||
         rewrite(ramp(broadcast(x, c0), broadcast(y, c0), c1) * broadcast(z, c2),
                 ramp(broadcast(x * z, c0), broadcast(y * z, c0), c1), c2 == c0 * c1) ||
 
