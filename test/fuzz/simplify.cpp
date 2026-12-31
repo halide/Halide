@@ -37,25 +37,43 @@ struct VarDomain {
         return ModulusRemainder(modulus, remainder);
     }
 
-    int32_t sample(FuzzingContext &fuzz, bool small) const {
-        int32_t lo = has_min ? min_val : (small ? -128 : -10000);
-        int32_t hi = has_max ? max_val : (small ? 127 : 10000);
+    int32_t sample(FuzzingContext &fuzz, bool small, bool boundary = false) const {
+        int32_t lo = has_min ? min_val : (small ? -128 : std::numeric_limits<int32_t>::min());
+        int32_t hi = has_max ? max_val : (small ? 127 : std::numeric_limits<int32_t>::max());
         if (lo > hi) {
             std::swap(lo, hi);
         }
-        int32_t raw = fuzz.ConsumeIntegralInRange<int32_t>(lo, hi);
+        int32_t raw;
+        if (boundary) {
+            static constexpr int32_t edge_candidates[] = {
+                std::numeric_limits<int32_t>::min(),
+                std::numeric_limits<int32_t>::min() + 1,
+                -128, -1, 0, 1, 127,
+                std::numeric_limits<int32_t>::max() - 1,
+                std::numeric_limits<int32_t>::max()};
+            int32_t c = fuzz.PickValueInArray(edge_candidates);
+            if (c < lo) {
+                raw = lo;
+            } else if (c > hi) {
+                raw = hi;
+            } else {
+                raw = c;
+            }
+        } else {
+            raw = fuzz.ConsumeIntegralInRange<int32_t>(lo, hi);
+        }
         if (modulus <= 1) {
             return raw;
         }
         // Snap raw to a value in [lo, hi] congruent to remainder (mod modulus).
         int64_t m = modulus;
         int64_t rem = mod_imp(remainder, m);
-        int64_t first = lo + mod_imp(rem - mod_imp(static_cast<int64_t>(lo), m), m);
+        int64_t first = static_cast<int64_t>(lo) + mod_imp(rem - mod_imp(static_cast<int64_t>(lo), m), m);
         if (first > hi) {
             // Fallback to a valid point if range had none (should not happen).
             return static_cast<int32_t>(first);
         }
-        int64_t count = (hi - first) / m + 1;
+        int64_t count = (static_cast<int64_t>(hi) - first) / m + 1;
         int64_t idx = mod_imp(static_cast<int64_t>(raw) - first, count);
         return static_cast<int32_t>(first + idx * m);
     }
@@ -108,6 +126,20 @@ bool test_idempotency(const Expr &a, const Expr &b, const SimplifyContext &ctx, 
     return true;
 }
 
+bool contains_signed_integer_overflow(const Expr &e) {
+    bool found = false;
+    visit_with(e, [&](auto *self, const Call *op) {
+        if (op->is_intrinsic(Call::signed_integer_overflow)) {
+            found = true;
+            return;
+        }
+        if (!found) {
+            self->visit_base(op);
+        }
+    });
+    return found;
+}
+
 bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
                      const SimplifyContext &ctx, int samples, bool verbose) {
     Expr simplified;
@@ -120,6 +152,8 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
     if (!test_idempotency(test, simplified, ctx, verbose)) {
         return false;
     }
+
+    const bool simplified_has_sio = contains_signed_integer_overflow(simplified);
 
     bool proved_true = false;
     if (test.type().is_bool() && test.type().is_scalar() && ctx.assumptions.empty()) {
@@ -136,11 +170,20 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
 
     for (int i = 0; i < samples; ++i) {
         ExprInterpreter ei;
-        const bool use_small = (i + 1 < samples);
+        const bool use_boundary = (i == 0);
+        const bool use_small = (i > 0 && i + 1 < samples);
         for (size_t v = 0; v < reg.fuzz_vars.size(); v++) {
             ExprInterpreter::EvalValue val(Int(32));
             if (ctx.scoped) {
-                val.lanes[0] = static_cast<int64_t>(ctx.domains[v].sample(reg.fuzz, use_small));
+                val.lanes[0] = static_cast<int64_t>(ctx.domains[v].sample(reg.fuzz, use_small, use_boundary));
+            } else if (use_boundary) {
+                static constexpr int32_t edges[] = {
+                    std::numeric_limits<int32_t>::min(),
+                    std::numeric_limits<int32_t>::min() + 1,
+                    -128, -1, 0, 1, 127,
+                    std::numeric_limits<int32_t>::max() - 1,
+                    std::numeric_limits<int32_t>::max()};
+                val.lanes[0] = static_cast<int64_t>(reg.fuzz.PickValueInArray(edges));
             } else {
                 val.lanes[0] = static_cast<int64_t>(
                     use_small ?
@@ -165,7 +208,23 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
 
         ExprInterpreter::EvalValue eval_test = ei.eval(test);
         ExprInterpreter::EvalValue eval_simplified = ei.eval(simplified);
-        if (eval_test.did_overflow || eval_simplified.did_overflow) {
+        if (eval_test.did_overflow) {
+            continue;
+        }
+        if (eval_simplified.did_overflow) {
+            if (simplified_has_sio) {
+                if (verbose) {
+                    std::cerr << "Simplifier introduced signed_integer_overflow on non-overflowing input:\n\n"
+                              << "Original:   " << test << "\n"
+                              << "Value:      " << eval_test << "\n\n"
+                              << "Simplified: " << simplified << "\n\n"
+                              << "Variables:\n";
+                    for (const auto &var : ei.var_env) {
+                        std::cerr << "  " << var.first << " = " << var.second << "\n";
+                    }
+                }
+                return false;
+            }
             continue;
         }
 
@@ -315,7 +374,7 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
 
     RandomExpressionGenerator reg{fuzz};
     // FIXME: UInt64 fails in Simplify.
-    reg.fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), Int(8), Int(16), Int(32)};
+    reg.fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), Int(8), Int(16), Int(32), Int(64)};
     reg.gen_shuffles = true;
     reg.gen_let = true;
     reg.gen_dag_reuse = true;
