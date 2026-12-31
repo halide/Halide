@@ -531,25 +531,37 @@ void ExprInterpreter::visit(const Mod *op) {
 }
 
 void ExprInterpreter::visit(const And *op) {
-    result = apply_binary(op->type, eval(op->a), eval(op->b), [](auto x, auto y, bool &) {
-        if constexpr (std::is_integral_v<decltype(x)>) {
-            return x & y;
-        } else {
-            internal_error << "Bitwise AND on floats";
-            return x;
-        }
-    });
+    EvalValue a = eval(op->a), b = eval(op->b);
+    result = EvalValue(op->type);
+    bool any_a_true = false;
+    bool any_b_true = false;
+    for (int j = 0; j < op->type.lanes(); j++) {
+        bool av = std::get<uint64_t>(a.lanes[j]) != 0;
+        bool bv = std::get<uint64_t>(b.lanes[j]) != 0;
+        any_a_true |= av;
+        any_b_true |= bv;
+        result.lanes[j] = (av && bv) ? uint64_t{1} : uint64_t{0};
+    }
+    const bool a_needed = b.did_overflow || any_b_true;
+    const bool b_needed = a.did_overflow || any_a_true;
+    result.did_overflow = (a.did_overflow && a_needed) || (b.did_overflow && b_needed);
 }
 
 void ExprInterpreter::visit(const Or *op) {
-    result = apply_binary(op->type, eval(op->a), eval(op->b), [](auto x, auto y, bool &) {
-        if constexpr (std::is_integral_v<decltype(x)>) {
-            return x | y;
-        } else {
-            internal_error << "Bitwise OR on floats";
-            return x;
-        }
-    });
+    EvalValue a = eval(op->a), b = eval(op->b);
+    result = EvalValue(op->type);
+    bool any_a_false = false;
+    bool any_b_false = false;
+    for (int j = 0; j < op->type.lanes(); j++) {
+        bool av = std::get<uint64_t>(a.lanes[j]) != 0;
+        bool bv = std::get<uint64_t>(b.lanes[j]) != 0;
+        any_a_false |= !av;
+        any_b_false |= !bv;
+        result.lanes[j] = (av || bv) ? uint64_t{1} : uint64_t{0};
+    }
+    const bool a_needed = b.did_overflow || any_b_false;
+    const bool b_needed = a.did_overflow || any_a_false;
+    result.did_overflow = (a.did_overflow && a_needed) || (b.did_overflow && b_needed);
 }
 
 void ExprInterpreter::visit(const Not *op) {
