@@ -3358,15 +3358,23 @@ int main(int argc, char **argv) {
         check(pc_match, Broadcast::make(Call::make(Int(32), Call::promise_clamped, {x, y, z}, Call::Intrinsic), 4));
     }
 
-    // abs() of a non-positive signed integer must negate in the unsigned result
-    // type (avoiding signed overflow at INT_MIN) and remutate for idempotency.
+    // abs() of a non-positive signed integer negates in the signed type when
+    // strictly above INT_MIN (preserving tight bounds) and in the unsigned
+    // result type otherwise (avoiding signed overflow at INT_MIN), remutating
+    // the result for idempotency.
     {
         check(abs(min(x, 0)), make_const(UInt(32), 0) - cast<uint32_t>(min(x, 0)));
         Expr x64 = cast<int64_t>(x);
         check(abs(min(x64, make_const(Int(64), 0))),
               make_const(UInt(64), 0) - cast<uint64_t>(min(x64, make_const(Int(64), 0))));
-        Expr r = abs(Ramp::make(-97, 45, 3));
-        check(r, Broadcast::make(make_const(UInt(32), 0), 3) - Cast::make(UInt(32, 3), Ramp::make(-97, 45, 3)));
+        check(abs(Ramp::make(INT32_MIN, 45, 3)),
+              Broadcast::make(make_const(UInt(32), 0), 3) - Cast::make(UInt(32, 3), Ramp::make(INT32_MIN, 45, 3)));
+        check(abs(Ramp::make(-97, 45, 3)), Cast::make(UInt(32, 3), Ramp::make(97, -45, 3)));
+        check(1 - cast<int32_t>(abs((x % 2) - 1)), x % 2);
+        check(absd(make_const(Int(64), INT64_MAX - 1), make_const(Int(64), -34)),
+              make_const(UInt(64), (uint64_t)(INT64_MAX - 1) - (uint64_t)(int64_t)(-34)));
+        check(absd(make_const(Int(64), INT64_MIN), make_const(Int(64), INT64_MAX)),
+              make_const(UInt(64), UINT64_MAX));
     }
 
     // Non-constant rewrite rules must not emit signed_integer_overflow() when
@@ -3388,6 +3396,16 @@ int main(int argc, char **argv) {
               min(x64 + make_const(Int(64), -INT64_MAX), make_const(Int(64), 3)));
         check((0 - x) * i32_min, 0 - x * i32_min);
         check((1 - x) * i32_min, (1 - x) * i32_min);
+        Expr x64_min = x64 * i64_min + i64_min;
+        Expr add_div_sio = simplify(x64_min + x64_min / make_const(Int(64), -36));
+        if (Call::as_intrinsic(add_div_sio, {Call::signed_integer_overflow})) {
+            std::cerr << "Unexpected signed_integer_overflow in: " << add_div_sio << "\n";
+            return 1;
+        }
+        check(substitute("x", 0, add_div_sio), make_const(Int(64), -8967167258053254257LL));
+        check(((x + -122) + -2147483647) == x, ((x + -122) + -2147483647) == x);
+        check(max((y - x) + i32_max, i32_max - x), max(i32_max - x, (y - x) + i32_max));
+        check(max(x - i32_min, x + y), max(x - i32_min, x + y));
         check(x / i32_min - x, x / i32_min - x);
         check((y - x) / i32_max - x, (y - x) / i32_max - x);
         check(((x + i32_min) / -1) % 3, ((0 - x) - i32_min) % 3);

@@ -77,6 +77,12 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
 
     int lanes = op->type.lanes();
     auto rewrite = IRMatcher::rewriter(IRMatcher::min(a, b), op->type, this);
+    const int64_t ty_int_max = (op->type.is_int() && op->type.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::max() :
+                                   std::numeric_limits<int32_t>::max();
+    const int64_t ty_int_min = (op->type.is_int() && op->type.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::min() :
+                                   std::numeric_limits<int32_t>::min();
 
     if (rewrite(min(IRMatcher::Overflow(), x), a) ||
         rewrite(min(x, IRMatcher::Overflow()), b)) {
@@ -294,10 +300,18 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(y + x, x), min(y, 0) + x) ||
            rewrite(min(x + y, x), x + min(y, 0)) ||
 
-           rewrite(min((x * c0 + y) * c1, x * c2 + z), min(y * c1, z) + x * c2, c0 * c1 == c2) ||
-           rewrite(min((y + x * c0) * c1, x * c2 + z), min(y * c1, z) + x * c2, c0 * c1 == c2) ||
-           rewrite(min((x * c0 + y) * c1, z + x * c2), min(y * c1, z) + x * c2, c0 * c1 == c2) ||
-           rewrite(min((y + x * c0) * c1, z + x * c2), min(y * c1, z) + x * c2, c0 * c1 == c2) ||
+           rewrite(min((x * c0 + y) * c1, x * c2 + z), min(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(min((y + x * c0) * c1, x * c2 + z), min(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(min((x * c0 + y) * c1, z + x * c2), min(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(min((y + x * c0) * c1, z + x * c2), min(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
 
            rewrite(min(min(x + y, z), x + w), min(x + min(y, w), z)) ||
            rewrite(min(min(z, x + y), x + w), min(x + min(y, w), z)) ||
@@ -309,22 +323,31 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(min(y + x, z), w + x), min(min(y, w) + x, z)) ||
            rewrite(min(min(z, y + x), w + x), min(min(y, w) + x, z)) ||
 
-           rewrite(min((x + w) + y, x + z), x + min(w + y, z), !const_add_overflows(w, y)) ||
-           rewrite(min((w + x) + y, x + z), min(w + y, z) + x, !const_add_overflows(w, y)) ||
-           rewrite(min((x + w) + y, z + x), x + min(w + y, z), !const_add_overflows(w, y)) ||
-           rewrite(min((w + x) + y, z + x), min(w + y, z) + x, !const_add_overflows(w, y)) ||
+           rewrite(min((x + w) + y, x + z), x + min(w + y, z),
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(min((w + x) + y, x + z), min(w + y, z) + x,
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(min((x + w) + y, z + x), x + min(w + y, z),
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(min((w + x) + y, z + x), min(w + y, z) + x,
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
            rewrite(min((x + w) + y, x), x + min(w + y, 0), !const_add_overflows(w, y)) ||
            rewrite(min((w + x) + y, x), x + min(w + y, 0), !const_add_overflows(w, y)) ||
-           rewrite(min(x + y, (w + x) + z), x + min(w + z, y), !const_add_overflows(w, z)) ||
-           rewrite(min(x + y, (x + w) + z), x + min(w + z, y), !const_add_overflows(w, z)) ||
-           rewrite(min(y + x, (w + x) + z), min(w + z, y) + x, !const_add_overflows(w, z)) ||
-           rewrite(min(y + x, (x + w) + z), min(w + z, y) + x, !const_add_overflows(w, z)) ||
+           rewrite(min(x + y, (w + x) + z), x + min(w + z, y),
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(min(x + y, (x + w) + z), x + min(w + z, y),
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(min(y + x, (w + x) + z), min(w + z, y) + x,
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(min(y + x, (x + w) + z), min(w + z, y) + x,
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
            rewrite(min(x, (w + x) + z), x + min(w + z, 0), !const_add_overflows(w, z)) ||
            rewrite(min(x, (x + w) + z), x + min(w + z, 0), !const_add_overflows(w, z)) ||
 
            rewrite(min(y - x, z - x), min(y, z) - x) ||
            rewrite(min(x - y, x - z), x - max(y, z)) ||
-           rewrite(min(x - y, x + z), x - max(y, 0 - z), !const_sub_overflows(0, z)) ||
+           rewrite(min(x - y, x + z), x - max(y, 0 - z),
+                   !const_sub_overflows(0, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
            rewrite(min(min(x, y) - x, 0), min(y - x, 0)) ||
            rewrite(min(min(x, y) - y, 0), min(x - y, 0)) ||
            rewrite(min(min(x, y) - min(z, x), 0), min(y - min(z, x), 0)) ||
@@ -332,8 +355,10 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(min(x, y) - min(x, z), 0), min(y - min(x, z), 0)) ||
            rewrite(min(min(x, y) - min(y, z), 0), min(x - min(y, z), 0)) ||
            rewrite(min(min(x, c0) - min(y, c1), c2), min(x - min(y, c1), c2), c0 >= c1 + c2) ||
-           rewrite(min(x - y, (z - y) + w), min(x, z + w) - y, !const_add_overflows(z, w)) ||
-           rewrite(min(x - y, w + (z - y)), min(x, w + z) - y, !const_add_overflows(w, z)) ||
+           rewrite(min(x - y, (z - y) + w), min(x, z + w) - y,
+                   !const_add_overflows(z, w) && (!op->type.is_int() || (!is_const(x, ty_int_max) && !is_const(x, ty_int_min)))) ||
+           rewrite(min(x - y, w + (z - y)), min(x, w + z) - y,
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(x, ty_int_max) && !is_const(x, ty_int_min)))) ||
 
            rewrite(min(x, x - y), x - max(y, 0)) ||
            rewrite(min(x - y, x), x - max(y, 0)) ||

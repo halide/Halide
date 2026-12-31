@@ -416,6 +416,12 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
         } else if (a.type().is_int() && a_info.bounds >= 0) {
             return mutate(cast(op->type, a), info);
         } else if (a.type().is_int() && a_info.bounds <= 0) {
+            // Negate in the signed type when a cannot be INT_MIN so downstream
+            // passes keep tight non-negative bounds through the cast; otherwise
+            // negate in the unsigned result type to avoid signed overflow.
+            if (a_info.bounds.min_defined && ta.can_represent(a_info.bounds.min) && !ta.is_min(a_info.bounds.min)) {
+                return mutate(cast(op->type, -a), info);
+            }
             return mutate(make_zero(op->type) - cast(op->type, a), info);
         } else if (a.same_as(op->args[0])) {
             return op;
@@ -443,7 +449,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
         if (ta.is_int() && ia && ib) {
             // Note that absd(int, int) always produces a uint result
             internal_assert(op->type.is_uint());
-            const uint64_t d = *ia > *ib ? (uint64_t)(*ia - *ib) : (uint64_t)(*ib - *ia);
+            const uint64_t d = *ia > *ib ? (uint64_t)*ia - (uint64_t)*ib : (uint64_t)*ib - (uint64_t)*ia;
             return make_const(op->type, d, info);
         } else if (ta.is_uint() && ua && ub) {
             const uint64_t d = *ua > *ub ? *ua - *ub : *ub - *ua;

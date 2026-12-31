@@ -84,10 +84,10 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite(x - y == z, x == y + z, !const_add_overflows(y, z)) ||
          rewrite(x == y - z, x + z == y, !const_add_overflows(x, z)) ||
 
-         rewrite((x + (y - z)) == w, x + y == w + z) ||
-         rewrite(((y - z) + x) == w, x + y == w + z) ||
-         rewrite(w == (x + (y - z)), w + z == x + y) ||
-         rewrite(w == ((y - z) + x), w + z == x + y) ||
+         rewrite((x + (y - z)) == w, x + y == w + z, !const_add_overflows(x, y) && !const_add_overflows(w, z)) ||
+         rewrite(((y - z) + x) == w, x + y == w + z, !const_add_overflows(x, y) && !const_add_overflows(w, z)) ||
+         rewrite(w == (x + (y - z)), w + z == x + y, !const_add_overflows(w, z) && !const_add_overflows(x, y)) ||
+         rewrite(w == ((y - z) + x), w + z == x + y, !const_add_overflows(w, z) && !const_add_overflows(x, y)) ||
 
          // Subtract a term from both sides
          rewrite((x + y) == x, y == 0) ||
@@ -100,23 +100,23 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite((y + x) == (x + z), y == z) ||
          rewrite((y + x) == (z + x), y == z) ||
 
-         rewrite(((x + y) + z) == x, y + z == 0) ||
-         rewrite(((y + x) + z) == x, y + z == 0) ||
-         rewrite((z + (x + y)) == x, z + y == 0) ||
-         rewrite((z + (y + x)) == x, z + y == 0) ||
-         rewrite(x == ((x + y) + z), y + z == 0) ||
-         rewrite(x == ((y + x) + z), y + z == 0) ||
-         rewrite(x == (z + (x + y)), z + y == 0) ||
-         rewrite(x == (z + (y + x)), z + y == 0) ||
+         rewrite(((x + y) + z) == x, y + z == 0, !const_add_overflows(y, z)) ||
+         rewrite(((y + x) + z) == x, y + z == 0, !const_add_overflows(y, z)) ||
+         rewrite((z + (x + y)) == x, z + y == 0, !const_add_overflows(z, y)) ||
+         rewrite((z + (y + x)) == x, z + y == 0, !const_add_overflows(z, y)) ||
+         rewrite(x == ((x + y) + z), y + z == 0, !const_add_overflows(y, z)) ||
+         rewrite(x == ((y + x) + z), y + z == 0, !const_add_overflows(y, z)) ||
+         rewrite(x == (z + (x + y)), z + y == 0, !const_add_overflows(z, y)) ||
+         rewrite(x == (z + (y + x)), z + y == 0, !const_add_overflows(z, y)) ||
 
-         rewrite((x + y) == (z + (w + x)), y == (z + w)) ||
-         rewrite((x + y) == (z + (w + y)), x == (z + w)) ||
-         rewrite((x + y) == (z + (x + w)), y == (z + w)) ||
-         rewrite((x + y) == (z + (y + w)), x == (z + w)) ||
-         rewrite((x + y) == ((x + z) + w), y == (z + w)) ||
-         rewrite((x + y) == ((y + z) + w), x == (z + w)) ||
-         rewrite((x + y) == ((z + x) + w), y == (z + w)) ||
-         rewrite((x + y) == ((z + y) + w), x == (z + w)) ||
+         rewrite((x + y) == (z + (w + x)), y == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == (z + (w + y)), x == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == (z + (x + w)), y == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == (z + (y + w)), x == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == ((x + z) + w), y == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == ((y + z) + w), x == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == ((z + x) + w), y == (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) == ((z + y) + w), x == (z + w), !const_add_overflows(z, w)) ||
 
          // ... These cancellation rules could go arbitrarily deep. We stop at the
          // same point as the sub visitor.
@@ -153,8 +153,8 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite(broadcast(y, c1) == broadcast(x, c0),
                  broadcast(broadcast(y, fold(c1 / c0)) == x, c0), c1 % c0 == 0) ||
 
-         rewrite((x - broadcast(y, c0)) == broadcast(z, c0), x == broadcast(z + y, c0)) ||
-         rewrite((x + broadcast(y, c0)) == broadcast(z, c0), x == broadcast(z - y, c0)) ||
+         rewrite((x - broadcast(y, c0)) == broadcast(z, c0), x == broadcast(z + y, c0), !const_add_overflows(z, y)) ||
+         rewrite((x + broadcast(y, c0)) == broadcast(z, c0), x == broadcast(z - y, c0), !const_sub_overflows(z, y)) ||
 
          rewrite(select(x, y, z) == y, x || (z == y)) ||
          rewrite(select(x, y, z) == z, !x || (y == z)) ||
@@ -173,32 +173,34 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
          rewrite(z == select(x, y, z + w), select(x, y == z, w == 0)) ||
          rewrite(z == select(x, y, w + z), select(x, y == z, w == 0)) ||
 
-         rewrite(select(x, y + (z + w), u) == w, select(x, y + z == 0, u == w)) ||
-         rewrite(select(x, y + (z + w), u) == z, select(x, y + w == 0, u == z)) ||
-         rewrite(select(x, (y + z) + w, u) == y, select(x, w + z == 0, u == y)) ||
-         rewrite(select(x, (y + z) + w, u) == z, select(x, w + y == 0, u == z)) ||
-         rewrite(w == select(x, y + (z + w), u), select(x, y + z == 0, u == w)) ||
-         rewrite(z == select(x, y + (z + w), u), select(x, y + w == 0, u == z)) ||
-         rewrite(y == select(x, (y + z) + w, u), select(x, w + z == 0, u == y)) ||
-         rewrite(z == select(x, (y + z) + w, u), select(x, w + y == 0, u == z)) ||
+         rewrite(select(x, y + (z + w), u) == w, select(x, y + z == 0, u == w), !const_add_overflows(y, z)) ||
+         rewrite(select(x, y + (z + w), u) == z, select(x, y + w == 0, u == z), !const_add_overflows(y, w)) ||
+         rewrite(select(x, (y + z) + w, u) == y, select(x, w + z == 0, u == y), !const_add_overflows(w, z)) ||
+         rewrite(select(x, (y + z) + w, u) == z, select(x, w + y == 0, u == z), !const_add_overflows(w, y)) ||
+         rewrite(w == select(x, y + (z + w), u), select(x, y + z == 0, u == w), !const_add_overflows(y, z)) ||
+         rewrite(z == select(x, y + (z + w), u), select(x, y + w == 0, u == z), !const_add_overflows(y, w)) ||
+         rewrite(y == select(x, (y + z) + w, u), select(x, w + z == 0, u == y), !const_add_overflows(w, z)) ||
+         rewrite(z == select(x, (y + z) + w, u), select(x, w + y == 0, u == z), !const_add_overflows(w, y)) ||
 
-         rewrite(select(x, y + z, w) == (u + y), select(x, z, w - y) == u) ||
-         rewrite(select(x, z + y, w) == (u + y), select(x, z, w - y) == u) ||
-         rewrite(select(x, y + z, w) == (y + u), select(x, z, w - y) == u) ||
-         rewrite(select(x, z + y, w) == (y + u), select(x, z, w - y) == u) ||
+         rewrite(select(x, y + z, w) == (u + y), select(x, z, w - y) == u, !const_sub_overflows(w, y)) ||
+         rewrite(select(x, z + y, w) == (u + y), select(x, z, w - y) == u, !const_sub_overflows(w, y)) ||
+         rewrite(select(x, y + z, w) == (y + u), select(x, z, w - y) == u, !const_sub_overflows(w, y)) ||
+         rewrite(select(x, z + y, w) == (y + u), select(x, z, w - y) == u, !const_sub_overflows(w, y)) ||
 
-         rewrite(select(x, y, z) == select(x, u, v) + w, select(x, y - u, z - v) == w) ||
-         rewrite(select(x, y, z) == w + select(x, u, v), select(x, y - u, z - v) == w) ||
+         rewrite(select(x, y, z) == select(x, u, v) + w, select(x, y - u, z - v) == w,
+                 !const_sub_overflows(y, u) && !const_sub_overflows(z, v)) ||
+         rewrite(select(x, y, z) == w + select(x, u, v), select(x, y - u, z - v) == w,
+                 !const_sub_overflows(y, u) && !const_sub_overflows(z, v)) ||
 
-         rewrite(x * y == z * y, (x - z) * y == 0) ||
-         rewrite(x * y == y * z, (x - z) * y == 0) ||
-         rewrite(y * x == z * y, (x - z) * y == 0) ||
-         rewrite(y * x == y * z, (x - z) * y == 0) ||
+         rewrite(x * y == z * y, (x - z) * y == 0, !const_sub_overflows(x, z)) ||
+         rewrite(x * y == y * z, (x - z) * y == 0, !const_sub_overflows(x, z)) ||
+         rewrite(y * x == z * y, (x - z) * y == 0, !const_sub_overflows(x, z)) ||
+         rewrite(y * x == y * z, (x - z) * y == 0, !const_sub_overflows(x, z)) ||
 
-         rewrite(z * y == (x * y + u), (z - x) * y == u) ||
-         rewrite(y * z == (x * y + u), (z - x) * y == u) ||
-         rewrite(z * y == (y * x + u), (z - x) * y == u) ||
-         rewrite(y * z == (y * x + u), (z - x) * y == u) ||
+         rewrite(z * y == (x * y + u), (z - x) * y == u, !const_sub_overflows(z, x)) ||
+         rewrite(y * z == (x * y + u), (z - x) * y == u, !const_sub_overflows(z, x)) ||
+         rewrite(z * y == (y * x + u), (z - x) * y == u, !const_sub_overflows(z, x)) ||
+         rewrite(y * z == (y * x + u), (z - x) * y == u, !const_sub_overflows(z, x)) ||
 
          rewrite(slice(x, c0, c1, c2) == slice(y, c0, c1, c2),
                  slice(x == y, c0, c1, c2), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
@@ -224,23 +226,23 @@ Expr Simplify::visit(const EQ *op, ExprInfo *info) {
           rewrite(max(x, y) == x + y, min(x, y) == 0) ||
           rewrite(max(y, x) == x + y, min(y, x) == 0) ||
 
-          rewrite(min(z, x + y) == x, min(z - x, y) == 0) ||
-          rewrite(min(x + y, z) == x, min(y, z - x) == 0) ||
-          rewrite(min(z, y + x) == x, min(z - x, y) == 0, !is_const(x)) ||
-          rewrite(min(y + x, z) == x, min(y, z - x) == 0, !is_const(x)) ||
-          rewrite(x == min(z, x + y), min(z - x, y) == 0) ||
-          rewrite(x == min(x + y, z), min(y, z - x) == 0) ||
-          rewrite(x == min(z, y + x), min(z - x, y) == 0) ||
-          rewrite(x == min(y + x, z), min(y, z - x) == 0) ||
+          rewrite(min(z, x + y) == x, min(z - x, y) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(min(x + y, z) == x, min(y, z - x) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(min(z, y + x) == x, min(z - x, y) == 0, !is_const(x) && !const_sub_overflows(z, x)) ||
+          rewrite(min(y + x, z) == x, min(y, z - x) == 0, !is_const(x) && !const_sub_overflows(z, x)) ||
+          rewrite(x == min(z, x + y), min(z - x, y) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(x == min(x + y, z), min(y, z - x) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(x == min(z, y + x), min(z - x, y) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(x == min(y + x, z), min(y, z - x) == 0, !const_sub_overflows(z, x)) ||
 
-          rewrite(max(z, x + y) == x, max(z - x, y) == 0) ||
-          rewrite(max(x + y, z) == x, max(y, z - x) == 0) ||
-          rewrite(max(z, y + x) == x, max(z - x, y) == 0, !is_const(x)) ||
-          rewrite(max(y + x, z) == x, max(y, z - x) == 0, !is_const(x)) ||
-          rewrite(x == max(z, x + y), max(z - x, y) == 0) ||
-          rewrite(x == max(x + y, z), max(y, z - x) == 0) ||
-          rewrite(x == max(z, y + x), max(z - x, y) == 0) ||
-          rewrite(x == max(y + x, z), max(y, z - x) == 0) ||
+          rewrite(max(z, x + y) == x, max(z - x, y) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(max(x + y, z) == x, max(y, z - x) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(max(z, y + x) == x, max(z - x, y) == 0, !is_const(x) && !const_sub_overflows(z, x)) ||
+          rewrite(max(y + x, z) == x, max(y, z - x) == 0, !is_const(x) && !const_sub_overflows(z, x)) ||
+          rewrite(x == max(z, x + y), max(z - x, y) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(x == max(x + y, z), max(y, z - x) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(x == max(z, y + x), max(z - x, y) == 0, !const_sub_overflows(z, x)) ||
+          rewrite(x == max(y + x, z), max(y, z - x) == 0, !const_sub_overflows(z, x)) ||
 
           // Consider min(x, y) == min(z, w), where you know x < z by some other means
           // It can be broken into four cases:

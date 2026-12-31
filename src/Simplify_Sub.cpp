@@ -160,29 +160,29 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite((z + (x + y)) - x, z + y, !const_add_overflows(z, y)) ||
          rewrite((z + (y + x)) - x, z + y, !const_add_overflows(z, y)) ||
 
-         rewrite(x - (y + (x - z)), z - y) ||
-         rewrite(x - ((x - y) + z), y - z) ||
-         rewrite((x + (y - z)) - y, x - z) ||
-         rewrite(((x - y) + z) - x, z - y) ||
+         rewrite(x - (y + (x - z)), z - y, !const_sub_overflows(z, y)) ||
+         rewrite(x - ((x - y) + z), y - z, !const_sub_overflows(y, z)) ||
+         rewrite((x + (y - z)) - y, x - z, !const_sub_overflows(x, z)) ||
+         rewrite(((x - y) + z) - x, z - y, !const_sub_overflows(z, y)) ||
 
          rewrite(x - (y + (x + z)), 0 - (y + z), !const_add_overflows(y, z)) ||
          rewrite(x - (y + (z + x)), 0 - (y + z), !const_add_overflows(y, z)) ||
          rewrite(x - ((x + y) + z), 0 - (y + z), !const_add_overflows(y, z)) ||
          rewrite(x - ((y + x) + z), 0 - (y + z), !const_add_overflows(y, z)) ||
-         rewrite((x + y) - (z + (w + x)), y - (z + w)) ||
-         rewrite((x + y) - (z + (w + y)), x - (z + w)) ||
-         rewrite((x + y) - (z + (x + w)), y - (z + w)) ||
-         rewrite((x + y) - (z + (y + w)), x - (z + w)) ||
-         rewrite((x + y) - ((x + z) + w), y - (z + w)) ||
-         rewrite((x + y) - ((y + z) + w), x - (z + w)) ||
-         rewrite((x + y) - ((z + x) + w), y - (z + w)) ||
-         rewrite((x + y) - ((z + y) + w), x - (z + w)) ||
+         rewrite((x + y) - (z + (w + x)), y - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - (z + (w + y)), x - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - (z + (x + w)), y - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - (z + (y + w)), x - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - ((x + z) + w), y - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - ((y + z) + w), x - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - ((z + x) + w), y - (z + w), !const_add_overflows(z, w)) ||
+         rewrite((x + y) - ((z + y) + w), x - (z + w), !const_add_overflows(z, w)) ||
 
-         rewrite((x - y) - (x + z), 0 - y - z) ||
-         rewrite((x - y) - (z + x), 0 - y - z) ||
+         rewrite((x - y) - (x + z), 0 - y - z, !const_sub_overflows(0, y) && !const_add_overflows(y, z)) ||
+         rewrite((x - y) - (z + x), 0 - y - z, !const_sub_overflows(0, y) && !const_add_overflows(y, z)) ||
 
-         rewrite(((x + y) - z) - x, y - z) ||
-         rewrite(((x + y) - z) - y, x - z) ||
+         rewrite(((x + y) - z) - x, y - z, !const_sub_overflows(y, z)) ||
+         rewrite(((x + y) - z) - y, x - z, !const_sub_overflows(x, z)) ||
 
          (no_overflow(op->type) &&
           (rewrite(x - min(x - y, 0), max(x, y)) ||
@@ -192,9 +192,9 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite((x + y) - max(x, y), min(y, x)) ||
          rewrite((x + y) - max(y, x), min(x, y)) ||
 
-         rewrite(0 - (x + (y - z)), z - (x + y)) ||
-         rewrite(0 - ((x - y) + z), y - (x + z)) ||
-         rewrite(((x - y) - z) - x, 0 - (y + z)) ||
+         rewrite(0 - (x + (y - z)), z - (x + y), !const_add_overflows(x, y)) ||
+         rewrite(0 - ((x - y) + z), y - (x + z), !const_add_overflows(x, z)) ||
+         rewrite(((x - y) - z) - x, 0 - (y + z), !const_add_overflows(y, z)) ||
 
          (op->type.is_int_or_uint() &&
           (rewrite(x - x % c0, (x / c0) * c0, c0 != 0) ||
@@ -438,16 +438,20 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          (no_overflow_int(op->type) && EVAL_IN_LAMBDA  //
           (rewrite(c0 - (c1 - x) / c2, (fold(c0 * c2 - c1 + c2 - 1) + x) / c2, c2 > 0) ||
            rewrite(c0 - (x + c1) / c2, (fold(c0 * c2 - c1 + c2 - 1) - x) / c2, c2 > 0) ||
-           rewrite(x - x / c0, (x * fold(c0 - 1) + fold(c0 - 1)) / c0, c0 > 0) ||
-           rewrite(x - (x + y) / c0, (x * fold(c0 - 1) - y + fold(c0 - 1)) / c0, c0 > 0) ||
-           rewrite(x - (x - y) / c0, (x * fold(c0 - 1) + y + fold(c0 - 1)) / c0, c0 > 0) ||
-           rewrite(x - (y + x) / c0, (x * fold(c0 - 1) - y + fold(c0 - 1)) / c0, c0 > 0) ||
-           rewrite(x - (y - x) / c0, (x * fold(c0 + 1) - y + fold(c0 - 1)) / c0, c0 > 0) ||
-           rewrite(x / c0 - x, (x * fold(1 - c0)) / c0, c0 != 0 && !overflows(1 - c0)) ||
-           rewrite((x + y) / c0 - x, (x * fold(1 - c0) + y) / c0, c0 != 0 && !overflows(1 - c0)) ||
-           rewrite((y + x) / c0 - x, (y + x * fold(1 - c0)) / c0, c0 != 0 && !overflows(1 - c0)) ||
-           rewrite((x - y) / c0 - x, (x * fold(1 - c0) - y) / c0, c0 != 0 && !overflows(1 - c0)) ||
-           rewrite((y - x) / c0 - x, (y - x * fold(1 + c0)) / c0, c0 != 0 && !overflows(1 + c0)) ||
+           rewrite(x - x / c0, (x * fold(c0 - 1) + fold(c0 - 1)) / c0, c0 > 0 && !is_const(x)) ||
+           rewrite(x - (x + y) / c0, (x * fold(c0 - 1) - y + fold(c0 - 1)) / c0,
+                   c0 > 0 && !is_const(x) && !const_sub_overflows(fold(c0 - 1), y)) ||
+           rewrite(x - (x - y) / c0, (x * fold(c0 - 1) + y + fold(c0 - 1)) / c0,
+                   c0 > 0 && !is_const(x) && !const_add_overflows(y, fold(c0 - 1))) ||
+           rewrite(x - (y + x) / c0, (x * fold(c0 - 1) - y + fold(c0 - 1)) / c0,
+                   c0 > 0 && !is_const(x) && !const_sub_overflows(fold(c0 - 1), y)) ||
+           rewrite(x - (y - x) / c0, (x * fold(c0 + 1) - y + fold(c0 - 1)) / c0,
+                   c0 > 0 && !is_const(x) && !overflows(c0 + 1) && !const_sub_overflows(fold(c0 - 1), y)) ||
+           rewrite(x / c0 - x, (x * fold(1 - c0)) / c0, c0 != 0 && !overflows(1 - c0) && !const_mul_overflows(x, fold(1 - c0))) ||
+           rewrite((x + y) / c0 - x, (x * fold(1 - c0) + y) / c0, c0 != 0 && !overflows(1 - c0) && !const_mul_overflows(x, fold(1 - c0))) ||
+           rewrite((y + x) / c0 - x, (y + x * fold(1 - c0)) / c0, c0 != 0 && !overflows(1 - c0) && !const_mul_overflows(x, fold(1 - c0))) ||
+           rewrite((x - y) / c0 - x, (x * fold(1 - c0) - y) / c0, c0 != 0 && !overflows(1 - c0) && !const_mul_overflows(x, fold(1 - c0))) ||
+           rewrite((y - x) / c0 - x, (y - x * fold(1 + c0)) / c0, c0 != 0 && !overflows(1 + c0) && !const_mul_overflows(x, fold(1 + c0))) ||
 
            rewrite((x / c0) * c0 - x, -(x % c0), c0 > 0) ||
            rewrite(x - (x / c0) * c0, x % c0, c0 > 0) ||
@@ -461,13 +465,19 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            // catch the cases where that constant is zero.
            rewrite(((x + y) + z) / c0 - ((y + x) + w) / c0, ((x + y) + z) / c0 - ((x + y) + w) / c0, c0 > 0) ||
            rewrite((x + y) / c0 - (y + x) / c0, 0, c0 != 0) ||
-           rewrite((x + y) / c0 - (x + c1) / c0, (((x + fold(c1 % c0)) % c0) + (y - c1)) / c0, c0 > 0) ||
-           rewrite((x + c1) / c0 - (x + y) / c0, ((fold(c0 + c1 - 1) - y) - ((x + fold(c1 % c0)) % c0)) / c0, c0 > 0) ||
-           rewrite((x - y) / c0 - (x + c1) / c0, (((x + fold(c1 % c0)) % c0) - y - c1) / c0, c0 > 0) ||
-           rewrite((x + c1) / c0 - (x - y) / c0, ((y + fold(c0 + c1 - 1)) - ((x + fold(c1 % c0)) % c0)) / c0, c0 > 0) ||
-           rewrite(x / c0 - (x + y) / c0, ((fold(c0 - 1) - y) - (x % c0)) / c0, c0 > 0) ||
+           rewrite((x + y) / c0 - (x + c1) / c0, (((x + fold(c1 % c0)) % c0) + (y - c1)) / c0,
+                   c0 > 0 && !const_sub_overflows(y, c1)) ||
+           rewrite((x + c1) / c0 - (x + y) / c0, ((fold(c0 + c1 - 1) - y) - ((x + fold(c1 % c0)) % c0)) / c0,
+                   c0 > 0 && !overflows(c0 + c1 - 1) && !const_sub_overflows(fold(c0 + c1 - 1), y)) ||
+           rewrite((x - y) / c0 - (x + c1) / c0, (((x + fold(c1 % c0)) % c0) - y - c1) / c0,
+                   c0 > 0 && !const_sub_overflows(0, y) && !const_add_overflows(y, c1)) ||
+           rewrite((x + c1) / c0 - (x - y) / c0, ((y + fold(c0 + c1 - 1)) - ((x + fold(c1 % c0)) % c0)) / c0,
+                   c0 > 0 && !overflows(c0 + c1 - 1) && !const_add_overflows(y, fold(c0 + c1 - 1))) ||
+           rewrite(x / c0 - (x + y) / c0, ((fold(c0 - 1) - y) - (x % c0)) / c0,
+                   c0 > 0 && !const_sub_overflows(fold(c0 - 1), y)) ||
            rewrite((x + y) / c0 - x / c0, ((x % c0) + y) / c0, c0 > 0) ||
-           rewrite(x / c0 - (x - y) / c0, ((y + fold(c0 - 1)) - (x % c0)) / c0, c0 > 0) ||
+           rewrite(x / c0 - (x - y) / c0, ((y + fold(c0 - 1)) - (x % c0)) / c0,
+                   c0 > 0 && !const_add_overflows(y, fold(c0 - 1))) ||
            rewrite((x - y) / c0 - x / c0, ((x % c0) - y) / c0, c0 > 0) ||
 
            // Simplification of bounds code for various tail
