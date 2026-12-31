@@ -793,7 +793,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
                 Expr arg = mutate(op->args[0], nullptr);
                 if (auto f = as_const_float(arg)) {
                     auto fn = it->second;
-                    return make_bool(fn(*f));
+                    return fn(*f) ? const_true(op->type.lanes(), info) : const_false(op->type.lanes(), info);
                 } else if (Expr e = lift_broadcast_out({arg}); e.defined()) {
                     return e;
                 } else if (arg.same_as(op->args[0])) {

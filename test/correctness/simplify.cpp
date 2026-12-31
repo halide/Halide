@@ -3478,6 +3478,14 @@ int main(int argc, char **argv) {
         check(select(0 < x, min(x * 2, 11), x * 2), min(x * 2, 11));
     }
 
+    // Constant-folding is_finite/is_inf/is_nan must preserve vector lanes and
+    // update ExprInfo.
+    {
+        check(Halide::is_finite(Broadcast::make(Expr(1.0f), 4)), const_true(4));
+        check(Halide::is_inf(Broadcast::make(Expr(1.0), 2)), const_false(2));
+        check(Halide::is_nan(Broadcast::make(Expr(0.25f), 4)), const_false(4));
+    }
+
     printf("Success!\n");
 
     return 0;
