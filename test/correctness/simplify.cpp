@@ -3430,6 +3430,15 @@ int main(int argc, char **argv) {
         check(i32_min < (i32_min - x), x < 0);
     }
 
+    // Simplify_Div must not truncate 64-bit alignment modulus/remainder to 32-bit int.
+    {
+        Expr x64 = cast<int64_t>(x);
+        Expr e = (x64 * make_const(Int(64), -(int64_t{1} << 32)) + make_const(Int(64), -15)) / make_const(Int(64), 81);
+        check(e, e);
+        Expr e2 = (x64 * make_const(Int(64), int64_t{1} << 32) + make_const(Int(64), 1)) / make_const(Int(64), 3);
+        check(e2, e2);
+    }
+
     printf("Success!\n");
 
     return 0;

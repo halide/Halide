@@ -73,8 +73,9 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
         return rewrite.result;
     }
 
-    int a_mod = a_info.alignment.modulus;
-    int a_rem = a_info.alignment.remainder;
+    int64_t a_mod = a_info.alignment.modulus;
+    int64_t a_rem = a_info.alignment.remainder;
+    bool a_alignment_usable = (a_mod > 0 && op->type.can_represent(a_rem));
 
     if (EVAL_IN_LAMBDA  //
         (rewrite(c0 / c1, fold(c0 / c1)) ||
@@ -178,29 +179,30 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
                This is a sufficient and necessary condition for the case when x_mod % c1 == 0.
            */
            (no_overflow_int(op->type) &&
-            (rewrite((x + c0) / c1, x / c1 + fold(a_rem / c1 - (a_rem - c0) / c1),
-                     c1 != 0 && a_mod % c1 == 0 && !overflows(a_rem / c1 - (a_rem - c0) / c1)) ||
+            ((a_alignment_usable &&
+              (rewrite((x + c0) / c1, x / c1 + fold(a_rem / c1 - (a_rem - c0) / c1),
+                       c1 != 0 && a_mod % c1 == 0 && !overflows(a_rem / c1 - (a_rem - c0) / c1)) ||
 
-             /**
-                Now do the same thing for subtraction from a constant.
+               /**
+                  Now do the same thing for subtraction from a constant.
 
-                (c0 - x) / c1 == c2 - x / c1
+                  (c0 - x) / c1 == c2 - x / c1
 
-                where c0 - x == a_mod * y + a_rem
+                  where c0 - x == a_mod * y + a_rem
 
-                So x = c0 - a_mod * y - a_rem
+                  So x = c0 - a_mod * y - a_rem
 
-                (a_mod * y + a_rem) / c1 == c2 - (c0 - a_mod * y - a_rem) / c1
+                  (a_mod * y + a_rem) / c1 == c2 - (c0 - a_mod * y - a_rem) / c1
 
-                If a_mod % c1 == 0, we can pull that term out and cancel it:
+                  If a_mod % c1 == 0, we can pull that term out and cancel it:
 
-                a_rem / c1 == c2 - (c0 - a_rem) / c1
+                  a_rem / c1 == c2 - (c0 - a_rem) / c1
 
-                c2 == a_rem / c1 + (c0 - a_rem) / c1
+                  c2 == a_rem / c1 + (c0 - a_rem) / c1
 
-             */
-             rewrite((c0 - x) / c1, fold(a_rem / c1 + (c0 - a_rem) / c1) - x / c1,
-                     c1 != 0 && a_mod % c1 == 0 && !overflows(a_rem / c1 + (c0 - a_rem) / c1)) ||
+               */
+               rewrite((c0 - x) / c1, fold(a_rem / c1 + (c0 - a_rem) / c1) - x / c1,
+                       c1 != 0 && a_mod % c1 == 0 && !overflows(a_rem / c1 + (c0 - a_rem) / c1)))) ||
 
              // We can also pull it out when the constant is a
              // multiple of the denominator.
