@@ -728,7 +728,9 @@ void ExprInterpreter::visit(const VectorReduce *op) {
 
 void ExprInterpreter::visit(const Call *op) {
     // Handle short-circuiting, undef, and lowered intrinsics before eagerly evaluating all args.
-    if (op->is_intrinsic(Call::undef) || op->is_intrinsic(Call::signed_integer_overflow)) {
+    if (op->is_intrinsic(Call::undef) ||
+        op->is_intrinsic(Call::signed_integer_overflow) ||
+        op->is_intrinsic(Call::unreachable)) {
         result = EvalValue(op->type);
         result.did_overflow = true;
         return;

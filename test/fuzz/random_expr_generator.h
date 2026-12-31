@@ -33,6 +33,7 @@ public:
     bool gen_dag_reuse = false;
     bool gen_native_typed_vars = false;
     bool gen_intrinsics = false;
+    bool gen_control_intrinsics = false;
     bool interesting_constants = true;
     int max_nodes = 128;
 
@@ -282,6 +283,7 @@ private:
         VectorReduce,
         Let,
         Intrinsic,
+        ControlIntrinsic,
     };
 
     int nodes_remaining = 128;
@@ -315,7 +317,7 @@ private:
 
         // Stack-allocated candidate list filtered upfront so scalar/non-bool
         // expressions never burn depth or entropy on inapplicable vector/bool ops.
-        OpKind ops[18];
+        OpKind ops[19];
         int num_ops = 0;
 
         ops[num_ops++] = OpKind::Leaf;
@@ -374,6 +376,9 @@ private:
         }
         if (gen_intrinsics && !t.is_float() && !t.is_bool() && t.bits() <= 32) {
             ops[num_ops++] = OpKind::Intrinsic;
+        }
+        if (gen_control_intrinsics) {
+            ops[num_ops++] = OpKind::ControlIntrinsic;
         }
 
         OpKind choice = ops[fuzz.ConsumeIntegralInRange<int>(0, num_ops - 1)];
@@ -593,6 +598,34 @@ private:
                 }
                 break;
             }
+            }
+            break;
+        }
+
+        case OpKind::ControlIntrinsic: {
+            if (fuzz.ConsumeBool()) {
+                // promise_clamped / unsafe_promise_clamped
+                Expr a = random_expr_impl(t, depth, overflow_undef);
+                Expr lo = random_expr_impl(t, depth, overflow_undef);
+                Expr hi = random_expr_impl(t, depth, overflow_undef);
+                auto intrin = fuzz.ConsumeBool() ? Call::promise_clamped : Call::unsafe_promise_clamped;
+                e = Call::make(t, intrin, {a, lo, hi}, Call::Intrinsic);
+            } else {
+                // 2-arg or 3-arg if_then_else, occasionally with an unreachable branch
+                Expr cond = random_condition(random_scalar_type(), depth, false);
+                auto make_branch = [&]() {
+                    if (fuzz.ConsumeIntegralInRange<int>(0, 3) == 0) {
+                        return Call::make(t, Call::unreachable, {}, Call::PureIntrinsic);
+                    }
+                    return random_expr_impl(t, depth, overflow_undef);
+                };
+                Expr tv = make_branch();
+                if (fuzz.ConsumeBool()) {
+                    Expr fv = make_branch();
+                    e = Call::make(t, Call::if_then_else, {cond, tv, fv}, Call::PureIntrinsic);
+                } else {
+                    e = Call::make(t, Call::if_then_else, {cond, tv}, Call::PureIntrinsic);
+                }
             }
             break;
         }

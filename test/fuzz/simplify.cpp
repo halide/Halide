@@ -320,6 +320,7 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
     reg.gen_let = true;
     reg.gen_dag_reuse = true;
     reg.gen_intrinsics = true;
+    reg.gen_control_intrinsics = true;
 
     SimplifyContext ctx = build_context(reg);
 
