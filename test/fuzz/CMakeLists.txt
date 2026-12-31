@@ -39,6 +39,7 @@ list(APPEND FUZZ_TESTS ${TEST_NAMES})
 tests(
     GROUPS fuzz
     SOURCES
+        async_runtime.cpp
         bounds.cpp
         cse.cpp
         simplify.cpp
@@ -97,3 +98,6 @@ endif ()
 foreach (fuzzer IN LISTS FUZZ_TESTS)
     target_link_libraries("${fuzzer}" PRIVATE Halide::fuzz)
 endforeach ()
+
+target_include_directories(fuzz_async_runtime PRIVATE "${Halide_SOURCE_DIR}/src/runtime")
+set_tests_properties(fuzz_async_runtime PROPERTIES RUN_SERIAL TRUE)

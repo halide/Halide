@@ -846,6 +846,7 @@ RUNTIME_CPP_COMPONENTS = \
   android_io \
   arm_cpu_features \
   arm_spin_pause \
+  async_runtime \
   cache \
   can_use_target \
   cuda \

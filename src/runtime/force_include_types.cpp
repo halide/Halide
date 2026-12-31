@@ -6,6 +6,7 @@ namespace Runtime {
 namespace Internal {
 
 struct AllTheTypes {
+    halide_async_interface_t async_iface;
     halide_buffer_t a;
     halide_device_interface_t b;
     halide_dimension_t c;

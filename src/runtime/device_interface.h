@@ -38,6 +38,8 @@ struct halide_device_interface_impl_t {
     // as kernels see it, is known to be a multiple of. Null if the device
     // API can't tell.
     int (*device_alignment)(void *user_context, const struct halide_buffer_t *buf, uint64_t *alignment);
+    // Optional corresponding halide_async_interface_t for this backend.
+    const struct halide_async_interface_t *async_interface = nullptr;
 };
 
 extern WEAK int halide_default_device_and_host_malloc(void *user_context, struct halide_buffer_t *buf,
