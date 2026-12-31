@@ -113,6 +113,13 @@ protected:
 
         std::string get_memory_space(const std::string &);
 
+        // Whether a dense vector access of type t, at an index with the given
+        // alignment, may go through a pointer to an OpenCL vector type, which
+        // must be aligned to the vector's size. The buffer's param and image
+        // are those of the Load or Store.
+        static bool is_vector_aligned(Type t, const ModulusRemainder &alignment,
+                                      const Parameter &param, const Buffer<> &image);
+
         std::string shared_name;
 
         struct ActiveCAS {
@@ -519,6 +526,27 @@ string CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::print_array_access(const string &na
     return rhs.str();
 }
 
+bool CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::is_vector_aligned(Type t, const ModulusRemainder &alignment,
+                                                             const Parameter &param, const Buffer<> &image) {
+    // OpenCL C pads a 3-component vector to the size and alignment of a
+    // 4-component one, so ((T3 *)p)[i] is at p + 4 * i and spans 4
+    // elements. Packed 3-lane data must go through vload3/vstore3.
+    if (t.lanes() == 3) {
+        return false;
+    }
+    // The alignment of the index is relative to the first element of the
+    // buffer. The pipeline's own allocations start at the start of a device
+    // allocation, but external buffers can be crops that start at any element,
+    // so all that's known about those is their device_alignment.
+    ModulusRemainder a = alignment;
+    if (param.defined()) {
+        a = a + ModulusRemainder(std::max(1, param.device_alignment() / t.bytes()), 0);
+    } else if (image.defined()) {
+        a = a + ModulusRemainder(1, 0);
+    }
+    return (a.modulus % t.lanes() == 0) && (a.remainder % t.lanes() == 0);
+}
+
 void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Load *op) {
     user_assert(is_const_one(op->predicate)) << "Predicated load is not supported inside OpenCL kernel.\n";
 
@@ -541,12 +569,7 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Load *op) {
         internal_assert(op->type.is_vector());
 
         ostringstream rhs;
-        // OpenCL C pads a 3-component vector to the size and alignment of a
-        // 4-component one, so ((T3 *)p)[i] is at p + 4 * i and spans 4
-        // elements. Packed 3-lane data must go through vload3.
-        if (op->type.lanes() != 3 &&
-            (op->alignment.modulus % op->type.lanes() == 0) &&
-            (op->alignment.remainder % op->type.lanes() == 0)) {
+        if (is_vector_aligned(op->type, op->alignment, op->param, op->image)) {
             // Get the rhs just for the cache.
             string id_ramp_base = print_expr(ramp_base / op->type.lanes());
             string array_indexing = print_array_access(op->name, op->type, id_ramp_base);
@@ -700,12 +723,7 @@ void CodeGen_OpenCL_Dev::CodeGen_OpenCL_C::visit(const Store *op) {
     if (ramp_base.defined()) {
         internal_assert(op->value.type().is_vector());
 
-        // OpenCL C pads a 3-component vector to the size and alignment of a
-        // 4-component one, so ((T3 *)p)[i] is at p + 4 * i and spans 4
-        // elements. Packed 3-lane data must go through vstore3.
-        if (op->value.type().lanes() != 3 &&
-            (op->alignment.modulus % op->value.type().lanes() == 0) &&
-            (op->alignment.remainder % op->value.type().lanes() == 0)) {
+        if (is_vector_aligned(t, op->alignment, op->param, Buffer<>())) {
             string id_ramp_base = print_expr(ramp_base / op->value.type().lanes());
             string array_indexing = print_array_access(op->name, t, id_ramp_base);
             stream << get_indent() << array_indexing << " = " << id_value << ";\n";

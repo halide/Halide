@@ -56,6 +56,47 @@ bool check_ptx_uses_device_alignment() {
     return true;
 }
 
+// OpenCL kernels may only access a buffer through a pointer to a vector type
+// if the device alignment says so, and use vload/vstore otherwise.
+bool check_opencl_uses_device_alignment() {
+    Target t = get_host_target().with_feature(Target::OpenCL);
+    auto source_for = [&](bool host_aligned, bool device_aligned) {
+        ImageParam in(Float(32), 1, "in");
+        Func f = make_pipeline(in, 0, DeviceAPI::OpenCL);
+        for (OutputImageParam p : {(OutputImageParam)in, f.output_buffer()}) {
+            if (host_aligned) {
+                p.set_host_alignment(16);
+            }
+            if (device_aligned) {
+                p.set_device_alignment(16);
+            }
+            p.dim(0).set_min(0);
+        }
+        std::string path = Internal::get_test_tmp_dir() + "gpu_device_alignment_opencl.s";
+        f.compile_to_assembly(path, {in}, "f", t);
+        std::ifstream file(path);
+        std::stringstream ss;
+        ss << file.rdbuf();
+        return ss.str();
+    };
+    for (bool host_aligned : {false, true}) {
+        for (bool device_aligned : {false, true}) {
+            std::string source = source_for(host_aligned, device_aligned);
+            // Only look for the aligned accesses: the shifted-inwards tail
+            // uses vload4 and vstore4 regardless.
+            for (const char *aligned_access : {"float4 *)_in)", "float4 *)_f"}) {
+                bool found = source.find(aligned_access) != std::string::npos;
+                if (found != device_aligned) {
+                    printf("FAIL: OpenCL source %s %s with host_aligned = %d, device_aligned = %d\n",
+                           found ? "has" : "lacks", aligned_access, host_aligned, device_aligned);
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int count_checks(const Internal::Stmt &s) {
     int count = 0;
     Internal::visit_with(s, [&](auto *self, const Internal::Call *op) {
@@ -107,21 +148,26 @@ void my_error_handler(JITUserContext *, const char *msg) {
 
 bool check_runtime() {
     Target t = get_jit_target_from_environment();
-    if (!t.has_feature(Target::CUDA)) {
-        printf("[SKIP] Not checking at runtime: target has no CUDA feature.\n");
+    DeviceAPI api;
+    if (t.has_feature(Target::CUDA)) {
+        api = DeviceAPI::CUDA;
+    } else if (t.has_feature(Target::OpenCL)) {
+        api = DeviceAPI::OpenCL;
+    } else {
+        printf("[SKIP] Not checking at runtime: target has no CUDA or OpenCL feature.\n");
         return true;
     }
 
     ImageParam in(Float(32), 1, "in");
     in.set_device_alignment(64);
-    Func f = make_pipeline(in, 1, DeviceAPI::CUDA);
+    Func f = make_pipeline(in, 1, api);
     f.jit_handlers().custom_error = my_error_handler;
 
     Buffer<float> data(129);
     data.for_each_element([&](int x) { data(x) = (float)x; });
 
     // The pipeline gives a host-only buffer a device allocation of its own,
-    // which CUDA aligns.
+    // which CUDA and OpenCL align.
     in.set(data);
     error_occurred = false;
     Buffer<float> out = f.realize({128}, t);
@@ -152,6 +198,7 @@ bool check_runtime() {
 
 int main(int argc, char **argv) {
     if (!check_ptx_uses_device_alignment() ||
+        !check_opencl_uses_device_alignment() ||
         !check_checks_are_emitted() ||
         !check_runtime()) {
         return 1;

@@ -472,6 +472,7 @@ tests(
     multi_way_select.cpp
     multiple_outputs.cpp
     newtons_method.cpp
+    opencl_misaligned_crop.cpp
     param.cpp
     reduction_non_rectangular.cpp
     register_shuffle.cpp

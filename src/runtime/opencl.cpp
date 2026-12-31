@@ -1609,6 +1609,32 @@ WEAK const char *get_opencl_error_name(cl_int err) {
     }
 }
 
+WEAK int opencl_device_alignment(void *user_context, const struct halide_buffer_t *buf, uint64_t *alignment) {
+    ClContext ctx(user_context);
+    if (ctx.error()) {
+        return ctx.error();
+    }
+
+    // OpenCL doesn't expose device addresses, but guarantees that a cl_mem
+    // starts at a multiple of CL_DEVICE_MEM_BASE_ADDR_ALIGN (in bits). A crop
+    // starts at an offset from there.
+    cl_device_id dev;
+    cl_int err = clGetCommandQueueInfo(ctx.cmd_queue, CL_QUEUE_DEVICE, sizeof(dev), &dev, nullptr);
+    if (err != CL_SUCCESS) {
+        return error_opencl(user_context, err, "clGetCommandQueueInfo failed");
+    }
+    cl_uint base_align_bits = 0;
+    err = clGetDeviceInfo(dev, CL_DEVICE_MEM_BASE_ADDR_ALIGN, sizeof(base_align_bits), &base_align_bits, nullptr);
+    if (err != CL_SUCCESS) {
+        return error_opencl(user_context, err, "clGetDeviceInfo failed");
+    }
+
+    // The lowest set bit of the two.
+    const uint64_t bits = (base_align_bits / 8) | ((const device_handle *)buf->device)->offset;
+    *alignment = bits & -bits;
+    return halide_error_code_success;
+}
+
 WEAK halide_device_interface_impl_t opencl_device_interface_impl = {
     halide_use_jit_module,
     halide_release_jit_module,
@@ -1626,7 +1652,7 @@ WEAK halide_device_interface_impl_t opencl_device_interface_impl = {
     halide_opencl_device_release_crop,
     halide_opencl_wrap_cl_mem,
     halide_opencl_detach_cl_mem,
-    nullptr,
+    opencl_device_alignment,
 };
 
 WEAK halide_device_interface_t opencl_device_interface = {

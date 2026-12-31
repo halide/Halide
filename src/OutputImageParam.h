@@ -74,9 +74,9 @@ public:
 
     /** Set the expected alignment of the device pointer in bytes. It is
      * checked whenever the pipeline gives the buffer a device
-     * allocation or copies it to the device. Only CUDA supports
-     * this check; on other device APIs requesting it is a runtime
-     * error. */
+     * allocation or copies it to the device. Only CUDA and
+     * OpenCL support this check; on other device APIs requesting it is
+     * a runtime error. */
     OutputImageParam &set_device_alignment(int);
 
     /** Get the dimensionality of this image parameter */
