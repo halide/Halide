@@ -126,20 +126,6 @@ bool test_idempotency(const Expr &a, const Expr &b, const SimplifyContext &ctx, 
     return true;
 }
 
-bool contains_signed_integer_overflow(const Expr &e) {
-    bool found = false;
-    visit_with(e, [&](auto *self, const Call *op) {
-        if (op->is_intrinsic(Call::signed_integer_overflow)) {
-            found = true;
-            return;
-        }
-        if (!found) {
-            self->visit_base(op);
-        }
-    });
-    return found;
-}
-
 bool contains_float(const Expr &e) {
     bool found = false;
     visit_with(e, [&](auto *self, const auto *op) {
@@ -169,7 +155,6 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
         return false;
     }
 
-    const bool simplified_has_sio = contains_signed_integer_overflow(simplified);
     const bool has_float = contains_float(test) || contains_float(simplified);
 
     bool proved_true = false;
@@ -250,30 +235,34 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
 
         ei.saw_non_finite = false;
         ei.saw_unreachable = false;
+        ei.saw_inexact_float = false;
         ExprInterpreter::EvalValue eval_test = ei.eval(test);
         const bool test_non_finite = ei.saw_non_finite;
         const bool test_unreachable = ei.saw_unreachable;
+        const bool test_inexact_float = ei.saw_inexact_float;
         ei.saw_non_finite = false;
         ei.saw_unreachable = false;
+        ei.saw_inexact_float = false;
         ExprInterpreter::EvalValue eval_simplified = ei.eval(simplified);
         const bool simplified_non_finite = ei.saw_non_finite;
+        const bool simplified_inexact_float = ei.saw_inexact_float;
         if (eval_test.did_overflow || test_non_finite || test_unreachable) {
             continue;
         }
-        if (eval_simplified.did_overflow) {
-            if (simplified_has_sio) {
-                if (verbose) {
-                    std::cerr << "Simplifier introduced signed_integer_overflow on non-overflowing input:\n\n"
-                              << "Original:   " << test << "\n"
-                              << "Value:      " << eval_test << "\n\n"
-                              << "Simplified: " << simplified << "\n\n"
-                              << "Variables:\n";
-                    for (const auto &var : ei.var_env) {
-                        std::cerr << "  " << var.first << " = " << var.second << "\n";
-                    }
+        if (eval_simplified.did_sio) {
+            if (verbose) {
+                std::cerr << "Simplifier introduced signed_integer_overflow on non-overflowing input:\n\n"
+                          << "Original:   " << test << "\n"
+                          << "Value:      " << eval_test << "\n\n"
+                          << "Simplified: " << simplified << "\n\n"
+                          << "Variables:\n";
+                for (const auto &var : ei.var_env) {
+                    std::cerr << "  " << var.first << " = " << var.second << "\n";
                 }
-                return false;
             }
+            return false;
+        }
+        if (eval_simplified.did_overflow) {
             continue;
         }
         if (simplified_non_finite && !eval_simplified.type.is_float()) {
@@ -282,7 +271,7 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
             continue;
         }
 
-        if (proved_true && std::get<uint64_t>(eval_test.lanes[0]) == 0) {
+        if (proved_true && !test_inexact_float && std::get<uint64_t>(eval_test.lanes[0]) == 0) {
             if (verbose) {
                 std::cerr << "can_prove() returned true for a false expression:\n"
                           << "  expr: " << test << "\n";
@@ -300,6 +289,11 @@ bool test_expression(RandomExpressionGenerator &reg, const Expr &test,
                 good = eval_test.is_close(eval_simplified, tol);
             } else {
                 good = (eval_test == eval_simplified);
+                if (!good && (test_inexact_float || simplified_inexact_float)) {
+                    // Non-strict float rewrites can flip a boundary comparison
+                    // or integer truncation when an intermediate float rounds.
+                    continue;
+                }
             }
         }
         if (!good) {

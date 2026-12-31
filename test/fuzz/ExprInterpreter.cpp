@@ -110,6 +110,7 @@ ExprInterpreter::EvalValue ExprInterpreter::apply_unary(Type t, const EvalValue 
             a.lanes[i]);
     }
     res.did_overflow |= a.did_overflow;
+    res.did_sio |= a.did_sio;
     return res;
 }
 
@@ -142,6 +143,7 @@ ExprInterpreter::EvalValue ExprInterpreter::apply_binary(Type t, const EvalValue
             a.lanes[i], b.lanes[i]);
     }
     res.did_overflow |= a.did_overflow || b.did_overflow;
+    res.did_sio |= a.did_sio || b.did_sio;
     return res;
 }
 
@@ -149,6 +151,7 @@ template<typename F>
 ExprInterpreter::EvalValue ExprInterpreter::apply_cmp(Type t, const EvalValue &a, const EvalValue &b, F f) {
     EvalValue res(t);
     res.did_overflow = a.did_overflow || b.did_overflow;
+    res.did_sio = a.did_sio || b.did_sio;
     internal_assert(a.type == b.type);
     for (int i = 0; i < t.lanes(); ++i) {
         res.lanes[i] = std::visit(
@@ -186,17 +189,29 @@ void ExprInterpreter::truncate(EvalValue &v) {
         if (v.type.is_bfloat()) {
             for (int j = 0; j < v.type.lanes(); j++) {
                 double &x = std::get<double>(v.lanes[j]);
-                x = static_cast<double>(bfloat16_t(x));
+                double rounded = static_cast<double>(bfloat16_t(x));
+                if (std::isfinite(x) && rounded != x) {
+                    saw_inexact_float = true;
+                }
+                x = rounded;
             }
         } else if (b == 16) {
             for (int j = 0; j < v.type.lanes(); j++) {
                 double &x = std::get<double>(v.lanes[j]);
-                x = static_cast<double>(float16_t(x));
+                double rounded = static_cast<double>(float16_t(x));
+                if (std::isfinite(x) && rounded != x) {
+                    saw_inexact_float = true;
+                }
+                x = rounded;
             }
         } else if (b == 32) {
             for (int j = 0; j < v.type.lanes(); j++) {
                 double &x = std::get<double>(v.lanes[j]);
-                x = static_cast<double>(static_cast<float>(x));
+                double rounded = static_cast<double>(static_cast<float>(x));
+                if (std::isfinite(x) && rounded != x) {
+                    saw_inexact_float = true;
+                }
+                x = rounded;
             }
         }
         for (int j = 0; j < v.type.lanes(); j++) {
@@ -266,7 +281,7 @@ void ExprInterpreter::visit(const Variable *op) {
 }
 
 void ExprInterpreter::visit(const Cast *op) {
-    result = apply_unary(op->type, eval(op->value), [&op](auto x, bool &overflow) {
+    result = apply_unary(op->type, eval(op->value), [this, &op](auto x, bool &overflow) {
         if constexpr (std::is_floating_point_v<decltype(x)>) {
             if (!op->type.is_float()) {
                 // Guard against C++ UB casting NaN/Inf/out-of-range float to int/uint.
@@ -280,8 +295,22 @@ void ExprInterpreter::visit(const Cast *op) {
                     return decltype(x){0};
                 }
             }
+        } else if (op->type.is_float()) {
+            double d = static_cast<double>(x);
+            if constexpr (std::is_signed_v<decltype(x)>) {
+                if (!(d >= -0x1p63 && d < 0x1p63 && static_cast<int64_t>(d) == x)) {
+                    saw_inexact_float = true;
+                }
+            } else {
+                if (!(d >= 0.0 && d < 0x1p64 && static_cast<uint64_t>(d) == x)) {
+                    saw_inexact_float = true;
+                }
+            }
         }
-        if (has_undefined_overflow(op->type)) {
+        const bool same_width_int_cast = op->value.type().is_int_or_uint() &&
+                                         op->type.is_int_or_uint() &&
+                                         op->value.type().bits() == op->type.bits();
+        if (has_undefined_overflow(op->type) && !same_width_int_cast) {
             if (!op->type.can_represent(x)) {
                 overflow = true;
             }
@@ -324,6 +353,7 @@ void ExprInterpreter::visit(const Reinterpret *op) {
     EvalValue val = eval(op->value);
     result = EvalValue(op->type);
     result.did_overflow = val.did_overflow;
+    result.did_sio = val.did_sio;
 
     int in_lanes = val.type.lanes();
     int in_bits = val.type.bits();
@@ -391,7 +421,16 @@ void ExprInterpreter::visit(const Reinterpret *op) {
 
 void ExprInterpreter::visit(const Add *op) {
     result = apply_binary(op->type, eval(op->a), eval(op->b), [&](auto x, auto y, bool &overflow) -> decltype(x) {
-        if (has_undefined_overflow(op->type)) {
+        if constexpr (std::is_floating_point_v<decltype(x)>) {
+            double s = x + y;
+            if (std::isfinite(s)) {
+                double v = s - x;
+                if ((x - (s - v)) + (y - v) != 0.0) {
+                    saw_inexact_float = true;
+                }
+            }
+            return s;
+        } else if (has_undefined_overflow(op->type)) {
             int64_t r;
             overflow = !add_with_overflow(op->a.type().bits(), x, y, &r);
             return r;
@@ -402,7 +441,16 @@ void ExprInterpreter::visit(const Add *op) {
 }
 void ExprInterpreter::visit(const Sub *op) {
     result = apply_binary(op->type, eval(op->a), eval(op->b), [&](auto x, auto y, bool &overflow) -> decltype(x) {
-        if (has_undefined_overflow(op->type)) {
+        if constexpr (std::is_floating_point_v<decltype(x)>) {
+            double s = x - y;
+            if (std::isfinite(s)) {
+                double v = s - x;
+                if ((x - (s - v)) + (-y - v) != 0.0) {
+                    saw_inexact_float = true;
+                }
+            }
+            return s;
+        } else if (has_undefined_overflow(op->type)) {
             int64_t r;
             overflow = !sub_with_overflow(op->a.type().bits(), x, y, &r);
             return r;
@@ -413,7 +461,13 @@ void ExprInterpreter::visit(const Sub *op) {
 }
 void ExprInterpreter::visit(const Mul *op) {
     result = apply_binary(op->type, eval(op->a), eval(op->b), [&](auto x, auto y, bool &overflow) -> decltype(x) {
-        if (has_undefined_overflow(op->type)) {
+        if constexpr (std::is_floating_point_v<decltype(x)>) {
+            double p = x * y;
+            if (std::isfinite(p) && std::fma(x, y, -p) != 0.0) {
+                saw_inexact_float = true;
+            }
+            return p;
+        } else if (has_undefined_overflow(op->type)) {
             int64_t r;
             overflow = !mul_with_overflow(op->a.type().bits(), x, y, &r);
             return r;
@@ -453,9 +507,13 @@ void ExprInterpreter::visit(const GE *op) {
 }
 
 void ExprInterpreter::visit(const Div *op) {
-    result = apply_binary(op->type, eval(op->a), eval(op->b), [&op](auto x, auto y, bool &overflow) {
+    result = apply_binary(op->type, eval(op->a), eval(op->b), [this, &op](auto x, auto y, bool &overflow) {
         if constexpr (std::is_floating_point_v<decltype(x)>) {
-            return x / y;
+            double q = x / y;
+            if (std::isfinite(q) && std::fma(q, y, -x) != 0.0) {
+                saw_inexact_float = true;
+            }
+            return q;
         } else if constexpr (std::is_signed_v<decltype(x)>) {
             if (y == 0) {
                 return decltype(x){0};
@@ -492,18 +550,29 @@ void ExprInterpreter::visit(const Div *op) {
 }
 
 void ExprInterpreter::visit(const Mod *op) {
-    result = apply_binary(op->type, eval(op->a), eval(op->b), [&op](auto x, auto y, bool &) {
+    result = apply_binary(op->type, eval(op->a), eval(op->b), [this, &op](auto x, auto y, bool &) {
         if constexpr (std::is_floating_point_v<decltype(x)>) {
             // Halide defines float mod via floor division: a % b = a - b * floor(a / b).
             // Avoid host FMA contraction so this matches StrictFloat IEEE rounding.
             if (op->type.bits() <= 32) {
                 float fx = static_cast<float>(x);
                 float fy = static_cast<float>(y);
-                volatile float prod = fy * std::floor(fx / fy);
-                return static_cast<double>(fx - prod);
+                float fl = std::floor(fx / fy);
+                volatile float prod = fy * fl;
+                float r = fx - prod;
+                if (std::isfinite(r) &&
+                    std::fma(-static_cast<double>(fy), static_cast<double>(fl), static_cast<double>(fx)) != static_cast<double>(r)) {
+                    saw_inexact_float = true;
+                }
+                return static_cast<double>(r);
             }
-            volatile double prod = y * std::floor(x / y);
-            return x - prod;
+            double fl = std::floor(x / y);
+            volatile double prod = y * fl;
+            double r = x - prod;
+            if (std::isfinite(r) && std::fma(-y, fl, x) != r) {
+                saw_inexact_float = true;
+            }
+            return r;
         } else if constexpr (std::is_signed_v<decltype(x)>) {
             if (y == 0) return decltype(x){0};
 
@@ -545,6 +614,7 @@ void ExprInterpreter::visit(const And *op) {
     const bool a_needed = b.did_overflow || any_b_true;
     const bool b_needed = a.did_overflow || any_a_true;
     result.did_overflow = (a.did_overflow && a_needed) || (b.did_overflow && b_needed);
+    result.did_sio = (a.did_sio && a_needed) || (b.did_sio && b_needed);
 }
 
 void ExprInterpreter::visit(const Or *op) {
@@ -562,6 +632,7 @@ void ExprInterpreter::visit(const Or *op) {
     const bool a_needed = b.did_overflow || any_b_false;
     const bool b_needed = a.did_overflow || any_a_false;
     result.did_overflow = (a.did_overflow && a_needed) || (b.did_overflow && b_needed);
+    result.did_sio = (a.did_sio && a_needed) || (b.did_sio && b_needed);
 }
 
 void ExprInterpreter::visit(const Not *op) {
@@ -594,6 +665,9 @@ void ExprInterpreter::visit(const Select *op) {
     result.did_overflow = cond.did_overflow ||
                           (any_true && t.did_overflow) ||
                           (any_false && f.did_overflow);
+    result.did_sio = cond.did_sio ||
+                     (any_true && t.did_sio) ||
+                     (any_false && f.did_sio);
 }
 
 void ExprInterpreter::visit(const Load *op) {
@@ -612,6 +686,7 @@ void ExprInterpreter::visit(const Let *op) {
     var_env[op->name] = val;
     result = eval(op->body);
     result.did_overflow |= val.did_overflow;
+    result.did_sio |= val.did_sio;
 
     if (had_old) {
         var_env[op->name] = old;
@@ -624,6 +699,7 @@ void ExprInterpreter::visit(const Ramp *op) {
     EvalValue base = eval(op->base), stride = eval(op->stride);
     result = EvalValue(op->type);
     result.did_overflow = base.did_overflow || stride.did_overflow;
+    result.did_sio = base.did_sio || stride.did_sio;
 
     int n = base.type.lanes();  // The lane-width of the base and stride
 
@@ -665,6 +741,7 @@ void ExprInterpreter::visit(const Broadcast *op) {
     EvalValue val = eval(op->value);
     result = EvalValue(op->type);
     result.did_overflow = val.did_overflow;
+    result.did_sio = val.did_sio;
     int v_lanes = op->value.type().lanes();
     for (int j = 0; j < op->lanes; j++) {
         for (int k = 0; k < v_lanes; k++) {
@@ -684,6 +761,7 @@ void ExprInterpreter::visit(const Shuffle *op) {
     std::vector<Scalar> flat;
     for (const EvalValue &v : vecs) {
         result.did_overflow |= v.did_overflow;
+        result.did_sio |= v.did_sio;
         for (int j = 0; j < v.type.lanes(); j++) {
             flat.push_back(v.lanes[j]);
         }
@@ -703,6 +781,7 @@ void ExprInterpreter::visit(const VectorReduce *op) {
     EvalValue val = eval(op->value);
     result = EvalValue(op->type);
     result.did_overflow |= val.did_overflow;
+    result.did_sio |= val.did_sio;
     int in_lanes = op->value.type().lanes();
     int out_lanes = op->type.lanes();
     int factor = in_lanes / out_lanes;
@@ -791,6 +870,9 @@ void ExprInterpreter::visit(const Call *op) {
         op->is_intrinsic(Call::unreachable)) {
         result = EvalValue(op->type);
         result.did_overflow = true;
+        if (op->is_intrinsic(Call::signed_integer_overflow)) {
+            result.did_sio = true;
+        }
         if (op->is_intrinsic(Call::unreachable)) {
             saw_unreachable = true;
         }
@@ -807,6 +889,7 @@ void ExprInterpreter::visit(const Call *op) {
             result = EvalValue(op->type);
         }
         result.did_overflow |= cond.did_overflow;
+        result.did_sio |= cond.did_sio;
         return;
     }
     if (op->is_strict_float_intrinsic()) {
@@ -824,10 +907,12 @@ void ExprInterpreter::visit(const Call *op) {
         var_args.reserve(op->args.size());
         names.reserve(op->args.size());
         bool arg_overflow = false;
+        bool arg_sio = false;
         const size_t base_id = var_env.size();
         for (size_t i = 0; i < op->args.size(); i++) {
             EvalValue av = eval(op->args[i]);
             arg_overflow |= av.did_overflow;
+            arg_sio |= av.did_sio;
             std::string name = "__ei_intrin_" + std::to_string(base_id) + "_" + std::to_string(i);
             var_env[name] = std::move(av);
             var_args.push_back(Variable::make(op->args[i].type(), name));
@@ -837,6 +922,7 @@ void ExprInterpreter::visit(const Call *op) {
         Expr lower = lower_intrinsic(synthetic.as<Call>());
         result = eval(lower);
         result.did_overflow |= arg_overflow;
+        result.did_sio |= arg_sio;
         for (const std::string &name : names) {
             var_env.erase(name);
         }
@@ -846,9 +932,11 @@ void ExprInterpreter::visit(const Call *op) {
     std::vector<EvalValue> args;
     args.reserve(op->args.size());
     bool any_overflow = false;
+    bool any_sio = false;
     for (const Expr &e : op->args) {
         auto arg_val = eval(e);
         any_overflow |= arg_val.did_overflow;
+        any_sio |= arg_val.did_sio;
         args.push_back(std::move(arg_val));
     }
     result = EvalValue(op->type);
@@ -1097,6 +1185,7 @@ void ExprInterpreter::visit(const Call *op) {
         internal_error << "Unhandled Call intrinsic / function in ExprInterpreter: " << op->name;
     }
     result.did_overflow |= any_overflow;
+    result.did_sio |= any_sio;
 }
 
 }  // namespace Internal
