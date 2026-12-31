@@ -109,42 +109,42 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite(x - y * c0, x + y * fold(-c0), c0 < 0 && -c0 > 0) ||
          rewrite(x - (y + c0), (x - y) - c0) ||
          rewrite((c0 - x) - c1, fold(c0 - c1) - x) ||
-         rewrite(x * y - z * y, (x - z) * y) ||
-         rewrite(x * y - y * z, (x - z) * y) ||
-         rewrite(y * x - z * y, y * (x - z)) ||
-         rewrite(y * x - y * z, y * (x - z)) ||
-         rewrite((u + x * y) - z * y, u + (x - z) * y) ||
-         rewrite((u + x * y) - y * z, u + (x - z) * y) ||
-         rewrite((u + y * x) - z * y, u + y * (x - z)) ||
-         rewrite((u + y * x) - y * z, u + y * (x - z)) ||
-         rewrite((u - x * y) - z * y, u - (x + z) * y) ||
-         rewrite((u - x * y) - y * z, u - (x + z) * y) ||
-         rewrite((u - y * x) - z * y, u - y * (x + z)) ||
-         rewrite((u - y * x) - y * z, u - y * (x + z)) ||
-         rewrite((x * y + u) - z * y, u + (x - z) * y) ||
-         rewrite((x * y + u) - y * z, u + (x - z) * y) ||
-         rewrite((y * x + u) - z * y, u + y * (x - z)) ||
-         rewrite((y * x + u) - y * z, u + y * (x - z)) ||
-         rewrite((x * y - u) - z * y, (x - z) * y - u) ||
-         rewrite((x * y - u) - y * z, (x - z) * y - u) ||
-         rewrite((y * x - u) - z * y, y * (x - z) - u) ||
-         rewrite((y * x - u) - y * z, y * (x - z) - u) ||
-         rewrite(x * y - (u + z * y), (x - z) * y - u) ||
-         rewrite(x * y - (u + y * z), (x - z) * y - u) ||
-         rewrite(y * x - (u + z * y), y * (x - z) - u) ||
-         rewrite(y * x - (u + y * z), y * (x - z) - u) ||
-         rewrite(x * y - (u - z * y), (x + z) * y - u) ||
-         rewrite(x * y - (u - y * z), (x + z) * y - u) ||
-         rewrite(y * x - (u - z * y), y * (x + z) - u) ||
-         rewrite(y * x - (u - y * z), y * (x + z) - u) ||
-         rewrite(x * y - (z * y + u), (x - z) * y - u) ||
-         rewrite(x * y - (y * z + u), (x - z) * y - u) ||
-         rewrite(y * x - (z * y + u), y * (x - z) - u) ||
-         rewrite(y * x - (y * z + u), y * (x - z) - u) ||
-         rewrite(x * y - (z * y - u), (x - z) * y + u) ||
-         rewrite(x * y - (y * z - u), (x - z) * y + u) ||
-         rewrite(y * x - (z * y - u), y * (x - z) + u) ||
-         rewrite(y * x - (y * z - u), y * (x - z) + u) ||
+         rewrite(x * y - z * y, (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - y * z, (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - z * y, y * (x - z), !const_sub_overflows(x, z)) ||
+         rewrite(y * x - y * z, y * (x - z), !const_sub_overflows(x, z)) ||
+         rewrite((u + x * y) - z * y, u + (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite((u + x * y) - y * z, u + (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite((u + y * x) - z * y, u + y * (x - z), !const_sub_overflows(x, z)) ||
+         rewrite((u + y * x) - y * z, u + y * (x - z), !const_sub_overflows(x, z)) ||
+         rewrite((u - x * y) - z * y, u - (x + z) * y, !const_add_overflows(x, z)) ||
+         rewrite((u - x * y) - y * z, u - (x + z) * y, !const_add_overflows(x, z)) ||
+         rewrite((u - y * x) - z * y, u - y * (x + z), !const_add_overflows(x, z)) ||
+         rewrite((u - y * x) - y * z, u - y * (x + z), !const_add_overflows(x, z)) ||
+         rewrite((x * y + u) - z * y, u + (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite((x * y + u) - y * z, u + (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite((y * x + u) - z * y, u + y * (x - z), !const_sub_overflows(x, z)) ||
+         rewrite((y * x + u) - y * z, u + y * (x - z), !const_sub_overflows(x, z)) ||
+         rewrite((x * y - u) - z * y, (x - z) * y - u, !const_sub_overflows(x, z)) ||
+         rewrite((x * y - u) - y * z, (x - z) * y - u, !const_sub_overflows(x, z)) ||
+         rewrite((y * x - u) - z * y, y * (x - z) - u, !const_sub_overflows(x, z)) ||
+         rewrite((y * x - u) - y * z, y * (x - z) - u, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - (u + z * y), (x - z) * y - u, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - (u + y * z), (x - z) * y - u, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - (u + z * y), y * (x - z) - u, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - (u + y * z), y * (x - z) - u, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - (u - z * y), (x + z) * y - u, !const_add_overflows(x, z)) ||
+         rewrite(x * y - (u - y * z), (x + z) * y - u, !const_add_overflows(x, z)) ||
+         rewrite(y * x - (u - z * y), y * (x + z) - u, !const_add_overflows(x, z)) ||
+         rewrite(y * x - (u - y * z), y * (x + z) - u, !const_add_overflows(x, z)) ||
+         rewrite(x * y - (z * y + u), (x - z) * y - u, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - (y * z + u), (x - z) * y - u, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - (z * y + u), y * (x - z) - u, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - (y * z + u), y * (x - z) - u, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - (z * y - u), (x - z) * y + u, !const_sub_overflows(x, z)) ||
+         rewrite(x * y - (y * z - u), (x - z) * y + u, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - (z * y - u), y * (x - z) + u, !const_sub_overflows(x, z)) ||
+         rewrite(y * x - (y * z - u), y * (x - z) + u, !const_sub_overflows(x, z)) ||
          rewrite((x + y) - (x + z), y - z) ||
          rewrite((x + y) - (z + x), y - z) ||
          rewrite((y + x) - (x + z), y - z) ||

@@ -212,20 +212,20 @@ Expr Simplify::visit(const Div *op, ExprInfo *info) {
            (denominator_non_zero &&
             (rewrite((x + y) / x, y / x + 1) ||
              rewrite((y + x) / x, y / x + 1) ||
-             rewrite((x - y) / x, (-y) / x + 1) ||
+             rewrite((x - y) / x, (-y) / x + 1, !const_sub_overflows(0, y)) ||
              rewrite((y - x) / x, y / x - 1) ||
-             rewrite(((x + y) + z) / x, (y + z) / x + 1) ||
-             rewrite(((y + x) + z) / x, (y + z) / x + 1) ||
-             rewrite((z + (x + y)) / x, (z + y) / x + 1) ||
-             rewrite((z + (y + x)) / x, (z + y) / x + 1) ||
+             rewrite(((x + y) + z) / x, (y + z) / x + 1, !const_add_overflows(y, z)) ||
+             rewrite(((y + x) + z) / x, (y + z) / x + 1, !const_add_overflows(y, z)) ||
+             rewrite((z + (x + y)) / x, (z + y) / x + 1, !const_add_overflows(z, y)) ||
+             rewrite((z + (y + x)) / x, (z + y) / x + 1, !const_add_overflows(z, y)) ||
              rewrite((x * y) / x, y) ||
              rewrite((y * x) / x, y) ||
              rewrite((x * y + z) / x, y + z / x) ||
              rewrite((y * x + z) / x, y + z / x) ||
              rewrite((z + x * y) / x, z / x + y) ||
              rewrite((z + y * x) / x, z / x + y) ||
-             rewrite((x * y - z) / x, y + (-z) / x) ||
-             rewrite((y * x - z) / x, y + (-z) / x) ||
+             rewrite((x * y - z) / x, y + (-z) / x, !const_sub_overflows(0, z)) ||
+             rewrite((y * x - z) / x, y + (-z) / x, !const_sub_overflows(0, z)) ||
              rewrite((z - x * y) / x, z / x - y) ||
              rewrite((z - y * x) / x, z / x - y) ||
              false)) ||

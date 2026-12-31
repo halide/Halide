@@ -251,17 +251,17 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(select(x, y + c0, z), y), select(x, y, max(y, z)), c0 < 0) ||
            rewrite(max(select(x, y + c0, z), y), select(x, y + c0, max(y, z)), c0 > 0) ||
 
-           rewrite(max(max(x, y) + c0, x), max(x, y + c0), c0 < 0) ||
-           rewrite(max(max(x, y + z), (w + z) + u), max(x, max(y, w + u) + z)) ||
-           rewrite(max(max(y + z, x), (w + z) + u), max(x, max(y, w + u) + z)) ||
+           rewrite(max(max(x, y) + c0, x), max(x, y + c0), c0 < 0 && !const_add_overflows(y, c0)) ||
+           rewrite(max(max(x, y + z), (w + z) + u), max(x, max(y, w + u) + z), !const_add_overflows(w, u)) ||
+           rewrite(max(max(y + z, x), (w + z) + u), max(x, max(y, w + u) + z), !const_add_overflows(w, u)) ||
 
            rewrite(max(max(x, y) + c0, x), max(x, y) + c0, c0 > 0) ||
-           rewrite(max(max(y, x) + c0, x), max(y + c0, x), c0 < 0) ||
+           rewrite(max(max(y, x) + c0, x), max(y + c0, x), c0 < 0 && !const_add_overflows(y, c0)) ||
            rewrite(max(max(y, x) + c0, x), max(y, x) + c0, c0 > 0) ||
 
-           rewrite(max(x, max(x, y) + c0), max(x, y + c0), c0 < 0) ||
+           rewrite(max(x, max(x, y) + c0), max(x, y + c0), c0 < 0 && !const_add_overflows(y, c0)) ||
            rewrite(max(x, max(x, y) + c0), max(x, y) + c0, c0 > 0) ||
-           rewrite(max(x, max(y, x) + c0), max(x, y + c0), c0 < 0) ||
+           rewrite(max(x, max(y, x) + c0), max(x, y + c0), c0 < 0 && !const_add_overflows(y, c0)) ||
            rewrite(max(x, max(y, x) + c0), max(x, y) + c0, c0 > 0) ||
 
            rewrite(max(x + c0, c1), max(x, fold(c1 - c0)) + c0) ||

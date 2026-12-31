@@ -206,18 +206,18 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
            rewrite((y - x) / c0 + x, (y + fold(c0 - 1) * x) / c0, c0 != 0) ||
            rewrite((x + y) / c0 + x, (fold(c0 + 1) * x + y) / c0, c0 != 0) ||
            rewrite((y + x) / c0 + x, (y + fold(c0 + 1) * x) / c0, c0 != 0) ||
-           rewrite(min(x, y - z) + z, min(x + z, y)) ||
-           rewrite(min(y - z, x) + z, min(y, x + z)) ||
-           rewrite(min(x, y + c0) + c1, min(x + c1, y), c0 + c1 == 0) ||
-           rewrite(min(y + c0, x) + c1, min(y, x + c1), c0 + c1 == 0) ||
-           rewrite(z + min(x, y - z), min(z + x, y)) ||
-           rewrite(z + min(y - z, x), min(y, z + x)) ||
-           rewrite(z + max(x, y - z), max(z + x, y)) ||
-           rewrite(z + max(y - z, x), max(y, z + x)) ||
-           rewrite(max(x, y - z) + z, max(x + z, y)) ||
-           rewrite(max(y - z, x) + z, max(y, x + z)) ||
-           rewrite(max(x, y + c0) + c1, max(x + c1, y), c0 + c1 == 0) ||
-           rewrite(max(y + c0, x) + c1, max(y, x + c1), c0 + c1 == 0) ||
+           rewrite(min(x, y - z) + z, min(x + z, y), !const_add_overflows(x, z)) ||
+           rewrite(min(y - z, x) + z, min(y, x + z), !const_add_overflows(x, z)) ||
+           rewrite(min(x, y + c0) + c1, min(x + c1, y), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+           rewrite(min(y + c0, x) + c1, min(y, x + c1), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+           rewrite(z + min(x, y - z), min(z + x, y), !const_add_overflows(z, x)) ||
+           rewrite(z + min(y - z, x), min(y, z + x), !const_add_overflows(z, x)) ||
+           rewrite(z + max(x, y - z), max(z + x, y), !const_add_overflows(z, x)) ||
+           rewrite(z + max(y - z, x), max(y, z + x), !const_add_overflows(z, x)) ||
+           rewrite(max(x, y - z) + z, max(x + z, y), !const_add_overflows(x, z)) ||
+           rewrite(max(y - z, x) + z, max(y, x + z), !const_add_overflows(x, z)) ||
+           rewrite(max(x, y + c0) + c1, max(x + c1, y), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+           rewrite(max(y + c0, x) + c1, max(y, x + c1), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
            rewrite(max(x, y) + min(x, y), x + y) ||
            rewrite(max(x, y) + min(y, x), x + y) ||
 

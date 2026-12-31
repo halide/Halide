@@ -251,17 +251,17 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(select(x, y + c0, z), y), select(x, y + c0, min(y, z)), c0 < 0) ||
            rewrite(min(select(x, y + c0, z), y), select(x, y, min(y, z)), c0 > 0) ||
 
-           rewrite(min(min(x, y) + c0, x), min(x, y + c0), c0 > 0) ||
-           rewrite(min(min(x, y + z), (w + z) + u), min(x, min(y, w + u) + z)) ||
-           rewrite(min(min(y + z, x), (w + z) + u), min(x, min(y, w + u) + z)) ||
+           rewrite(min(min(x, y) + c0, x), min(x, y + c0), c0 > 0 && !const_add_overflows(y, c0)) ||
+           rewrite(min(min(x, y + z), (w + z) + u), min(x, min(y, w + u) + z), !const_add_overflows(w, u)) ||
+           rewrite(min(min(y + z, x), (w + z) + u), min(x, min(y, w + u) + z), !const_add_overflows(w, u)) ||
 
            rewrite(min(min(x, y) + c0, x), min(x, y) + c0, c0 < 0) ||
-           rewrite(min(min(y, x) + c0, x), min(y + c0, x), c0 > 0) ||
+           rewrite(min(min(y, x) + c0, x), min(y + c0, x), c0 > 0 && !const_add_overflows(y, c0)) ||
            rewrite(min(min(y, x) + c0, x), min(y, x) + c0, c0 < 0) ||
 
-           rewrite(min(x, min(x, y) + c0), min(x, y + c0), c0 > 0) ||
+           rewrite(min(x, min(x, y) + c0), min(x, y + c0), c0 > 0 && !const_add_overflows(y, c0)) ||
            rewrite(min(x, min(x, y) + c0), min(x, y) + c0, c0 < 0) ||
-           rewrite(min(x, min(y, x) + c0), min(x, y + c0), c0 > 0) ||
+           rewrite(min(x, min(y, x) + c0), min(x, y + c0), c0 > 0 && !const_add_overflows(y, c0)) ||
            rewrite(min(x, min(y, x) + c0), min(x, y) + c0, c0 < 0) ||
 
            rewrite(min(x + c0, c1), min(x, fold(c1 - c0)) + c0) ||
