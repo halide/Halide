@@ -206,8 +206,11 @@ bool test_codegen(std::vector<Param<int>> &params,
         }
         f.compile_jit(target);
     } catch (const CompileError &err) {
-        // Halide intentionally rejects floating-point division by a constant 0.
-        if (std::string(err.what()).find("Division by constant zero") != std::string::npos) {
+        // Halide intentionally rejects floating-point division by constant 0
+        // and constant-folded signed integer overflow in int32/int64.
+        std::string msg = err.what();
+        if (msg.find("Division by constant zero") != std::string::npos ||
+            msg.find("Signed integer overflow") != std::string::npos) {
             return true;
         }
         if (verbose) {
