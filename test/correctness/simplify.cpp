@@ -3326,6 +3326,19 @@ int main(int argc, char **argv) {
         check(e, e);
     }
 
+    // 2-arg if_then_else with unreachable true branch simplifies to zero, and
+    // 3-arg if_then_else propagates ExprInfo from the surviving branch.
+    {
+        Expr unr = Call::make(UInt(16), Call::unreachable, {}, Call::PureIntrinsic);
+        Expr e2 = Call::make(UInt(16), Call::if_then_else, {x != 0, unr}, Call::PureIntrinsic);
+        check(e2, make_const(UInt(16), 0));
+
+        Expr e3 = Call::make(Int(32), Call::if_then_else,
+                             {x != 0, Call::make(Int(32), Call::unreachable, {}, Call::PureIntrinsic), 5},
+                             Call::PureIntrinsic);
+        check(e3 + 3, 8);
+    }
+
     printf("Success!\n");
 
     return 0;

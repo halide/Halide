@@ -686,10 +686,11 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
                 return mutate(make_zero(op->type), info);
             }
         } else {
-            Expr true_value = mutate(op->args[1], nullptr);
+            ExprInfo true_info, false_info;
+            Expr true_value = mutate(op->args[1], &true_info);
             bool true_unreachable = in_unreachable;
             in_unreachable = false;
-            Expr false_value = op->args.size() == 3 ? mutate(op->args[2], nullptr) : Expr();
+            Expr false_value = op->args.size() == 3 ? mutate(op->args[2], &false_info) : Expr();
             bool false_unreachable = in_unreachable;
 
             if (true_unreachable && false_unreachable) {
@@ -697,8 +698,18 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
             }
             in_unreachable = false;
             if (true_unreachable) {
-                return false_value;
+                if (op->args.size() == 3) {
+                    if (info) {
+                        *info = false_info;
+                    }
+                    return false_value;
+                } else {
+                    return mutate(make_zero(op->type), info);
+                }
             } else if (false_unreachable) {
+                if (info) {
+                    *info = true_info;
+                }
                 return true_value;
             }
 
