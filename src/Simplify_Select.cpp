@@ -112,59 +112,59 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          rewrite(select(x, (y + z) + u, w + y), y + select(x, z + u, w)) ||
          rewrite(select(x, (y + z) - u, w + y), y + select(x, z - u, w)) ||
          rewrite(select(x, u + (y + z), w + y), y + select(x, u + z, w)) ||
-         rewrite(select(x, y + z, (w + y) + u), y + select(x, z, w + u)) ||
-         rewrite(select(x, y + z, (w + y) - u), y + select(x, z, w - u)) ||
-         rewrite(select(x, y + z, u + (w + y)), y + select(x, z, u + w)) ||
+         rewrite(select(x, y + z, (w + y) + u), y + select(x, z, w + u), !const_add_overflows(w, u)) ||
+         rewrite(select(x, y + z, (w + y) - u), y + select(x, z, w - u), !const_sub_overflows(w, u)) ||
+         rewrite(select(x, y + z, u + (w + y)), y + select(x, z, u + w), !const_add_overflows(u, w)) ||
 
-         rewrite(select(x, (z + y) + u, y + w), y + select(x, z + u, w)) ||
-         rewrite(select(x, (z + y) - u, y + w), y + select(x, z - u, w)) ||
-         rewrite(select(x, u + (z + y), y + w), y + select(x, u + z, w)) ||
-         rewrite(select(x, z + y, (y + w) + u), y + select(x, z, w + u)) ||
-         rewrite(select(x, z + y, (y + w) - u), y + select(x, z, w - u)) ||
-         rewrite(select(x, z + y, u + (y + w)), y + select(x, z, u + w)) ||
+         rewrite(select(x, (z + y) + u, y + w), y + select(x, z + u, w), !const_add_overflows(z, u)) ||
+         rewrite(select(x, (z + y) - u, y + w), y + select(x, z - u, w), !const_sub_overflows(z, u)) ||
+         rewrite(select(x, u + (z + y), y + w), y + select(x, u + z, w), !const_add_overflows(u, z)) ||
+         rewrite(select(x, z + y, (y + w) + u), y + select(x, z, w + u), !const_add_overflows(w, u)) ||
+         rewrite(select(x, z + y, (y + w) - u), y + select(x, z, w - u), !const_sub_overflows(w, u)) ||
+         rewrite(select(x, z + y, u + (y + w)), y + select(x, z, u + w), !const_add_overflows(u, w)) ||
 
-         rewrite(select(x, (z + y) + u, w + y), select(x, z + u, w) + y) ||
-         rewrite(select(x, (z + y) - u, w + y), select(x, z - u, w) + y) ||
-         rewrite(select(x, u + (z + y), w + y), select(x, u + z, w) + y) ||
-         rewrite(select(x, z + y, (w + y) + u), select(x, z, w + u) + y) ||
-         rewrite(select(x, z + y, (w + y) - u), select(x, z, w - u) + y) ||
-         rewrite(select(x, z + y, u + (w + y)), select(x, z, u + w) + y) ||
-         rewrite(select(x, y + (z - w), u - w), select(x, y + z, u) - w) ||
-         rewrite(select(x, (y - z) + w, u - z), select(x, w + y, u) - z) ||
+         rewrite(select(x, (z + y) + u, w + y), select(x, z + u, w) + y, !const_add_overflows(z, u)) ||
+         rewrite(select(x, (z + y) - u, w + y), select(x, z - u, w) + y, !const_sub_overflows(z, u)) ||
+         rewrite(select(x, u + (z + y), w + y), select(x, u + z, w) + y, !const_add_overflows(u, z)) ||
+         rewrite(select(x, z + y, (w + y) + u), select(x, z, w + u) + y, !const_add_overflows(w, u)) ||
+         rewrite(select(x, z + y, (w + y) - u), select(x, z, w - u) + y, !const_sub_overflows(w, u)) ||
+         rewrite(select(x, z + y, u + (w + y)), select(x, z, u + w) + y, !const_add_overflows(u, w)) ||
+         rewrite(select(x, y + (z - w), u - w), select(x, y + z, u) - w, !const_add_overflows(y, z)) ||
+         rewrite(select(x, (y - z) + w, u - z), select(x, w + y, u) - z, !const_add_overflows(w, y)) ||
 
-         rewrite(select(x, (y + z) + u, y), y + select(x, z + u, 0)) ||
-         rewrite(select(x, (z + y) + u, y), y + select(x, z + u, 0)) ||
-         rewrite(select(x, (y + z) - u, y), y + select(x, z - u, 0)) ||
-         rewrite(select(x, (z + y) - u, y), y + select(x, z - u, 0)) ||
-         rewrite(select(x, u + (y + z), y), y + select(x, u + z, 0)) ||
-         rewrite(select(x, u + (z + y), y), y + select(x, u + z, 0)) ||
+         rewrite(select(x, (y + z) + u, y), y + select(x, z + u, 0), !const_add_overflows(z, u)) ||
+         rewrite(select(x, (z + y) + u, y), y + select(x, z + u, 0), !const_add_overflows(z, u)) ||
+         rewrite(select(x, (y + z) - u, y), y + select(x, z - u, 0), !const_sub_overflows(z, u)) ||
+         rewrite(select(x, (z + y) - u, y), y + select(x, z - u, 0), !const_sub_overflows(z, u)) ||
+         rewrite(select(x, u + (y + z), y), y + select(x, u + z, 0), !const_add_overflows(u, z)) ||
+         rewrite(select(x, u + (z + y), y), y + select(x, u + z, 0), !const_add_overflows(u, z)) ||
 
-         rewrite(select(x, y, (y + z) + u), y + select(x, 0, z + u)) ||
-         rewrite(select(x, y, (z + y) + u), y + select(x, 0, z + u)) ||
-         rewrite(select(x, y, (y + z) - u), y + select(x, 0, z - u)) ||
-         rewrite(select(x, y, (z + y) - u), y + select(x, 0, z - u)) ||
-         rewrite(select(x, y, u + (y + z)), y + select(x, 0, u + z)) ||
-         rewrite(select(x, y, u + (z + y)), y + select(x, 0, u + z)) ||
+         rewrite(select(x, y, (y + z) + u), y + select(x, 0, z + u), !const_add_overflows(z, u)) ||
+         rewrite(select(x, y, (z + y) + u), y + select(x, 0, z + u), !const_add_overflows(z, u)) ||
+         rewrite(select(x, y, (y + z) - u), y + select(x, 0, z - u), !const_sub_overflows(z, u)) ||
+         rewrite(select(x, y, (z + y) - u), y + select(x, 0, z - u), !const_sub_overflows(z, u)) ||
+         rewrite(select(x, y, u + (y + z)), y + select(x, 0, u + z), !const_add_overflows(u, z)) ||
+         rewrite(select(x, y, u + (z + y)), y + select(x, 0, u + z), !const_add_overflows(u, z)) ||
 
-         rewrite(select(x, (y + z) + w, (u + y) + v), y + select(x, z + w, u + v)) ||
-         rewrite(select(x, (y - z) + w, (u + y) + v), y + select(x, w - z, u + v)) ||
+         rewrite(select(x, (y + z) + w, (u + y) + v), y + select(x, z + w, u + v), !const_add_overflows(z, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y - z) + w, (u + y) + v), y + select(x, w - z, u + v), !const_sub_overflows(w, z) && !const_add_overflows(u, v)) ||
 
-         rewrite(select(x, y + (z + w), u + (v + w)), w + select(x, z + y, u + v)) ||
-         rewrite(select(x, y + (z + w), u + (v + z)), z + select(x, y + w, u + v)) ||
-         rewrite(select(x, y + (z + w), u + (w + v)), w + select(x, z + y, u + v)) ||
-         rewrite(select(x, y + (z + w), u + (z + v)), z + select(x, y + w, u + v)) ||
-         rewrite(select(x, y + (z + w), (u + w) + v), w + select(x, z + y, u + v)) ||
-         rewrite(select(x, y + (z + w), (u + z) + v), z + select(x, y + w, u + v)) ||
-         rewrite(select(x, y + (z + w), (w + u) + v), w + select(x, z + y, v + u)) ||
-         rewrite(select(x, y + (z + w), (z + u) + v), z + select(x, y + w, v + u)) ||
-         rewrite(select(x, (y + z) + w, u + (v + y)), y + select(x, z + w, u + v)) ||
-         rewrite(select(x, (y + z) + w, u + (v + z)), z + select(x, y + w, u + v)) ||
-         rewrite(select(x, (y + z) + w, u + (y + v)), y + select(x, z + w, u + v)) ||
-         rewrite(select(x, (y + z) + w, u + (z + v)), z + select(x, y + w, u + v)) ||
-         rewrite(select(x, (y + z) + w, (u + y) + v), y + select(x, z + w, u + v)) ||
-         rewrite(select(x, (y + z) + w, (u + z) + v), z + select(x, y + w, u + v)) ||
-         rewrite(select(x, (y + z) + w, (y + u) + v), y + select(x, z + w, v + u)) ||
-         rewrite(select(x, (y + z) + w, (z + u) + v), z + select(x, y + w, v + u)) ||
+         rewrite(select(x, y + (z + w), u + (v + w)), w + select(x, z + y, u + v), !const_add_overflows(z, y) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, y + (z + w), u + (v + z)), z + select(x, y + w, u + v), !const_add_overflows(y, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, y + (z + w), u + (w + v)), w + select(x, z + y, u + v), !const_add_overflows(z, y) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, y + (z + w), u + (z + v)), z + select(x, y + w, u + v), !const_add_overflows(y, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, y + (z + w), (u + w) + v), w + select(x, z + y, u + v), !const_add_overflows(z, y) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, y + (z + w), (u + z) + v), z + select(x, y + w, u + v), !const_add_overflows(y, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, y + (z + w), (w + u) + v), w + select(x, z + y, v + u), !const_add_overflows(z, y) && !const_add_overflows(v, u)) ||
+         rewrite(select(x, y + (z + w), (z + u) + v), z + select(x, y + w, v + u), !const_add_overflows(y, w) && !const_add_overflows(v, u)) ||
+         rewrite(select(x, (y + z) + w, u + (v + y)), y + select(x, z + w, u + v), !const_add_overflows(z, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y + z) + w, u + (v + z)), z + select(x, y + w, u + v), !const_add_overflows(y, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y + z) + w, u + (y + v)), y + select(x, z + w, u + v), !const_add_overflows(z, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y + z) + w, u + (z + v)), z + select(x, y + w, u + v), !const_add_overflows(y, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y + z) + w, (u + y) + v), y + select(x, z + w, u + v), !const_add_overflows(z, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y + z) + w, (u + z) + v), z + select(x, y + w, u + v), !const_add_overflows(y, w) && !const_add_overflows(u, v)) ||
+         rewrite(select(x, (y + z) + w, (y + u) + v), y + select(x, z + w, v + u), !const_add_overflows(z, w) && !const_add_overflows(v, u)) ||
+         rewrite(select(x, (y + z) + w, (z + u) + v), z + select(x, y + w, v + u), !const_add_overflows(y, w) && !const_add_overflows(v, u)) ||
 
          rewrite(select(x, select(y, z, w), select(y, u, w)), select(y, select(x, z, u), w)) ||
          rewrite(select(x, select(y, z, w), select(y, z, u)), select(y, z, select(x, w, u))) ||

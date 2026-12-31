@@ -193,10 +193,10 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite(transpose(x, c0) + transpose(y, c0), transpose(x + y, c0)) ||
 
          (no_overflow(op->type) &&
-          (rewrite(x + x * y, x * (y + 1)) ||
-           rewrite(x + y * x, (y + 1) * x) ||
-           rewrite(x * y + x, x * (y + 1)) ||
-           rewrite(y * x + x, (y + 1) * x, !is_const(x)) ||
+          (rewrite(x + x * y, x * (y + 1), !const_add_overflows(y, 1)) ||
+           rewrite(x + y * x, (y + 1) * x, !const_add_overflows(y, 1)) ||
+           rewrite(x * y + x, x * (y + 1), !const_add_overflows(y, 1)) ||
+           rewrite(y * x + x, (y + 1) * x, !is_const(x) && !const_add_overflows(y, 1)) ||
 
            rewrite(x + (x + y) / c0, (fold(c0 + 1) * x + y) / c0, c0 != 0) ||
            rewrite(x + (y + x) / c0, (fold(c0 + 1) * x + y) / c0, c0 != 0) ||
