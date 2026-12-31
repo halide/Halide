@@ -120,14 +120,20 @@ HALIDE_NEVER_INLINE Body Simplify::simplify_let_inner(const LetOrLetStmt *op, Ex
         debug(4) << "simplify let " << op->name << " = " << f.value << " in...\n";
 
         // A variable with no let binding of its own (e.g. a loop variable)
-        // scaled by a constant is as cheap to push into the uses as a bare
-        // variable: substituting it cannot pull in yet another let value.
-        auto free_var_times_const = [&](const Expr &e) {
-            const Mul *m = e.as<Mul>();
-            if (!m || !is_const(m->b)) {
-                return false;
+        // scaled by a constant, or modulo a constant, is as cheap to push into
+        // the uses as a bare variable: substituting it cannot pull in yet
+        // another let value. The modulo shows up as the remainder of an
+        // align_bounds, which has to meet the unreduced variable in the uses to
+        // cancel.
+        auto free_var_and_const = [&](const Expr &e) {
+            const Variable *v = nullptr;
+            const Mul *mul = e.as<Mul>();
+            const Mod *mod = e.as<Mod>();
+            if (mul && is_const(mul->b)) {
+                v = mul->a.as<Variable>();
+            } else if (mod && is_const(mod->b)) {
+                v = mod->a.as<Variable>();
             }
-            const Variable *v = m->a.as<Variable>();
             return v && !var_info.contains(v->name);
         };
 
@@ -170,13 +176,13 @@ HALIDE_NEVER_INLINE Body Simplify::simplify_let_inner(const LetOrLetStmt *op, Ex
             } else if (add && var_a) {
                 replacement = substitute(f.new_name, Add::make(add->a, new_var), replacement);
                 f.new_value = add->b;
-            } else if (add && free_var_times_const(add->b)) {
+            } else if (add && free_var_and_const(add->b)) {
                 replacement = substitute(f.new_name, Add::make(new_var, add->b), replacement);
                 f.new_value = add->a;
-            } else if (add && free_var_times_const(add->a)) {
+            } else if (add && free_var_and_const(add->a)) {
                 replacement = substitute(f.new_name, Add::make(add->a, new_var), replacement);
                 f.new_value = add->b;
-            } else if (sub && free_var_times_const(sub->b)) {
+            } else if (sub && free_var_and_const(sub->b)) {
                 replacement = substitute(f.new_name, Sub::make(new_var, sub->b), replacement);
                 f.new_value = sub->a;
             } else if (mul && (is_const(mul->b) || var_b)) {

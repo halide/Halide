@@ -15,6 +15,10 @@
 // rule in Simplify_Add.cpp). And the vectorized loop has to be deinterleaved
 // by the period, so that each of the resulting slices has a phase of its own
 // (see Deinterleave.cpp).
+//
+// Neither may depend on knowing that the offset lies within [0, period).
+// align_bounds reduces the offset modulo the period, so then the simplifier has
+// to cancel off % period against off.
 
 using namespace Halide;
 using namespace Halide::Internal;
@@ -33,7 +37,7 @@ public:
     int mux_count{0};
 };
 
-int test(int period, bool gpu) {
+int test(int period, bool gpu, bool bounded_offset) {
     const int width = 1024;
     // The tile has to be a whole number of periods for the phase to be the
     // same in every tile, and the vector a whole number of periods for each
@@ -43,7 +47,9 @@ int test(int period, bool gpu) {
 
     Var x{"x"}, xo{"xo"}, xi{"xi"}, xio{"xio"}, xii{"xii"};
     Param<int> off{"off"};
-    off.set_range(0, period - 1);
+    if (bounded_offset) {
+        off.set_range(0, period - 1);
+    }
 
     // One phase per position in the pattern.
     std::vector<Expr> phases;
@@ -101,13 +107,17 @@ int test(int period, bool gpu) {
         MuxCounter checker;
         m.functions().front().body.accept(&checker);
         if (checker.mux_count != 0) {
-            printf("Period %d: expected 0 muxes, got %d\n", period, checker.mux_count);
+            printf("Period %d (%s offset): expected 0 muxes, got %d\n",
+                   period, bounded_offset ? "bounded" : "unbounded", checker.mux_count);
             return 1;
         }
     }
 
-    // And it still has to compute the right thing.
-    for (int o = 0; o < period; o++) {
+    // And it still has to compute the right thing. Without a declared range,
+    // that includes offsets outside of the pattern.
+    const int min_offset = bounded_offset ? 0 : -period - 1;
+    const int max_offset = bounded_offset ? period - 1 : 2 * period;
+    for (int o = min_offset; o <= max_offset; o++) {
         off.set(o);
         Buffer<int> result = p.realize({width});
         result.copy_to_host();
@@ -129,13 +139,15 @@ int main(int argc, char **argv) {
     // Bayer, a three-phase pattern, and X-Trans.
     bool gpu = get_jit_target_from_environment().has_gpu_feature();
     for (int period : {2, 3, 6}) {
-        if (test(period, false) != 0) {
-            return 1;
-        }
-        if (gpu) {
-            printf("Testing the GPU schedule, period %d\n", period);
-            if (test(period, true) != 0) {
+        for (bool bounded_offset : {true, false}) {
+            if (test(period, false, bounded_offset) != 0) {
                 return 1;
+            }
+            if (gpu) {
+                printf("Testing the GPU schedule, period %d\n", period);
+                if (test(period, true, bounded_offset) != 0) {
+                    return 1;
+                }
             }
         }
     }

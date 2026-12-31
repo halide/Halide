@@ -278,6 +278,34 @@ void check_algebra() {
     check(((x + 3) / 8) * 8 < x - y, y < (x + 3) % 8 + (-3));
     check(((x + 3) / 8) * 8 < x, 3 < (x + 3) % 8);
 
+    // A value cancels against itself modulo a constant. This is what resolves
+    // the phase of a loop aligned to a runtime offset.
+    check(x - x % 4, (x / 4) * 4);
+    check(x % 4 - x, (x / 4) * -4);
+    check((x % 4 + y) - x, y - (x / 4) * 4);
+    check((y + x % 4) - x, y - (x / 4) * 4);
+    check((x % 4 - x) % 4, 0);
+    check((x % 6 - x) % 3, 0);
+    check((x % 4 - x + 3) % 4, 3);
+    check((y * 4 + x % 4 + 1 - x) % 4, 1);
+    check((((y - x % 4) / 4) * 4 + x % 4 + 1 - x) % 4, 1);
+    check((x % 2 - x) % 2, 0);
+    check((x % 6 + x) % 2, 0);
+    check((x % 2 + x + 1) % 2, 1);
+    check((x % 2 + y + x) % 2, y % 2);
+    check((y * z + x % 2 + x) % 2, (y * z) % 2);
+    check((x % 3 + x) % 2, (x % 3 + x) % 2);
+    // An inner modulo by a multiple of the outer one drops out, whatever it is
+    // combined with.
+    check((x % 8 + y) % 4, (x + y) % 4);
+    check((y * z + x % 6) % 3, (y * z + x) % 3);
+    check((x % 8 - y) % 4, (x - y) % 4);
+    check((y - x % 8) % 4, (y - x) % 4);
+    check((x % 6 + y) % 4, (x % 6 + y) % 4);
+    // Also when the two are on either side of a let.
+    check(Let::make("w", ((y - x % 4) / 4) * 4 + x % 4, (w - x + 3) % 4 + w * z),
+          (((y - x % 4) / 4) * 4 + x % 4) * z + 3);
+
     check(x * 0, 0);
     check(0 * x, 0);
     check(x * 1, x);

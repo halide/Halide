@@ -29,15 +29,17 @@ T produce_mux_argument(int i, const T &x, const T &y) {
     return x * (i % 3) * 3 + y * (i % 3);
 }
 
-int test(bool gpu) {
+int test(bool gpu, bool bounded_offset) {
     Var c{"c"};
     Var x{"x"}, xo{"xo"}, xi{"xi"};
     Var y{"y"}, yo{"yo"}, yi{"yi"};
     Var xio{"xio"}, xii{"xii"}, yio{"yio"}, yii{"yii"};
     Func f("f"), R("R"), G("G"), B("B");
     Param<int> offset_x{"offset_x"}, offset_y{"offset_y"};
-    offset_x.set_range(0, 2);
-    offset_y.set_range(0, 2);
+    if (bounded_offset) {
+        offset_x.set_range(0, 2);
+        offset_y.set_range(0, 2);
+    }
     auto idx = [](const auto &x, const auto &y, const auto &offset_x, const auto &offset_y) {
         return (3 * ((y - offset_y) % 3)) + ((x - offset_x) % 3);
     };
@@ -136,8 +138,12 @@ int test(bool gpu) {
     }
 
     const int W = 32, H = 32;
-    for (int oy = 0; oy < 3; oy++) {
-        for (int ox = 0; ox < 3; ox++) {
+    // Without a declared range, any offset has to work, not only those within
+    // the pattern.
+    const int min_offset = bounded_offset ? 0 : -4;
+    const int max_offset = bounded_offset ? 2 : 4;
+    for (int oy = min_offset; oy <= max_offset; oy++) {
+        for (int ox = min_offset; ox <= max_offset; ox++) {
             printf("Testing runtime alignment: x=%d y=%d\n", ox, oy);
             offset_x.set(ox);
             offset_y.set(oy);
@@ -147,10 +153,10 @@ int test(bool gpu) {
             for (int cc = 0; cc < 3; cc++) {
                 for (int y = 0; y < H; y++) {
                     for (int x = 0; x < W; x++) {
-                        // Bias by 3 so the operands of % stay non-negative,
+                        // Bias by 6 so the operands of % stay non-negative,
                         // where C++'s truncated % agrees with Halide's
                         // Euclidean %.
-                        int selector = idx(3 + x, 3 + y, ox, oy);
+                        int selector = idx(6 + x, 6 + y, ox, oy);
                         int expected = produce_mux_argument(selector, x, y);
                         if (im(x, y, cc) != expected) {
                             printf("im(%d, %d, %d) = %d instead of %d (selector: %d)\n",
@@ -178,13 +184,18 @@ int test(bool gpu) {
 }
 
 int main(int argc, char **argv) {
-    if (test(false) != 0) {
-        return 1;
-    }
-    if (get_jit_target_from_environment().has_gpu_feature()) {
-        printf("Testing the GPU schedule\n");
-        if (test(true) != 0) {
+    // The phase has to resolve whether or not the compiler is told that the
+    // offset lies within the pattern.
+    for (bool bounded_offset : {true, false}) {
+        printf("Testing with a%s offset\n", bounded_offset ? " bounded" : "n unbounded");
+        if (test(false, bounded_offset) != 0) {
             return 1;
+        }
+        if (get_jit_target_from_environment().has_gpu_feature()) {
+            printf("Testing the GPU schedule\n");
+            if (test(true, bounded_offset) != 0) {
+                return 1;
+            }
         }
     }
 

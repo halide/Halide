@@ -437,6 +437,14 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite((x - y) / c0 - x, (x * fold(1 - c0) - y) / c0) ||
            rewrite((y - x) / c0 - x, (y - x * fold(1 + c0)) / c0) ||
 
+           // The same identity as x - x % c0 above, with the subtraction the
+           // other way around. The result is visibly a multiple of c0. This is
+           // what cancels a runtime alignment against align_bounds, which
+           // reduces that alignment modulo the factor.
+           rewrite(x % c0 - x, (x / c0) * fold(-c0), c0 > 0) ||
+           rewrite((x % c0 + y) - x, y - (x / c0) * c0, c0 > 0) ||
+           rewrite((y + x % c0) - x, y - (x / c0) * c0, c0 > 0) ||
+
            rewrite((x / c0) * c0 - x, -(x % c0), c0 > 0) ||
            rewrite(x - (x / c0) * c0, x % c0, c0 > 0) ||
            rewrite(((x + c0) / c1) * c1 - x, (-x) % c1, c1 > 0 && c0 + 1 == c1) ||
