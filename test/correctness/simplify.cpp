@@ -3402,7 +3402,7 @@ int main(int argc, char **argv) {
             std::cerr << "Unexpected signed_integer_overflow in: " << add_div_sio << "\n";
             return 1;
         }
-        check(substitute("x", 0, add_div_sio), make_const(Int(64), -8967167258053254257LL));
+        check(substitute("x", 0, add_div_sio), make_const(Int(64), (int64_t)-8967167258053254257LL));
         check(((x + -122) + -2147483647) == x, ((x + -122) + -2147483647) == x);
         check(max((y - x) + i32_max, i32_max - x), max(i32_max - x, (y - x) + i32_max));
         check(max(x - i32_min, x + y), max(x - i32_min, x + y));
