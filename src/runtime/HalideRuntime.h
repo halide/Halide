@@ -87,8 +87,7 @@ extern "C" {
 
 #ifndef COMPILING_HALIDE_RUNTIME
 
-// ASAN builds can cause linker errors for Float16, so sniff for that and
-// don't enable it by default.
+// Some ASan toolchains have incompatible half-precision conversion helpers.
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
 #define HALIDE_RUNTIME_ASAN_DETECTED
@@ -102,7 +101,10 @@ extern "C" {
 #if !defined(HALIDE_CPP_COMPILER_HAS_FLOAT16)
 #define HALIDE_CPP_COMPILER_HAS_FLOAT16 0
 
-#if !defined(HALIDE_RUNTIME_ASAN_DETECTED)
+// Apple Clang on arm64 macOS has native half-precision support. Keep the
+// usual compiler and target checks for sanitized builds there too (#8696).
+#if !defined(HALIDE_RUNTIME_ASAN_DETECTED) || \
+    (defined(__apple_build_version__) && defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__))
 
 // clang had _Float16 added as a reserved name in clang 8, but
 // doesn't actually support it on most platforms until clang 15.
@@ -131,7 +133,7 @@ extern "C" {
 #endif
 #endif
 
-#endif  // !HALIDE_RUNTIME_ASAN_DETECTED
+#endif  // _Float16 autodetection
 #endif  // !defined(HALIDE_CPP_COMPILER_HAS_FLOAT16)
 
 #endif  // !COMPILING_HALIDE_RUNTIME

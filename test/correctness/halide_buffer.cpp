@@ -1,4 +1,13 @@
 #include <iostream>
+
+// Check the default independently of Halide's detection, but respect an
+// explicit opt-out from the build.
+#if !defined(HALIDE_CPP_COMPILER_HAS_FLOAT16) && defined(__apple_build_version__) &&  \
+    defined(__aarch64__) && defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && \
+    __clang_major__ >= 15 && defined(__FLT16_MANT_DIG__)
+#define EXPECT_MACOS_ARM64_FLOAT16
+#endif
+
 // Don't include Halide.h: it is not necessary for this test.
 #include "HalideBuffer.h"
 
@@ -104,6 +113,17 @@ void test_copy(Buffer<float> a, Buffer<float> b) {
 }
 
 int main(int argc, char **argv) {
+#ifdef EXPECT_MACOS_ARM64_FLOAT16
+    {
+        // Wrapping native half storage must also work under AddressSanitizer.
+        _Float16 values[] = {1, 2};
+        Buffer<_Float16> buffer(values, 2);
+        assert(buffer.type() == halide_type_t(halide_type_float, 16));
+        buffer(1) = buffer(0) + buffer(1);
+        assert(values[1] == 3);
+    }
+#endif
+
     {
         // Check copying a buffer
         Buffer<float> a(100, 3, 80), b(120, 80, 3);
