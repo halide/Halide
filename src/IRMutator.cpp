@@ -153,6 +153,9 @@ Expr IRMutator::visit(const Select *op) {
 Expr IRMutator::visit(const Load *op) {
     Expr predicate = mutate(op->predicate);
     Expr index = mutate(op->index);
+    if (predicate.same_as(op->predicate) && index.same_as(op->index)) {
+        return op;
+    }
     return op->with(index, predicate, op->alignment);
 }
 
@@ -174,30 +177,70 @@ Expr IRMutator::visit(const Broadcast *op) {
     return Broadcast::make(std::move(value), op->lanes);
 }
 
+namespace {
+
+template<typename MutateFn>
+bool mutate_vec_lazy(const vector<Expr> &old_exprs, vector<Expr> &out, MutateFn &&mutate_fn) {
+    const size_t n = old_exprs.size();
+    for (size_t i = 0; i < n; i++) {
+        Expr new_e = mutate_fn(old_exprs[i]);
+        if (!new_e.same_as(old_exprs[i])) {
+            out.reserve(n);
+            for (size_t j = 0; j < i; j++) {
+                out.push_back(old_exprs[j]);
+            }
+            out.push_back(std::move(new_e));
+            for (size_t j = i + 1; j < n; j++) {
+                out.push_back(mutate_fn(old_exprs[j]));
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 Expr IRMutator::visit(const Call *op) {
-    return op->with(mutate_with_changes(op->args).first);
+    vector<Expr> new_args;
+    if (!mutate_vec_lazy(op->args, new_args, [this](const Expr &e) { return mutate(e); })) {
+        return op;
+    }
+    return op->with(new_args);
 }
 
 Expr IRMutator::visit(const Let *op) {
     Expr value = mutate(op->value);
     Expr body = mutate(op->body);
+    if (value.same_as(op->value) && body.same_as(op->body)) {
+        return op;
+    }
     return op->with(value, body);
 }
 
 Stmt IRMutator::visit(const LetStmt *op) {
     Expr value = mutate(op->value);
     Stmt body = mutate(op->body);
+    if (value.same_as(op->value) && body.same_as(op->body)) {
+        return op;
+    }
     return op->with(value, body);
 }
 
 Stmt IRMutator::visit(const AssertStmt *op) {
     Expr condition = mutate(op->condition);
     Expr message = mutate(op->message);
+    if (condition.same_as(op->condition) && message.same_as(op->message)) {
+        return op;
+    }
     return op->with(condition, message);
 }
 
 Stmt IRMutator::visit(const ProducerConsumer *op) {
     Stmt body = mutate(op->body);
+    if (body.same_as(op->body)) {
+        return op;
+    }
     return op->with(body);
 }
 
@@ -205,6 +248,9 @@ Stmt IRMutator::visit(const For *op) {
     Expr min = mutate(op->min);
     Expr max = mutate(op->max);
     Stmt body = mutate(op->body);
+    if (min.same_as(op->min) && max.same_as(op->max) && body.same_as(op->body)) {
+        return op;
+    }
     return op->with(min, max, body);
 }
 
@@ -212,19 +258,32 @@ Stmt IRMutator::visit(const Store *op) {
     Expr predicate = mutate(op->predicate);
     Expr value = mutate(op->value);
     Expr index = mutate(op->index);
+    if (predicate.same_as(op->predicate) &&
+        value.same_as(op->value) &&
+        index.same_as(op->index)) {
+        return op;
+    }
     return op->with(value, index, predicate, op->alignment);
 }
 
 Stmt IRMutator::visit(const Provide *op) {
     // Mutate the args
-    std::vector<Expr> new_args = mutate_with_changes(op->args).first;
-    std::vector<Expr> new_values = mutate_with_changes(op->values).first;
+    vector<Expr> new_args;
+    vector<Expr> new_values;
+    const bool args_changed = mutate_vec_lazy(op->args, new_args, [this](const Expr &e) { return mutate(e); });
+    const bool values_changed = mutate_vec_lazy(op->values, new_values, [this](const Expr &e) { return mutate(e); });
     Expr new_predicate = mutate(op->predicate);
-    return op->with(new_values, new_args, new_predicate);
+    if (!args_changed && !values_changed && new_predicate.same_as(op->predicate)) {
+        return op;
+    }
+    return op->with(values_changed ? new_values : op->values,
+                    args_changed ? new_args : op->args,
+                    new_predicate);
 }
 
 Stmt IRMutator::visit(const Allocate *op) {
-    auto [new_extents, changed] = mutate_with_changes(op->extents);
+    vector<Expr> new_extents;
+    const bool changed = mutate_vec_lazy(op->extents, new_extents, [this](const Expr &e) { return mutate(e); });
     Stmt body = mutate(op->body);
     Expr condition = mutate(op->condition);
     Expr new_expr;
@@ -238,7 +297,7 @@ Stmt IRMutator::visit(const Allocate *op) {
         return op;
     }
     return Allocate::make(op->name, op->type, op->memory_type,
-                          new_extents, std::move(condition),
+                          changed ? new_extents : op->extents, std::move(condition),
                           std::move(body), std::move(new_expr), op->free_function, op->padding);
 }
 
@@ -267,6 +326,9 @@ Stmt IRMutator::visit(const Prefetch *op) {
 Stmt IRMutator::visit(const Block *op) {
     Stmt first = mutate(op->first);
     Stmt rest = mutate(op->rest);
+    if (first.same_as(op->first) && rest.same_as(op->rest)) {
+        return op;
+    }
     return op->with(first, rest);
 }
 
@@ -274,16 +336,25 @@ Stmt IRMutator::visit(const IfThenElse *op) {
     Expr condition = mutate(op->condition);
     Stmt then_case = mutate(op->then_case);
     Stmt else_case = mutate(op->else_case);
+    if (condition.same_as(op->condition) &&
+        then_case.same_as(op->then_case) &&
+        else_case.same_as(op->else_case)) {
+        return op;
+    }
     return op->with(condition, then_case, else_case);
 }
 
 Stmt IRMutator::visit(const Evaluate *op) {
-    return op->with(mutate(op->value));
+    Expr v = mutate(op->value);
+    if (v.same_as(op->value)) {
+        return op;
+    }
+    return op->with(v);
 }
 
 Expr IRMutator::visit(const Shuffle *op) {
-    auto [new_vectors, changed] = mutate_with_changes(op->vectors);
-    if (!changed) {
+    vector<Expr> new_vectors;
+    if (!mutate_vec_lazy(op->vectors, new_vectors, [this](const Expr &e) { return mutate(e); })) {
         return op;
     }
     return Shuffle::make(new_vectors, op->indices);
