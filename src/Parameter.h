@@ -162,10 +162,14 @@ public:
     void set_buffer(const Buffer<void> &b);
 
     /** Tests if this handle is the same as another handle */
-    bool same_as(const Parameter &other) const;
+    HALIDE_ALWAYS_INLINE bool same_as(const Parameter &other) const {
+        return contents.same_as(other.contents);
+    }
 
     /** Tests if this handle is non-nullptr */
-    bool defined() const;
+    HALIDE_ALWAYS_INLINE bool defined() const {
+        return contents.defined();
+    }
 
     /** Get and set constraints for the min, extent, stride, and estimates on
      * the min/extent. */

@@ -39,15 +39,22 @@ struct ModulusRemainder {
      * non-negative, and the remainder is in [0, modulus) if the modulus is
      * non-zero. 2^63 can't be represented as an int64_t, so a modulus of
      * INT64_MIN is weakened to 2^62. */
-    ModulusRemainder(int64_t m, int64_t r)
+    HALIDE_ALWAYS_INLINE ModulusRemainder(int64_t m, int64_t r)
         : modulus(m), remainder(r) {
         if (modulus < 0) {
             modulus = (modulus == INT64_MIN) ? ((int64_t)1 << 62) : -modulus;
         }
-        if (modulus > 0) {
-            remainder %= modulus;
-            if (remainder < 0) {
-                remainder += modulus;
+        if (modulus == 1) {
+            remainder = 0;
+        } else if (modulus > 1 &&
+                   static_cast<uint64_t>(remainder) >= static_cast<uint64_t>(modulus)) {
+            if ((static_cast<uint64_t>(modulus) & static_cast<uint64_t>(modulus - 1)) == 0) {
+                remainder &= (modulus - 1);
+            } else {
+                remainder %= modulus;
+                if (remainder < 0) {
+                    remainder += modulus;
+                }
             }
         }
     }
@@ -56,26 +63,131 @@ struct ModulusRemainder {
 
     // Take a conservatively-large union of two sets. Contains all
     // elements from both sets, and maybe some more stuff.
-    static ModulusRemainder unify(const ModulusRemainder &a, const ModulusRemainder &b);
+    static ModulusRemainder unify_slow(const ModulusRemainder &a, const ModulusRemainder &b);
+    HALIDE_ALWAYS_INLINE static ModulusRemainder unify(const ModulusRemainder &a, const ModulusRemainder &b) {
+        if (a.modulus == 1 || b.modulus == 1) {
+            return ModulusRemainder{};
+        }
+        if (a == b) {
+            return a;
+        }
+        return unify_slow(a, b);
+    }
 
     // Take a conservatively-large intersection. Everything in the
     // result is in at least one of the two sets, but not always both.
-    static ModulusRemainder intersect(const ModulusRemainder &a, const ModulusRemainder &b);
+    HALIDE_ALWAYS_INLINE static ModulusRemainder intersect(const ModulusRemainder &a, const ModulusRemainder &b) {
+        if (a.modulus == 0) {
+            return a;
+        }
+        if (b.modulus == 0) {
+            return b;
+        }
+        if (a.modulus > b.modulus) {
+            return a;
+        }
+        return b;
+    }
 
-    bool operator==(const ModulusRemainder &other) const {
+    HALIDE_ALWAYS_INLINE bool operator==(const ModulusRemainder &other) const {
         return (modulus == other.modulus) && (remainder == other.remainder);
     }
 };
 
-ModulusRemainder operator+(const ModulusRemainder &a, const ModulusRemainder &b);
-ModulusRemainder operator-(const ModulusRemainder &a, const ModulusRemainder &b);
-ModulusRemainder operator*(const ModulusRemainder &a, const ModulusRemainder &b);
+/** The greatest common divisor of two integers. Returns a positive result,
+ * unless both args are INT64_MIN. */
+int64_t gcd_slow(uint64_t ua, uint64_t ub);
+HALIDE_ALWAYS_INLINE int64_t gcd(int64_t a, int64_t b) {
+    uint64_t ua = a < 0 ? (0ULL - static_cast<uint64_t>(a)) : static_cast<uint64_t>(a);
+    uint64_t ub = b < 0 ? (0ULL - static_cast<uint64_t>(b)) : static_cast<uint64_t>(b);
+    if (ua == 1 || ub == 1) {
+        return 1;
+    }
+    if (ua == 0) {
+        return static_cast<int64_t>(ub);
+    }
+    if (ub == 0 || ua == ub) {
+        return static_cast<int64_t>(ua);
+    }
+    if ((ua & (ua - 1)) == 0 && (ub & (ub - 1)) == 0) {
+        return static_cast<int64_t>(ua < ub ? ua : ub);
+    }
+    return gcd_slow(ua, ub);
+}
+
+/** The least common multiple of two integers */
+int64_t lcm(int64_t, int64_t);
+
+ModulusRemainder add_modulus_remainder_slow(const ModulusRemainder &a, const ModulusRemainder &b);
+ModulusRemainder sub_modulus_remainder_slow(const ModulusRemainder &a, const ModulusRemainder &b);
+ModulusRemainder mul_modulus_remainder_slow(const ModulusRemainder &a, const ModulusRemainder &b);
+
+HALIDE_ALWAYS_INLINE ModulusRemainder operator+(const ModulusRemainder &a, const ModulusRemainder &b) {
+    if (a.modulus == 1 || b.modulus == 1) {
+        return ModulusRemainder{};
+    }
+    if (a.modulus == b.modulus) {
+        int64_t r = 0;
+        if (!add_with_overflow(64, a.remainder, b.remainder, &r)) {
+            return ModulusRemainder{};
+        }
+        if (a.modulus > 0 && r >= a.modulus) {
+            r -= a.modulus;
+        }
+        ModulusRemainder res;
+        res.modulus = a.modulus;
+        res.remainder = r;
+        return res;
+    }
+    return add_modulus_remainder_slow(a, b);
+}
+
+HALIDE_ALWAYS_INLINE ModulusRemainder operator-(const ModulusRemainder &a, const ModulusRemainder &b) {
+    if (a.modulus == 1 || b.modulus == 1) {
+        return ModulusRemainder{};
+    }
+    if (a.modulus == b.modulus) {
+        if (a.modulus == 0) {
+            int64_t r = 0;
+            if (!sub_with_overflow(64, a.remainder, b.remainder, &r)) {
+                return ModulusRemainder{};
+            }
+            ModulusRemainder res;
+            res.modulus = 0;
+            res.remainder = r;
+            return res;
+        }
+        int64_t r = a.remainder - b.remainder;
+        if (r < 0) {
+            r += a.modulus;
+        }
+        ModulusRemainder res;
+        res.modulus = a.modulus;
+        res.remainder = r;
+        return res;
+    }
+    return sub_modulus_remainder_slow(a, b);
+}
+
+HALIDE_ALWAYS_INLINE ModulusRemainder operator*(const ModulusRemainder &a, const ModulusRemainder &b) {
+    if (a.modulus == 1 && b.modulus == 1) {
+        return ModulusRemainder{};
+    }
+    return mul_modulus_remainder_slow(a, b);
+}
+
 ModulusRemainder operator/(const ModulusRemainder &a, const ModulusRemainder &b);
 ModulusRemainder operator%(const ModulusRemainder &a, const ModulusRemainder &b);
 
-ModulusRemainder operator+(const ModulusRemainder &a, int64_t b);
-ModulusRemainder operator-(const ModulusRemainder &a, int64_t b);
-ModulusRemainder operator*(const ModulusRemainder &a, int64_t b);
+HALIDE_ALWAYS_INLINE ModulusRemainder operator+(const ModulusRemainder &a, int64_t b) {
+    return a + ModulusRemainder(0, b);
+}
+HALIDE_ALWAYS_INLINE ModulusRemainder operator-(const ModulusRemainder &a, int64_t b) {
+    return a - ModulusRemainder(0, b);
+}
+HALIDE_ALWAYS_INLINE ModulusRemainder operator*(const ModulusRemainder &a, int64_t b) {
+    return a * ModulusRemainder(0, b);
+}
 ModulusRemainder operator/(const ModulusRemainder &a, int64_t b);
 ModulusRemainder operator%(const ModulusRemainder &a, int64_t b);
 
@@ -114,13 +226,6 @@ HALIDE_MUST_USE_RESULT bool reduce_expr_modulo(const Expr &e, int64_t modulus, i
 HALIDE_MUST_USE_RESULT bool reduce_expr_modulo(const Expr &e, int64_t modulus, int64_t *remainder, const Scope<ModulusRemainder> &scope);
 HALIDE_MUST_USE_RESULT bool reduce_expr_modulo(const Expr &e, int64_t modulus, int64_t *remainder, const AlignmentLookup &alignment_of);
 ///@}
-
-/** The greatest common divisor of two integers. Returns a positive result,
- * unless both args are INT64_MIN. */
-int64_t gcd(int64_t, int64_t);
-
-/** The least common multiple of two integers */
-int64_t lcm(int64_t, int64_t);
 
 }  // namespace Internal
 }  // namespace Halide

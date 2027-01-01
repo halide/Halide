@@ -417,18 +417,163 @@ int run_process(std::vector<std::string> args, const std::string &stdout_path, c
 /** Routines to test if math would overflow for signed integers with
  * the given number of bits. */
 // @{
-bool add_would_overflow(int bits, int64_t a, int64_t b);
-bool sub_would_overflow(int bits, int64_t a, int64_t b);
-bool mul_would_overflow(int bits, int64_t a, int64_t b);
+HALIDE_ALWAYS_INLINE bool add_would_overflow(int bits, int64_t a, int64_t b) {
+#ifndef _MSC_VER
+    long long tmp;
+    if (__builtin_saddll_overflow(a, b, &tmp)) {
+        return true;
+    }
+    if (bits == 64) {
+        return false;
+    }
+    const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+    const int64_t min_val = -max_val - 1;
+    return tmp < min_val || tmp > max_val;
+#else
+    int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+    int64_t min_val = -max_val - 1;
+    return ((b > 0 && a > max_val - b) ||
+            (b < 0 && a < min_val - b));
+#endif
+}
+
+HALIDE_ALWAYS_INLINE bool sub_would_overflow(int bits, int64_t a, int64_t b) {
+#ifndef _MSC_VER
+    long long tmp;
+    if (__builtin_ssubll_overflow(a, b, &tmp)) {
+        return true;
+    }
+    if (bits == 64) {
+        return false;
+    }
+    const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+    const int64_t min_val = -max_val - 1;
+    return tmp < min_val || tmp > max_val;
+#else
+    int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+    int64_t min_val = -max_val - 1;
+    return ((b < 0 && a > max_val + b) ||
+            (b > 0 && a < min_val + b));
+#endif
+}
+
+HALIDE_ALWAYS_INLINE bool mul_would_overflow(int bits, int64_t a, int64_t b) {
+#ifndef _MSC_VER
+    long long ab;
+    if (__builtin_smulll_overflow(a, b, &ab)) {
+        return true;
+    }
+    if (bits == 64) {
+        return false;
+    }
+    const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+    const int64_t min_val = -max_val - 1;
+    return ab < min_val || ab > max_val;
+#else
+    int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+    int64_t min_val = -max_val - 1;
+    if (a == 0) {
+        return false;
+    } else if (a == -1) {
+        return b == min_val;
+    } else {
+        int64_t ab = (int64_t)((uint64_t)a) * ((uint64_t)b);
+        return ab < min_val || ab > max_val || (ab / a != b);
+    }
+#endif
+}
 // @}
 
 /** Routines to perform arithmetic on signed types without triggering signed
  * overflow. If overflow would occur, sets result to zero, and returns
  * false. Otherwise set result to the correct value, and returns true. */
 // @{
-HALIDE_MUST_USE_RESULT bool add_with_overflow(int bits, int64_t a, int64_t b, int64_t *result);
-HALIDE_MUST_USE_RESULT bool sub_with_overflow(int bits, int64_t a, int64_t b, int64_t *result);
-HALIDE_MUST_USE_RESULT bool mul_with_overflow(int bits, int64_t a, int64_t b, int64_t *result);
+HALIDE_ALWAYS_INLINE HALIDE_MUST_USE_RESULT bool add_with_overflow(int bits, int64_t a, int64_t b, int64_t *result) {
+#ifndef _MSC_VER
+    static_assert(sizeof(long long) == sizeof(int64_t));
+    long long tmp;
+    if (__builtin_saddll_overflow(a, b, &tmp)) {
+        *result = 0;
+        return false;
+    }
+    if (bits != 64) {
+        const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+        const int64_t min_val = -max_val - 1;
+        if (tmp < min_val || tmp > max_val) {
+            *result = 0;
+            return false;
+        }
+    }
+    *result = static_cast<int64_t>(tmp);
+    return true;
+#else
+    if (add_would_overflow(bits, a, b)) {
+        *result = 0;
+        return false;
+    } else {
+        *result = a + b;
+        return true;
+    }
+#endif
+}
+
+HALIDE_ALWAYS_INLINE HALIDE_MUST_USE_RESULT bool sub_with_overflow(int bits, int64_t a, int64_t b, int64_t *result) {
+#ifndef _MSC_VER
+    static_assert(sizeof(long long) == sizeof(int64_t));
+    long long tmp;
+    if (__builtin_ssubll_overflow(a, b, &tmp)) {
+        *result = 0;
+        return false;
+    }
+    if (bits != 64) {
+        const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+        const int64_t min_val = -max_val - 1;
+        if (tmp < min_val || tmp > max_val) {
+            *result = 0;
+            return false;
+        }
+    }
+    *result = static_cast<int64_t>(tmp);
+    return true;
+#else
+    if (sub_would_overflow(bits, a, b)) {
+        *result = 0;
+        return false;
+    } else {
+        *result = a - b;
+        return true;
+    }
+#endif
+}
+
+HALIDE_ALWAYS_INLINE HALIDE_MUST_USE_RESULT bool mul_with_overflow(int bits, int64_t a, int64_t b, int64_t *result) {
+#ifndef _MSC_VER
+    static_assert(sizeof(long long) == sizeof(int64_t));
+    long long tmp;
+    if (__builtin_smulll_overflow(a, b, &tmp)) {
+        *result = 0;
+        return false;
+    }
+    if (bits != 64) {
+        const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits);
+        const int64_t min_val = -max_val - 1;
+        if (tmp < min_val || tmp > max_val) {
+            *result = 0;
+            return false;
+        }
+    }
+    *result = static_cast<int64_t>(tmp);
+    return true;
+#else
+    if (mul_would_overflow(bits, a, b)) {
+        *result = 0;
+        return false;
+    } else {
+        *result = a * b;
+        return true;
+    }
+#endif
+}
 // @}
 
 /** Helper class for saving/restoring variable values on the stack, to allow

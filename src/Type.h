@@ -1,6 +1,7 @@
 #ifndef HALIDE_TYPE_H
 #define HALIDE_TYPE_H
 
+#include "ConstantInterval.h"
 #include "Error.h"
 #include "Float16.h"
 #include "Util.h"
@@ -677,12 +678,27 @@ public:
 
     /** Can this type represent exactly all integer values of some constant
      * integer range? */
-    bool can_represent(const Internal::ConstantInterval &in) const;
+    HALIDE_ALWAYS_INLINE bool can_represent(const Internal::ConstantInterval &in) const {
+        return in.is_bounded() && can_represent(in.min) && can_represent(in.max);
+    }
 
     /** Can this type represent a particular constant? */
     // @{
     bool can_represent(double x) const;
-    bool can_represent(int64_t x) const;
+    bool can_represent_float_i64(int64_t x) const;
+    HALIDE_ALWAYS_INLINE bool can_represent(int64_t x) const {
+        if (is_int()) {
+            const int64_t max_val = 0x7fffffffffffffffLL >> (64 - bits());
+            const int64_t min_val = -max_val - 1;
+            return x >= min_val && x <= max_val;
+        } else if (is_uint()) {
+            const uint64_t max_u = 0xffffffffffffffffULL >> (64 - bits());
+            return x >= 0 && static_cast<uint64_t>(x) <= max_u;
+        } else if (is_float()) {
+            return can_represent_float_i64(x);
+        }
+        return false;
+    }
     bool can_represent(uint64_t x) const;
     // @}
 

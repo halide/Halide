@@ -364,19 +364,7 @@ ModulusRemainder ComputeModulusRemainder::analyze(const Expr &e) {
     return result;
 }
 
-int64_t gcd(int64_t a, int64_t b) {
-    // We don't care about factors of -1, so we're going to do this unsigned so
-    // that we can take an absolute value without worrying about INT64_MIN.
-    uint64_t ua = (uint64_t)a;
-    uint64_t ub = (uint64_t)b;
-
-    if (a < 0) {
-        ua = -ua;
-    }
-    if (b < 0) {
-        ub = -ub;
-    }
-
+int64_t gcd_slow(uint64_t ua, uint64_t ub) {
     if (ua < ub) {
         std::swap(ua, ub);
     }
@@ -399,7 +387,7 @@ int64_t lcm(int64_t a, int64_t b) {
     return result;
 }
 
-ModulusRemainder operator+(const ModulusRemainder &a, const ModulusRemainder &b) {
+ModulusRemainder add_modulus_remainder_slow(const ModulusRemainder &a, const ModulusRemainder &b) {
     int64_t m = 1, r = 0;
     if (add_with_overflow(64, a.remainder, b.remainder, &r)) {
         m = gcd(a.modulus, b.modulus);
@@ -408,7 +396,7 @@ ModulusRemainder operator+(const ModulusRemainder &a, const ModulusRemainder &b)
     return {m, r};
 }
 
-ModulusRemainder operator-(const ModulusRemainder &a, const ModulusRemainder &b) {
+ModulusRemainder sub_modulus_remainder_slow(const ModulusRemainder &a, const ModulusRemainder &b) {
     int64_t m = 1, r = 0;
     if (sub_with_overflow(64, a.remainder, b.remainder, &r)) {
         m = gcd(a.modulus, b.modulus);
@@ -417,7 +405,7 @@ ModulusRemainder operator-(const ModulusRemainder &a, const ModulusRemainder &b)
     return {m, r};
 }
 
-ModulusRemainder operator*(const ModulusRemainder &a, const ModulusRemainder &b) {
+ModulusRemainder mul_modulus_remainder_slow(const ModulusRemainder &a, const ModulusRemainder &b) {
     int64_t m, r;
     if (a.modulus == 0) {
         // a is constant
@@ -488,7 +476,7 @@ ModulusRemainder operator/(const ModulusRemainder &a, const ModulusRemainder &b)
     return ModulusRemainder{};
 }
 
-ModulusRemainder ModulusRemainder::unify(const ModulusRemainder &a, const ModulusRemainder &b) {
+ModulusRemainder ModulusRemainder::unify_slow(const ModulusRemainder &a, const ModulusRemainder &b) {
     // We don't know if we're going to get a or b, so we'd better find
     // a single modulus remainder that works for both.
 
@@ -499,7 +487,7 @@ ModulusRemainder ModulusRemainder::unify(const ModulusRemainder &a, const Modulu
     // 2*_ + 1
 
     if (b.remainder > a.remainder) {
-        return unify(b, a);
+        return unify_slow(b, a);
     }
 
     // Reduce them to the same modulus and the same remainder
@@ -528,30 +516,6 @@ ModulusRemainder ModulusRemainder::unify(const ModulusRemainder &a, const Modulu
         << "unified remainder = " << ra << "\n";
 
     return {modulus, ra};
-}
-
-ModulusRemainder ModulusRemainder::intersect(const ModulusRemainder &a, const ModulusRemainder &b) {
-    // We have x == ma * y + ra == mb * z + rb
-
-    // We want to synthesize these two facts into one modulus
-    // remainder relationship. We are permitted to be
-    // conservatively-large, so it's OK if some elements of the result
-    // only satisfy one of the two constraints.
-
-    // For coprime ma and mb you want to use the Chinese remainder
-    // theorem. In our case, the moduli will almost always be
-    // powers of two, so we should just return the smaller of the two
-    // sets (usually the one with the larger modulus).
-    if (a.modulus == 0) {
-        return a;
-    }
-    if (b.modulus == 0) {
-        return b;
-    }
-    if (a.modulus > b.modulus) {
-        return a;
-    }
-    return b;
 }
 
 void ComputeModulusRemainder::visit(const Mod *op) {
@@ -588,18 +552,6 @@ ModulusRemainder operator%(const ModulusRemainder &a, const ModulusRemainder &b)
     }
 
     return {modulus, remainder};
-}
-
-ModulusRemainder operator+(const ModulusRemainder &a, int64_t b) {
-    return a + ModulusRemainder(0, b);
-}
-
-ModulusRemainder operator-(const ModulusRemainder &a, int64_t b) {
-    return a - ModulusRemainder(0, b);
-}
-
-ModulusRemainder operator*(const ModulusRemainder &a, int64_t b) {
-    return a * ModulusRemainder(0, b);
 }
 
 ModulusRemainder operator/(const ModulusRemainder &a, int64_t b) {
