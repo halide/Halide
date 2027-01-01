@@ -10,7 +10,9 @@ Expr Simplify::visit(const Cast *op, ExprInfo *info) {
     ExprInfo value_info;
     Expr value = mutate(op->value, &value_info);
 
-    if (no_overflow(op->type) && !op->type.can_represent(value_info.bounds)) {
+    if (no_overflow(op->type) &&
+        !op->type.can_represent(value.type()) &&
+        !op->type.can_represent(value_info.bounds)) {
         // If there's overflow in a no-overflow type (e.g. due to casting
         // from a UInt(64) to an Int(32)), then forget everything we know
         // about the Expr. The expression may or may not overflow. We don't

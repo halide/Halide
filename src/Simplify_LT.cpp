@@ -14,11 +14,20 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
 
     const int lanes = op->type.lanes();
     Type ty = a.type();
+    const int64_t ty_int_max = (ty.is_int() && ty.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::max() :
+                                   std::numeric_limits<int32_t>::max();
+    const int64_t ty_int_min = (ty.is_int() && ty.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::min() :
+                                   std::numeric_limits<int32_t>::min();
 
-    if (truths.count(op)) {
-        return const_true(lanes, info);
-    } else if (falsehoods.count(op)) {
-        return const_false(lanes, info);
+    if (!truths.empty() || !falsehoods.empty()) {
+        Expr mutated = (a.same_as(op->a) && b.same_as(op->b)) ? Expr(op) : LT::make(a, b);
+        if (truths.count(mutated) || falsehoods.count(LE::make(b, a))) {
+            return const_true(lanes, info);
+        } else if (falsehoods.count(mutated) || truths.count(LE::make(b, a)) || truths.count(LT::make(b, a))) {
+            return const_false(lanes, info);
+        }
     }
 
     // Prove or disprove using bounds analysis
@@ -67,43 +76,49 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
          rewrite(broadcast(x, c0) < broadcast(y, c0), broadcast(x < y, c0)) ||
 
          rewrite(c0 < select(x, c1, c2), select(x, fold(c0 < c1), fold(c0 < c2))) ||
-         rewrite(select(x, c1, c2) < c0, select(x, fold(c1 < c0), fold(c2 < c0))) ||
+         rewrite(select(x, c1, c2) < c0, select(x, fold(c1 < c0), fold(c2 < c0)))) ||
 
-         // We can learn more from equality than less with (Euclidean) mod.
-         (!ty.is_float() && EVAL_IN_LAMBDA  //
-          (rewrite(x % y < 1, x % y == 0) ||
-           rewrite(0 < x % y, x % y != 0) ||
-           rewrite(x % c0 < c1, x % c0 != fold(c0 - 1), c1 + 1 == c0 && c0 > 0) ||
-           rewrite(c0 < x % c1, x % c1 == fold(c1 - 1), c0 + 2 == c1 && c1 > 0)))) ||
+        // We can learn more from equality than less with (Euclidean) mod.
+        (!ty.is_float() &&
+         EVAL_IN_LAMBDA  //
+         (rewrite(x % y < 1, x % y == 0) ||
+          rewrite(0 < x % y, x % y != 0) ||
+          rewrite(x % c0 < c1, x % c0 != fold(c0 - 1), c1 + 1 == c0 && c0 > 0) ||
+          rewrite(c0 < x % c1, x % c1 == fold(c1 - 1), c0 + 2 == c1 && c1 > 0))) ||
 
         (no_overflow(ty) &&
          (EVAL_IN_LAMBDA  //
           (rewrite(ramp(x, y, c0) < ramp(z, y, c0), broadcast(x < z, c0)) ||
            // Move constants to the RHS
-           rewrite(x + c0 < y, x < y + fold(-c0)) ||
+           rewrite(x + c0 < x + c1, fold(c0 < c1)) ||
+           rewrite(x + c0 < c1, x < fold(c1 - c0)) ||
+           rewrite(x + c0 < y, x < y + fold(-c0), !const_sub_overflows(y, c0)) ||
            rewrite(c0 < c1 - x, x < fold(c1 - c0)) ||
+           rewrite(c1 - x < c0, fold(c1 - c0) < x) ||
 
            // Merge RHS constant additions with a constant LHS
            rewrite(c0 < x + c1, fold(c0 - c1) < x) ||
 
-           // Normalize subtractions to additions to cut down on cases to consider
-           rewrite(x - y < z, x < z + y) ||
-           rewrite(z < x - y, z + y < x) ||
+           // Normalize subtractions to additions to cut down on cases to consider.
+           // Avoid creating ty.max() < z + y or z + y < ty.min(), which would
+           // fold to false even when the subtraction was in-bounds.
+           rewrite(x - y < z, x < z + y, (!ty.is_int() || !is_const(x, ty_int_max)) && !const_add_overflows(z, y)) ||
+           rewrite(z < x - y, z + y < x, (!ty.is_int() || !is_const(x, ty_int_min)) && !const_add_overflows(z, y)) ||
 
-           rewrite((x - y) + z < w, x + z < y + w) ||
-           rewrite(z + (x - y) < w, x + z < y + w) ||
-           rewrite(w < (x - y) + z, w + y < x + z) ||
-           rewrite(w < z + (x - y), w + y < x + z) ||
+           rewrite((x - y) + z < w, x + z < y + w, !const_add_overflows(x, z) && !const_add_overflows(y, w)) ||
+           rewrite(z + (x - y) < w, x + z < y + w, !const_add_overflows(x, z) && !const_add_overflows(y, w)) ||
+           rewrite(w < (x - y) + z, w + y < x + z, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < z + (x - y), w + y < x + z, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
 
-           rewrite(((x - y) + z) + u < w, x + z + u < w + y) ||
-           rewrite((z + (x - y)) + u < w, x + z + u < w + y) ||
-           rewrite(u + ((x - y) + z) < w, x + z + u < w + y) ||
-           rewrite(u + (z + (x - y)) < w, x + z + u < w + y) ||
+           rewrite(((x - y) + z) + u < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
+           rewrite((z + (x - y)) + u < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
+           rewrite(u + ((x - y) + z) < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
+           rewrite(u + (z + (x - y)) < w, x + z + u < w + y, !const_add_overflows(x, z) && !const_add_overflows(w, y)) ||
 
-           rewrite(w < ((x - y) + z) + u, w + y < x + z + u) ||
-           rewrite(w < (z + (x - y)) + u, w + y < x + z + u) ||
-           rewrite(w < u + ((x - y) + z), w + y < x + z + u) ||
-           rewrite(w < u + (z + (x - y)), w + y < x + z + u)) ||
+           rewrite(w < ((x - y) + z) + u, w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < (z + (x - y)) + u, w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < u + ((x - y) + z), w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z)) ||
+           rewrite(w < u + (z + (x - y)), w + y < x + z + u, !const_add_overflows(w, y) && !const_add_overflows(x, z))) ||
 
           // Cancellations in linear expressions
           // 1 < 2
@@ -116,16 +131,16 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(y + x < x, y < 0) ||
 
            // 1 < 3
-           rewrite(x < (x + y) + z, 0 < y + z) ||
-           rewrite(x < (y + x) + z, 0 < y + z) ||
-           rewrite(x < z + (x + y), 0 < z + y) ||
-           rewrite(x < z + (y + x), 0 < z + y) ||
+           rewrite(x < (x + y) + z, 0 < y + z, !const_add_overflows(y, z)) ||
+           rewrite(x < (y + x) + z, 0 < y + z, !const_add_overflows(y, z)) ||
+           rewrite(x < z + (x + y), 0 < z + y, !const_add_overflows(z, y)) ||
+           rewrite(x < z + (y + x), 0 < z + y, !const_add_overflows(z, y)) ||
 
            // 3 < 1
-           rewrite((x + y) + z < x, y + z < 0) ||
-           rewrite((y + x) + z < x, y + z < 0) ||
-           rewrite(z + (x + y) < x, z + y < 0) ||
-           rewrite(z + (y + x) < x, z + y < 0) ||
+           rewrite((x + y) + z < x, y + z < 0, !const_add_overflows(y, z)) ||
+           rewrite((y + x) + z < x, y + z < 0, !const_add_overflows(y, z)) ||
+           rewrite(z + (x + y) < x, z + y < 0, !const_add_overflows(z, y)) ||
+           rewrite(z + (y + x) < x, z + y < 0, !const_add_overflows(z, y)) ||
 
            // 2 < 2
            rewrite(x + y < x + z, y < z) ||
@@ -277,10 +292,10 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(x < select(y, z, x + c0), y && (x < z), c0 <= 0) ||
            rewrite(x < select(y, z, x + c0), !y || (x < z), c0 > 0) ||
 
-           rewrite(x < select(y, x + c0, z) + c1, !y && (x < z + c1), c0 + c1 <= 0) ||
-           rewrite(x < select(y, x + c0, z) + c1, y || (x < z + c1), c0 + c1 > 0) ||
-           rewrite(x < select(y, z, x + c0) + c1, y && (x < z + c1), c0 + c1 <= 0) ||
-           rewrite(x < select(y, z, x + c0) + c1, !y || (x < z + c1), c0 + c1 > 0) ||
+           rewrite(x < select(y, x + c0, z) + c1, !y && (x < z + c1), c0 + c1 <= 0 && !const_add_overflows(z, c1)) ||
+           rewrite(x < select(y, x + c0, z) + c1, y || (x < z + c1), c0 + c1 > 0 && !const_add_overflows(z, c1)) ||
+           rewrite(x < select(y, z, x + c0) + c1, y && (x < z + c1), c0 + c1 <= 0 && !const_add_overflows(z, c1)) ||
+           rewrite(x < select(y, z, x + c0) + c1, !y || (x < z + c1), c0 + c1 > 0 && !const_add_overflows(z, c1)) ||
 
            rewrite(select(y, x + c0, z) < x, !y && (z < x), c0 >= 0) ||
            rewrite(select(y, x + c0, z) < x, y || (z < x), c0 < 0) ||
@@ -303,9 +318,10 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite(z < select(x, max(y, z), y) + c0, z < y + c0, c0 <= 0) ||
            rewrite(z < select(x, max(z, y), y) + c0, z < y + c0, c0 <= 0)) ||
 
-          // Normalize comparison of ramps to a comparison of a ramp and a broadacst
+          // Normalize comparison of ramps to a comparison of a ramp and a broadcast
           EVAL_IN_LAMBDA  //
-          (rewrite(ramp(x, y, lanes) < ramp(z, w, lanes), ramp(x - z, y - w, lanes) < 0) ||
+          (rewrite(ramp(x, y, lanes) < ramp(z, w, lanes), ramp(x - z, y - w, lanes) < 0,
+                   !const_sub_overflows(x, z) && !const_sub_overflows(y, w)) ||
 
            // Rules of the form:
            // rewrite(ramp(x, y, lanes) < broadcast(z, lanes), ramp(x - z, y, lanes) < 0) ||
@@ -507,9 +523,10 @@ Expr Simplify::visit(const LT *op, ExprInfo *info) {
            rewrite((max(x, y * c0) / c0) < y, false, c0 > 0) ||
            rewrite((max((x * c0) + c1, y) / c0) < x, (y / c0) < x, c0 > 0 && c1 < 0) ||
            rewrite((max((x * c0) + c1, y) / c0) < x, false, c0 > 0 && c1 >= 0) ||
-           rewrite((max(x * c0, y) / c0) < x, false, c0 > 0) ||
+           rewrite((max(x * c0, y) / c0) < x, false, c0 > 0)) ||
 
-           rewrite(((min(x, (y * c0) + c1) + c2) / c0) < y, true, c0 > 0 && (c1 + c2) < 0) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(((min(x, (y * c0) + c1) + c2) / c0) < y, true, c0 > 0 && (c1 + c2) < 0) ||
            rewrite(((min(x, (y * c0) + c1) + c2) / c0) < y, ((x + c2) / c0) < y, c0 > 0 && (c1 + c2) >= 0) ||
            rewrite(((min(x, y * c0) + c1) / c0) < y, true, c0 > 0 && c1 < 0) ||
            rewrite(((min(x, y * c0) + c1) / c0) < y, ((x + c1) / c0) < y, c0 > 0 && c1 >= 0) ||

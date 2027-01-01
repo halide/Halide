@@ -78,6 +78,12 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
 
     int lanes = op->type.lanes();
     auto rewrite = IRMatcher::rewriter(IRMatcher::max(a, b), op->type, this);
+    const int64_t ty_int_max = (op->type.is_int() && op->type.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::max() :
+                                   std::numeric_limits<int32_t>::max();
+    const int64_t ty_int_min = (op->type.is_int() && op->type.bits() == 64) ?
+                                   std::numeric_limits<int64_t>::min() :
+                                   std::numeric_limits<int32_t>::min();
 
     if (rewrite(max(IRMatcher::Overflow(), x), a) ||
         rewrite(max(x, IRMatcher::Overflow()), b)) {
@@ -91,8 +97,9 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
         (rewrite(max(x, x), a) ||
          rewrite(max(x, c0), b, is_max_value(c0)) ||
          rewrite(max(x, c0), a, is_min_value(c0)) ||
-         rewrite(max((x / c0) * c0, x), b, c0 > 0) ||
-         rewrite(max(x, (x / c0) * c0), a, c0 > 0) ||
+         ((no_overflow_int(op->type) || op->type.is_uint()) &&
+          (rewrite(max((x / c0) * c0, x), b, c0 > 0) ||
+           rewrite(max(x, (x / c0) * c0), a, c0 > 0))) ||
          rewrite(max(max(x, y), x), a) ||
          rewrite(max(max(x, y), y), a) ||
          rewrite(max(max(max(x, y), z), x), a) ||
@@ -128,40 +135,42 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
          rewrite(max(likely(x), x), b) ||
          rewrite(max(x, likely(x)), a) ||
          rewrite(max(likely_if_innermost(x), x), b) ||
-         rewrite(max(x, likely_if_innermost(x)), a) ||
+         rewrite(max(x, likely_if_innermost(x)), a)) ||
 
-         (no_overflow(op->type) &&
+        (no_overflow(op->type) &&
+         (EVAL_IN_LAMBDA  //
           (rewrite(max(ramp(x, y, lanes), broadcast(z, lanes)), a,
                    can_prove(x + y * (lanes - 1) >= z && x >= z)) ||
            rewrite(max(ramp(x, y, lanes), broadcast(z, lanes)), b,
-                   can_prove(x + y * (lanes - 1) <= z && x <= z)) ||
-           // Compare x to a stair-step function in x
-           rewrite(max(((x + c0) / c1) * c1 + c2, x), a, c1 > 0 && c0 + c2 >= c1 - 1) ||
-           rewrite(max(x, ((x + c0) / c1) * c1 + c2), b, c1 > 0 && c0 + c2 >= c1 - 1) ||
-           rewrite(max(((x + c0) / c1) * c1 + c2, x), b, c1 > 0 && c0 + c2 <= 0) ||
-           rewrite(max(x, ((x + c0) / c1) * c1 + c2), a, c1 > 0 && c0 + c2 <= 0) ||
-           rewrite(max((x / c0) * c0, (x / c1) * c1 + c2), b, c2 >= c1 && c1 > 0 && c0 != 0) ||
-           // Special cases where c0 or c2 is zero
-           rewrite(max((x / c1) * c1 + c2, x), a, c1 > 0 && c2 >= c1 - 1) ||
-           rewrite(max(x, (x / c1) * c1 + c2), b, c1 > 0 && c2 >= c1 - 1) ||
-           rewrite(max(((x + c0) / c1) * c1, x), a, c1 > 0 && c0 >= c1 - 1) ||
-           rewrite(max(x, ((x + c0) / c1) * c1), b, c1 > 0 && c0 >= c1 - 1) ||
-           rewrite(max((x / c1) * c1 + c2, x), b, c1 > 0 && c2 <= 0) ||
-           rewrite(max(x, (x / c1) * c1 + c2), a, c1 > 0 && c2 <= 0) ||
-           rewrite(max(((x + c0) / c1) * c1, x), b, c1 > 0 && c0 <= 0) ||
-           rewrite(max(x, ((x + c0) / c1) * c1), a, c1 > 0 && c0 <= 0) ||
+                   can_prove(x + y * (lanes - 1) <= z && x <= z))) ||
+          EVAL_IN_LAMBDA  //
+          (               // Compare x to a stair-step function in x
+              rewrite(max(((x + c0) / c1) * c1 + c2, x), a, c1 > 0 && c0 + c2 >= c1 - 1) ||
+              rewrite(max(x, ((x + c0) / c1) * c1 + c2), b, c1 > 0 && c0 + c2 >= c1 - 1) ||
+              rewrite(max(((x + c0) / c1) * c1 + c2, x), b, c1 > 0 && c0 + c2 <= 0) ||
+              rewrite(max(x, ((x + c0) / c1) * c1 + c2), a, c1 > 0 && c0 + c2 <= 0) ||
+              rewrite(max((x / c0) * c0, (x / c1) * c1 + c2), b, c2 >= c1 && c1 > 0 && c0 != 0) ||
+              // Special cases where c0 or c2 is zero
+              rewrite(max((x / c1) * c1 + c2, x), a, c1 > 0 && c2 >= c1 - 1) ||
+              rewrite(max(x, (x / c1) * c1 + c2), b, c1 > 0 && c2 >= c1 - 1) ||
+              rewrite(max(((x + c0) / c1) * c1, x), a, c1 > 0 && c0 >= c1 - 1) ||
+              rewrite(max(x, ((x + c0) / c1) * c1), b, c1 > 0 && c0 >= c1 - 1) ||
+              rewrite(max((x / c1) * c1 + c2, x), b, c1 > 0 && c2 <= 0) ||
+              rewrite(max(x, (x / c1) * c1 + c2), a, c1 > 0 && c2 <= 0) ||
+              rewrite(max(((x + c0) / c1) * c1, x), b, c1 > 0 && c0 <= 0) ||
+              rewrite(max(x, ((x + c0) / c1) * c1), a, c1 > 0 && c0 <= 0) ||
 
-           rewrite(max(x, min(x, y) + c0), a, c0 <= 0) ||
-           rewrite(max(x, min(y, x) + c0), a, c0 <= 0) ||
-           rewrite(max(min(x, y) + c0, x), b, c0 <= 0) ||
-           rewrite(max(min(x, y) + c0, y), b, c0 <= 0) ||
-           rewrite(max(min(x, y + c0), y), b, c0 <= 0) ||
+              rewrite(max(x, min(x, y) + c0), a, c0 <= 0) ||
+              rewrite(max(x, min(y, x) + c0), a, c0 <= 0) ||
+              rewrite(max(min(x, y) + c0, x), b, c0 <= 0) ||
+              rewrite(max(min(x, y) + c0, y), b, c0 <= 0) ||
+              rewrite(max(min(x, y + c0), y), b, c0 <= 0) ||
 
-           (no_overflow_int(op->type) &&
-            (rewrite(max(min(c0 - x, x), c1), b, 2 * c1 >= c0 - 1) ||
-             rewrite(max(min(x, c0 - x), c1), b, 2 * c1 >= c0 - 1))) ||
+              (no_overflow_int(op->type) &&
+               (rewrite(max(min(c0 - x, x), c1), b, 2 * c1 >= c0 - 1) ||
+                rewrite(max(min(x, c0 - x), c1), b, 2 * c1 >= c0 - 1))) ||
 
-           false)))) {
+              false)))) {
 
         if (info) {
             // One of the cancellation rules above may give us tighter bounds
@@ -234,9 +243,10 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
          rewrite(max(slice(x, c0, c1, c2), slice(y, c0, c1, c2)), slice(max(x, y), c0, c1, c2), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(max(slice(x, c0, c1, c2), max(slice(y, c0, c1, c2), z)), max(slice(max(x, y), c0, c1, c2), z), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(max(slice(x, c0, c1, c2), max(z, slice(y, c0, c1, c2))), max(slice(max(x, y), c0, c1, c2), z), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
-         rewrite(max(transpose(x, c0), transpose(y, c0)), transpose(max(x, y), c0)) ||
+         rewrite(max(transpose(x, c0), transpose(y, c0)), transpose(max(x, y), c0))) ||
 
-         (no_overflow(op->type) &&
+        (no_overflow(op->type) &&
+         (EVAL_IN_LAMBDA  //
           (rewrite(max(min(x, c0), min(y, c1) + c2), min(max(x, y + c2), c0), c0 == c1 + c2) ||
            rewrite(max(min(x + c0, y), min(x, y) + c1), min(x + c0, y), c1 <= c0 && c1 <= 0) ||
            rewrite(max(min(y, x + c0), min(y, x) + c1), min(y, x + c0), c1 <= c0 && c1 <= 0) ||
@@ -251,17 +261,17 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(select(x, y + c0, z), y), select(x, y, max(y, z)), c0 < 0) ||
            rewrite(max(select(x, y + c0, z), y), select(x, y + c0, max(y, z)), c0 > 0) ||
 
-           rewrite(max(max(x, y) + c0, x), max(x, y + c0), c0 < 0) ||
-           rewrite(max(max(x, y + z), (w + z) + u), max(x, max(y, w + u) + z)) ||
-           rewrite(max(max(y + z, x), (w + z) + u), max(x, max(y, w + u) + z)) ||
+           rewrite(max(max(x, y) + c0, x), max(x, y + c0), c0 < 0 && !const_add_overflows(y, c0)) ||
+           rewrite(max(max(x, y + z), (w + z) + u), max(x, max(y, w + u) + z), !const_add_overflows(w, u)) ||
+           rewrite(max(max(y + z, x), (w + z) + u), max(x, max(y, w + u) + z), !const_add_overflows(w, u)) ||
 
            rewrite(max(max(x, y) + c0, x), max(x, y) + c0, c0 > 0) ||
-           rewrite(max(max(y, x) + c0, x), max(y + c0, x), c0 < 0) ||
+           rewrite(max(max(y, x) + c0, x), max(y + c0, x), c0 < 0 && !const_add_overflows(y, c0)) ||
            rewrite(max(max(y, x) + c0, x), max(y, x) + c0, c0 > 0) ||
 
-           rewrite(max(x, max(x, y) + c0), max(x, y + c0), c0 < 0) ||
+           rewrite(max(x, max(x, y) + c0), max(x, y + c0), c0 < 0 && !const_add_overflows(y, c0)) ||
            rewrite(max(x, max(x, y) + c0), max(x, y) + c0, c0 > 0) ||
-           rewrite(max(x, max(y, x) + c0), max(x, y + c0), c0 < 0) ||
+           rewrite(max(x, max(y, x) + c0), max(x, y + c0), c0 < 0 && !const_add_overflows(y, c0)) ||
            rewrite(max(x, max(y, x) + c0), max(x, y) + c0, c0 > 0) ||
 
            rewrite(max(x + c0, c1), max(x, fold(c1 - c0)) + c0) ||
@@ -280,9 +290,10 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(x, max(x + c0, y)), max(x + c0, y), c0 > 0) ||
            rewrite(max(x, max(x + c0, y)), max(x, y), c0 < 0) ||
            rewrite(max(x, max(y, x + c0)), max(y, x + c0), c0 > 0) ||
-           rewrite(max(x, max(y, x + c0)), max(x, y), c0 < 0) ||
+           rewrite(max(x, max(y, x + c0)), max(x, y), c0 < 0)) ||
 
-           rewrite(max(x + y, x + z), x + max(y, z)) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(max(x + y, x + z), x + max(y, z)) ||
            rewrite(max(x + y, z + x), x + max(y, z)) ||
            rewrite(max(y + x, x + z), max(y, z) + x) ||
            rewrite(max(y + x, z + x), max(y, z) + x) ||
@@ -291,10 +302,18 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(y + x, x), max(y, 0) + x) ||
            rewrite(max(x + y, x), x + max(y, 0)) ||
 
-           rewrite(max((x * c0 + y) * c1, x * c2 + z), max(y * c1, z) + x * c2, c0 * c1 == c2) ||
-           rewrite(max((y + x * c0) * c1, x * c2 + z), max(y * c1, z) + x * c2, c0 * c1 == c2) ||
-           rewrite(max((x * c0 + y) * c1, z + x * c2), max(y * c1, z) + x * c2, c0 * c1 == c2) ||
-           rewrite(max((y + x * c0) * c1, z + x * c2), max(y * c1, z) + x * c2, c0 * c1 == c2) ||
+           rewrite(max((x * c0 + y) * c1, x * c2 + z), max(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((y + x * c0) * c1, x * c2 + z), max(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((x * c0 + y) * c1, z + x * c2), max(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((y + x * c0) * c1, z + x * c2), max(y * c1, z) + x * c2,
+                   c0 * c1 == c2 && !const_mul_overflows(y, c1) &&
+                       (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
 
            rewrite(max(max(x + y, z), x + w), max(x + max(y, w), z)) ||
            rewrite(max(max(z, x + y), x + w), max(x + max(y, w), z)) ||
@@ -306,22 +325,32 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(max(y + x, z), w + x), max(max(y, w) + x, z)) ||
            rewrite(max(max(z, y + x), w + x), max(max(y, w) + x, z)) ||
 
-           rewrite(max((x + w) + y, x + z), x + max(w + y, z)) ||
-           rewrite(max((w + x) + y, x + z), max(w + y, z) + x) ||
-           rewrite(max((x + w) + y, z + x), x + max(w + y, z)) ||
-           rewrite(max((w + x) + y, z + x), max(w + y, z) + x) ||
-           rewrite(max((x + w) + y, x), x + max(w + y, 0)) ||
-           rewrite(max((w + x) + y, x), x + max(w + y, 0)) ||
-           rewrite(max(x + y, (w + x) + z), x + max(w + z, y)) ||
-           rewrite(max(x + y, (x + w) + z), x + max(w + z, y)) ||
-           rewrite(max(y + x, (w + x) + z), max(w + z, y) + x) ||
-           rewrite(max(y + x, (x + w) + z), max(w + z, y) + x) ||
-           rewrite(max(x, (w + x) + z), x + max(w + z, 0)) ||
-           rewrite(max(x, (x + w) + z), x + max(w + z, 0)) ||
+           rewrite(max((x + w) + y, x + z), x + max(w + y, z),
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((w + x) + y, x + z), max(w + y, z) + x,
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((x + w) + y, z + x), x + max(w + y, z),
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((w + x) + y, z + x), max(w + y, z) + x,
+                   !const_add_overflows(w, y) && (!op->type.is_int() || (!is_const(z, ty_int_max) && !is_const(z, ty_int_min)))) ||
+           rewrite(max((x + w) + y, x), x + max(w + y, 0), !const_add_overflows(w, y)) ||
+           rewrite(max((w + x) + y, x), x + max(w + y, 0), !const_add_overflows(w, y)) ||
+           rewrite(max(x + y, (w + x) + z), x + max(w + z, y),
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(max(x + y, (x + w) + z), x + max(w + z, y),
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(max(y + x, (w + x) + z), max(w + z, y) + x,
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(max(y + x, (x + w) + z), max(w + z, y) + x,
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
+           rewrite(max(x, (w + x) + z), x + max(w + z, 0), !const_add_overflows(w, z)) ||
+           rewrite(max(x, (x + w) + z), x + max(w + z, 0), !const_add_overflows(w, z))) ||
 
-           rewrite(max(y - x, z - x), max(y, z) - x) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(max(y - x, z - x), max(y, z) - x) ||
            rewrite(max(x - y, x - z), x - min(y, z)) ||
-           rewrite(max(x - y, x + z), x - min(y, 0 - z)) ||
+           rewrite(max(x - y, x + z), x - min(y, 0 - z),
+                   !const_sub_overflows(0, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
            rewrite(max(max(x, y) - x, 0), max(y - x, 0)) ||
            rewrite(max(max(x, y) - y, 0), max(x - y, 0)) ||
            rewrite(max(max(x, y) - max(z, x), 0), max(y - max(z, x), 0)) ||
@@ -333,19 +362,22 @@ Expr Simplify::visit(const Max *op, ExprInfo *info) {
            rewrite(max(max((y + c0) / c1, x) * c1, y + c2), max(x * c1, y + c2), c1 > 0 && c0 <= c2) ||
            rewrite(max(max((y + c0) / c1, x) * c1 + c2, y), max(x * c1 + c2, y), c1 > 0 && c0 + c2 <= 0) ||
            rewrite(max(max((y + c0) / c1, x) * c1, y), max(x * c1, y), c1 > 0 && c0 <= 0) ||
-           rewrite(max(x - y, (z - y) + w), max(x, z + w) - y) ||
-           rewrite(max(x - y, w + (z - y)), max(x, w + z) - y) ||
+           rewrite(max(x - y, (z - y) + w), max(x, z + w) - y,
+                   !const_add_overflows(z, w) && (!op->type.is_int() || (!is_const(x, ty_int_max) && !is_const(x, ty_int_min)))) ||
+           rewrite(max(x - y, w + (z - y)), max(x, w + z) - y,
+                   !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(x, ty_int_max) && !is_const(x, ty_int_min)))) ||
 
            rewrite(max(x, x - y), x - min(y, 0)) ||
            rewrite(max(x - y, x), x - min(y, 0)) ||
-           rewrite(max(x, (x - y) + z), x + max(z - y, 0)) ||
-           rewrite(max(x, z + (x - y)), x + max(z - y, 0)) ||
-           rewrite(max(x, (x - y) - z), x - min(y + z, 0)) ||
-           rewrite(max((x - y) + z, x), max(z - y, 0) + x) ||
-           rewrite(max(z + (x - y), x), max(z - y, 0) + x) ||
-           rewrite(max((x - y) - z, x), x - min(y + z, 0)) ||
+           rewrite(max(x, (x - y) + z), x + max(z - y, 0), !const_sub_overflows(z, y)) ||
+           rewrite(max(x, z + (x - y)), x + max(z - y, 0), !const_sub_overflows(z, y)) ||
+           rewrite(max(x, (x - y) - z), x - min(y + z, 0), !const_add_overflows(y, z)) ||
+           rewrite(max((x - y) + z, x), max(z - y, 0) + x, !const_sub_overflows(z, y)) ||
+           rewrite(max(z + (x - y), x), max(z - y, 0) + x, !const_sub_overflows(z, y)) ||
+           rewrite(max((x - y) - z, x), x - min(y + z, 0), !const_add_overflows(y, z))) ||
 
-           rewrite(max(x * c0, c1), max(x, fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(max(x * c0, c1), max(x, fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||
            rewrite(max(x * c0, c1), min(x, fold(c1 / c0)) * c0, c0 < 0 && c1 % c0 == 0) ||
 
            rewrite(max(x * c0, y * c1), max(x, y * fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||

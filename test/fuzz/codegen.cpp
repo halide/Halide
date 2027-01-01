@@ -206,8 +206,11 @@ bool test_codegen(std::vector<Param<int>> &params,
         }
         f.compile_jit(target);
     } catch (const CompileError &err) {
-        // Halide intentionally rejects floating-point division by a constant 0.
-        if (std::string(err.what()).find("Division by constant zero") != std::string::npos) {
+        // Halide intentionally rejects floating-point division by constant 0
+        // and constant-folded signed integer overflow in int32/int64.
+        std::string msg = err.what();
+        if (msg.find("Division by constant zero") != std::string::npos ||
+            msg.find("Signed integer overflow") != std::string::npos) {
             return true;
         }
         if (verbose) {
@@ -223,6 +226,17 @@ bool test_codegen(std::vector<Param<int>> &params,
                       << err.what() << "\n";
         }
         return false;
+    }
+
+    Expr simplified_raw;
+    if (!float_mode) {
+        Scope<Interval> bounds;
+        bounds.push(x_param_name, Interval(0, width - 1));
+        try {
+            simplified_raw = simplify(raw_expr, bounds);
+        } catch (const Error &) {
+            simplified_raw = raw_expr;
+        }
     }
 
     Buffer<> out(elem_t, width);
@@ -267,6 +281,18 @@ bool test_codegen(std::vector<Param<int>> &params,
             }
             if (expected.did_overflow || ei.saw_float_minmax_nan) {
                 continue;
+            }
+            // Lowering simplifies integer expressions under Halide's no-overflow
+            // assumptions, which can legitimately introduce intermediate signed
+            // overflow on large inputs (e.g. (a - y) + c < y => a + c < y * 2).
+            if (!float_mode && simplified_raw.defined()) {
+                try {
+                    if (ei.eval(simplified_raw).did_overflow) {
+                        continue;
+                    }
+                } catch (const Error &) {
+                    continue;
+                }
             }
 
             ExprInterpreter::Scalar actual = read_buffer_lane(out, elem_t, lane);

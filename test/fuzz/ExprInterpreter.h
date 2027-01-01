@@ -19,6 +19,7 @@ public:
         Type type;
         std::vector<Scalar> lanes;
         bool did_overflow{false};
+        bool did_sio{false};
 
         EvalValue() = default;
         explicit EvalValue(Type t);
@@ -32,6 +33,9 @@ public:
 
     std::map<std::string, EvalValue> var_env;
     EvalValue result;
+    bool saw_non_finite{false};
+    bool saw_unreachable{false};
+    bool saw_inexact_float{false};
 
     EvalValue eval(const Expr &e);
 

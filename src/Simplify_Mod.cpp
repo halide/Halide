@@ -56,13 +56,13 @@ Expr Simplify::visit(const Mod *op, ExprInfo *info) {
            rewrite((x * c0) % c1, (x % fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||
            rewrite((x * c0 + y) % c1, y % c1, c0 % c1 == 0) ||
            rewrite((y + x * c0) % c1, y % c1, c0 % c1 == 0) ||
-           rewrite((x * c0 - y) % c1, (-y) % c1, c0 % c1 == 0) ||
+           rewrite((x * c0 - y) % c1, (-y) % c1, c0 % c1 == 0 && !const_sub_overflows(0, y)) ||
            rewrite((y - x * c0) % c1, y % c1, c0 % c1 == 0) ||
            rewrite((x - y) % 2, (x + y) % 2) ||  // Addition and subtraction are the same modulo 2, because -1 == 1
-           rewrite((((x * c0) + y) - z) % c1, (y - z) % c1, c0 % c1 == 0) ||
-           rewrite((((x * c0) + y) + z) % c1, (y + z) % c1, c0 % c1 == 0) ||
-           rewrite((((x * c0) - y) - z) % c1, (-y - z) % c1, c0 % c1 == 0) ||
-           rewrite((((x * c0) - y) + z) % c1, (z - y) % c1, c0 % c1 == 0) ||
+           rewrite((((x * c0) + y) - z) % c1, (y - z) % c1, c0 % c1 == 0 && !const_sub_overflows(y, z)) ||
+           rewrite((((x * c0) + y) + z) % c1, (y + z) % c1, c0 % c1 == 0 && !const_add_overflows(y, z)) ||
+           rewrite((((x * c0) - y) - z) % c1, (-y - z) % c1, c0 % c1 == 0 && !const_sub_overflows(0, y)) ||
+           rewrite((((x * c0) - y) + z) % c1, (z - y) % c1, c0 % c1 == 0 && !const_sub_overflows(z, y)) ||
 
            rewrite(ramp(x, c0, c2) % broadcast(c1, c2), broadcast(x, c2) % broadcast(c1, c2), (c0 % c1 == 0)) ||
            rewrite(ramp(x, c0, lanes) % broadcast(c1, lanes), ramp(x % c1, c0, lanes),

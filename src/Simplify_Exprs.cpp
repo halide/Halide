@@ -80,54 +80,69 @@ Expr Simplify::visit(const VectorReduce *op, ExprInfo *info) {
         return value;
     }
 
-    if (info && op->type.is_int_or_uint()) {
-        switch (op->op) {
-        case VectorReduce::Add: {
-            // A horizontal add of `factor` lanes is the sum of `factor`
-            // (possibly distinct) values each in `info->bounds` with
-            // alignment `info->alignment`. Treating it as multiplication by
-            // `factor` would be wrong -- that would claim a tighter modulus
-            // than we actually have. Instead we add the per-lane alignment to
-            // itself `factor` times.
-            ModulusRemainder one_lane = info->alignment;
-            info->bounds = info->bounds * factor;
-            for (int i = 1; i < factor; i++) {
-                info->alignment = info->alignment + one_lane;
-            }
-            info->cast_to(op->type);
-            break;
-        }
-        case VectorReduce::SaturatingAdd: {
-            ConstantInterval unsaturated = info->bounds * factor;
-            if (op->type.can_represent(unsaturated)) {
+    if (info) {
+        if (op->type.is_int_or_uint()) {
+            switch (op->op) {
+            case VectorReduce::Add: {
+                // A horizontal add of `factor` lanes is the sum of `factor`
+                // (possibly distinct) values each in `info->bounds` with
+                // alignment `info->alignment`. Treating it as multiplication by
+                // `factor` would be wrong -- that would claim a tighter modulus
+                // than we actually have. Instead we add the per-lane alignment to
+                // itself `factor` times.
                 ModulusRemainder one_lane = info->alignment;
-                info->bounds = unsaturated;
+                info->bounds = info->bounds * factor;
                 for (int i = 1; i < factor; i++) {
                     info->alignment = info->alignment + one_lane;
                 }
-            } else {
-                info->bounds = saturating_cast(op->type, unsaturated);
-                info->alignment = ModulusRemainder{};
+                info->cast_to(op->type);
+                break;
             }
-            break;
-        }
-        case VectorReduce::Mul:
-            // Don't try to infer anything about bounds. Leave the
-            // alignment unchanged even though we could theoretically
-            // upgrade it.
-            info->bounds = ConstantInterval{};
-            break;
-        case VectorReduce::Min:
-        case VectorReduce::Max:
-            // Bounds and alignment of the result are just the bounds and alignment of the arg.
-            break;
-        case VectorReduce::And:
-        case VectorReduce::Or:
-            // For integer types this is a bitwise operator. Don't try
-            // to infer anything for now.
-            info->bounds = ConstantInterval{};
-            info->alignment = ModulusRemainder{};
-            break;
+            case VectorReduce::SaturatingAdd: {
+                ConstantInterval unsaturated = info->bounds * factor;
+                if (op->type.can_represent(unsaturated)) {
+                    ModulusRemainder one_lane = info->alignment;
+                    info->bounds = unsaturated;
+                    for (int i = 1; i < factor; i++) {
+                        info->alignment = info->alignment + one_lane;
+                    }
+                } else {
+                    info->bounds = saturating_cast(op->type, unsaturated);
+                    info->alignment = ModulusRemainder{};
+                }
+                break;
+            }
+            case VectorReduce::Mul: {
+                // A horizontal product of `factor` lanes each with alignment
+                // `one_lane` has alignment `one_lane^factor`.
+                ModulusRemainder one_lane = info->alignment;
+                info->bounds = ConstantInterval{};
+                for (int i = 1; i < factor; i++) {
+                    info->alignment = info->alignment * one_lane;
+                    if (info->alignment.modulus == 1) {
+                        break;
+                    }
+                }
+                info->cast_to(op->type);
+                info->trim_bounds_using_alignment();
+                break;
+            }
+            case VectorReduce::Min:
+            case VectorReduce::Max:
+                // Bounds and alignment of the result are just the bounds and alignment of the arg.
+                break;
+            case VectorReduce::And:
+            case VectorReduce::Or:
+                // For integer types this is a bitwise operator. Don't try
+                // to infer anything for now.
+                info->bounds = ConstantInterval{};
+                info->alignment = ModulusRemainder{};
+                break;
+            }
+        } else if (op->op != VectorReduce::Min && op->op != VectorReduce::Max) {
+            // For non-integer reductions other than Min/Max, the reduced result
+            // does not inherit the per-lane bounds of op->value.
+            *info = ExprInfo{};
         }
     }
 

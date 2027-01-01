@@ -2939,6 +2939,8 @@ void check_expr_info() {
     }
 }
 
+void check_soundness_regressions();
+
 int main(int argc, char **argv) {
     check_invariant();
     check_casts();
@@ -3231,6 +3233,16 @@ int main(int argc, char **argv) {
     // Check a bounds-related fuzz tester failure found in issue https://github.com/halide/Halide/issues/3764
     check(Let::make("b", 105, 336 / max(cast<int32_t>(cast<int16_t>(Variable::make(Int(32), "b"))), 38) + 29), 32);
 
+    check_soundness_regressions();
+
+    printf("Success!\n");
+
+    return 0;
+}
+
+void check_soundness_regressions() {
+    Expr x = Var("x"), y = Var("y");
+
     // Interleaving wrapping uint8 ramps where terms * diff wraps to r->stride must keep diff as the stride.
     check(Shuffle::make_interleave({Ramp::make(make_const(UInt(8), 0), make_const(UInt(8), 2), 2),
                                     Ramp::make(make_const(UInt(8), 129), make_const(UInt(8), 2), 2)}),
@@ -3301,7 +3313,317 @@ int main(int argc, char **argv) {
         internal_assert(equal(s1, s2)) << "Not idempotent: " << s1 << " vs " << s2;
     }
 
-    printf("Success!\n");
+    // VectorReduce::Mul alignment combines the per-lane alignment `factor` times.
+    {
+        Expr vr_const = VectorReduce::make(VectorReduce::Mul, Broadcast::make(make_const(UInt(32), 4), 2), 1);
+        check(Cast::make(UInt(8), vr_const), make_const(UInt(8), 16));
 
-    return 0;
+        Expr vr_neg = VectorReduce::make(VectorReduce::Mul, Broadcast::make(-6, 8), 4);
+        check(vr_neg / Broadcast::make(2, 4), Broadcast::make(18, 4));
+
+        Expr vr_ramp = VectorReduce::make(VectorReduce::Mul, Ramp::make(x * 4 + 2, 4, 2), 1);
+        check(vr_ramp % 4, 0);
+
+        // Wrapping uint8 product: (20 * 20) mod 256 == 144.
+        Expr vr_wrap = VectorReduce::make(VectorReduce::Mul, Broadcast::make(make_const(UInt(8), 20), 2), 1);
+        check(Cast::make(Int(32), vr_wrap), 144);
+    }
+
+    // Interleaving extract_bits with a non-Call vector must not crash.
+    {
+        Expr e = Shuffle::make_interleave({
+            extract_bits(UInt(8, 2), Broadcast::make(cast<uint16_t>(x), 2), 0),
+            Broadcast::make(cast<uint8_t>(y), 2),
+        });
+        check(e, e);
+    }
+
+    // 2-arg if_then_else with unreachable true branch simplifies to zero, and
+    // 3-arg if_then_else propagates ExprInfo from the surviving branch.
+    {
+        Expr unr = Call::make(UInt(16), Call::unreachable, {}, Call::PureIntrinsic);
+        Expr e2 = Call::make(UInt(16), Call::if_then_else, {x != 0, unr}, Call::PureIntrinsic);
+        check(e2, make_const(UInt(16), 0));
+
+        Expr e3 = Call::make(Int(32), Call::if_then_else,
+                             {x != 0, Call::make(Int(32), Call::unreachable, {}, Call::PureIntrinsic), 5},
+                             Call::PureIntrinsic);
+        check(e3 + 3, 8);
+    }
+
+    // promise_clamped must only lift broadcasts outwards when all three lane
+    // counts match.
+    {
+        Expr pc_mismatch = Call::make(
+            UInt(8, 8), Call::unsafe_promise_clamped,
+            {Broadcast::make(Ramp::make(make_const(UInt(8), 113), make_const(UInt(8), 32), 4), 2),
+             Broadcast::make(make_const(UInt(8), 243), 8),
+             Broadcast::make(Ramp::make(cast<uint8_t>(x), cast<uint8_t>(x), 2), 4)},
+            Call::Intrinsic);
+        check(pc_mismatch, pc_mismatch);
+
+        Expr z = Var("z");
+        Expr pc_match = Call::make(
+            Int(32, 4), Call::promise_clamped,
+            {Broadcast::make(x, 4), Broadcast::make(y, 4), Broadcast::make(z, 4)},
+            Call::Intrinsic);
+        check(pc_match, Broadcast::make(Call::make(Int(32), Call::promise_clamped, {x, y, z}, Call::Intrinsic), 4));
+    }
+
+    // abs() of a non-positive signed integer negates in the signed type when
+    // strictly above INT_MIN (preserving tight bounds) and in the unsigned
+    // result type otherwise (avoiding signed overflow at INT_MIN), remutating
+    // the result for idempotency.
+    {
+        check(abs(min(x, 0)), make_const(UInt(32), 0) - cast<uint32_t>(min(x, 0)));
+        Expr x64 = cast<int64_t>(x);
+        check(abs(min(x64, make_const(Int(64), 0))),
+              make_const(UInt(64), 0) - cast<uint64_t>(min(x64, make_const(Int(64), 0))));
+        check(abs(Ramp::make(INT32_MIN, 45, 3)),
+              Broadcast::make(make_const(UInt(32), 0), 3) - Cast::make(UInt(32, 3), Ramp::make(INT32_MIN, 45, 3)));
+        check(abs(Ramp::make(-97, 45, 3)), Cast::make(UInt(32, 3), Ramp::make(97, -45, 3)));
+        check(1 - cast<int32_t>(abs((x % 2) - 1)), x % 2);
+        check(absd(make_const(Int(64), INT64_MAX - 1), make_const(Int(64), -34)),
+              make_const(UInt(64), (uint64_t)(INT64_MAX - 1) - (uint64_t)(int64_t)(-34)));
+        check(absd(make_const(Int(64), INT64_MIN), make_const(Int(64), INT64_MAX)),
+              make_const(UInt(64), UINT64_MAX));
+    }
+
+    // Non-constant rewrite rules must not emit signed_integer_overflow() when
+    // RHS constant folding overflows, and constant_fold_bin_op<Div> must detect
+    // INT_MIN / -1 overflow instead of wrapping.
+    {
+        Expr i32_min = make_const(Int(32), INT32_MIN);
+        Expr i32_max = make_const(Int(32), INT32_MAX);
+        Expr i64_min = make_const(Int(64), INT64_MIN);
+        Expr i64_max = make_const(Int(64), INT64_MAX);
+        Expr x64 = cast<int64_t>(x);
+
+        check_is_sio(i32_min / -1);
+        check_is_sio(i64_min / make_const(Int(64), -1));
+
+        check((x64 + make_const(Int(64), 2)) < make_const(Int(64), INT64_MIN + 1),
+              (x64 + make_const(Int(64), 2)) < make_const(Int(64), INT64_MIN + 1));
+        check(min(x64 + make_const(Int(64), -INT64_MAX), make_const(Int(64), 3)),
+              min(x64 + make_const(Int(64), -INT64_MAX), make_const(Int(64), 3)));
+        check((0 - x) * i32_min, 0 - x * i32_min);
+        check((1 - x) * i32_min, (1 - x) * i32_min);
+        Expr x64_min = x64 * i64_min + i64_min;
+        Expr add_div_sio = simplify(x64_min + x64_min / make_const(Int(64), -36));
+        if (Call::as_intrinsic(add_div_sio, {Call::signed_integer_overflow})) {
+            std::cerr << "Unexpected signed_integer_overflow in: " << add_div_sio << "\n";
+            abort();
+        }
+        check(substitute("x", 0, add_div_sio), make_const(Int(64), (int64_t)-8967167258053254257LL));
+        check(((x + -122) + -2147483647) == x, ((x + -122) + -2147483647) == x);
+        check(max((y - x) + i32_max, i32_max - x), max(i32_max - x, (y - x) + i32_max));
+        check(max(x - i32_min, x + y), max(x - i32_min, x + y));
+        check(x / i32_min - x, x / i32_min - x);
+        check((y - x) / i32_max - x, (y - x) / i32_max - x);
+        check(((x + i32_min) / -1) % 3, ((0 - x) - i32_min) % 3);
+        check((i32_min - x) / -1, x - i32_min);
+        check(Ramp::make(x, i32_min, 2) / Broadcast::make(-1, 2),
+              Ramp::make(x, i32_min, 2) / Broadcast::make(-1, 2));
+        check((x + i32_min) % -3 == 1, (x + i32_min) % -3 == 1);
+        check(x * 2 < i32_max, x * 2 < i32_max);
+        check(Ramp::make(make_const(Int(64), -58), make_const(Int(64), 1), 2) <
+                  Ramp::make(make_const(Int(64), INT64_MAX - 1), x64, 2),
+              Ramp::make(make_const(Int(64), -58), make_const(Int(64), 1), 2) <
+                  Ramp::make(make_const(Int(64), INT64_MAX - 1), x64, 2));
+        check(select(x < -70, 74, i32_min) - i32_min,
+              select(x < -70, 74, i32_min) - i32_min);
+        check(Ramp::make(make_const(Int(64), 94), make_const(Int(64), -100), 2) -
+                  Ramp::make(x64, make_const(Int(64), INT64_MAX - 1), 2),
+              Ramp::make(make_const(Int(64), 94), make_const(Int(64), -100), 2) -
+                  Ramp::make(x64, make_const(Int(64), INT64_MAX - 1), 2));
+    }
+
+    // Identity and lossless widening casts to no-overflow types must preserve ExprInfo.
+    {
+        Scope<Interval> bounds;
+        Scope<ModulusRemainder> alignment;
+        alignment.push("x", ModulusRemainder(2, 0));
+        Expr e = Cast::make(UInt(1), Cast::make(Int(32), Cast::make(Int(64), x)));
+        Expr s = simplify(e, bounds, alignment);
+        internal_assert(equal(s, const_false())) << "Expected false, got: " << s;
+    }
+
+    // (INT_MAX - x) < z and z < (INT_MIN - x) must not fold to false via
+    // ty.max() < z + x or z + x < ty.min().
+    {
+        Expr i32_min = make_const(Int(32), INT32_MIN);
+        Expr i32_max = make_const(Int(32), INT32_MAX);
+        check((i32_max - x) >= i32_max, x <= 0);
+        check((i32_max - x) < i32_max, 0 < x);
+        check((i32_max - x) < y, (i32_max - x) < y);
+        check(y < (i32_min - x), y < (i32_min - x));
+        check(i32_min < (i32_min - x), x < 0);
+    }
+
+    // Simplify_Div must not truncate 64-bit alignment modulus/remainder to 32-bit int.
+    {
+        Expr x64 = cast<int64_t>(x);
+        Expr e = (x64 * make_const(Int(64), -(int64_t{1} << 32)) + make_const(Int(64), -15)) / make_const(Int(64), 81);
+        check(e, e);
+        Expr e2 = (x64 * make_const(Int(64), int64_t{1} << 32) + make_const(Int(64), 1)) / make_const(Int(64), 3);
+        check(e2, e2);
+    }
+
+    // Algebraic rules that are unsound on wrapping integer types must not fire
+    // on Int(8)/Int(16)/UInt(8)/UInt(16)/UInt(32).
+    {
+        Expr x8 = cast<int8_t>(x), y8 = cast<int8_t>(y);
+        Expr z = Var("z"), w = Var("w");
+        Expr z8 = cast<int8_t>(z), w8 = cast<int8_t>(w);
+        Expr u8 = cast<uint8_t>(x);
+
+        // Simplify_Add: max(x, y * c0 + z) + (u - y) * c0
+        Expr x8_mul = x8 * make_const(Int(8), 3);
+        Expr add_wrap = max(x8_mul, y8 * make_const(Int(8), 127) + z8) + (w8 - y8) * make_const(Int(8), 127);
+        check(add_wrap, add_wrap);
+        check(max(x * 3, y * 127 + z) + (w - y) * 127, max(x * 3 - y * 127, z) + w * 127);
+
+        // Simplify_Sub: x - min(x - y, 0) and x - max(x - y, 0)
+        check(x8 - min(x8 - y8, make_const(Int(8), 0)), x8 - min(x8 - y8, make_const(Int(8), 0)));
+        check(x8 - max(x8 - y8, make_const(Int(8), 0)), x8 - max(x8 - y8, make_const(Int(8), 0)));
+        check(x - min(x - y, 0), max(x, y));
+        check(x - max(x - y, 0), min(x, y));
+
+        // Simplify_Min / Simplify_Max: min/max((x / c0) * c0, x)
+        Expr stair8 = (x8 / make_const(Int(8), 3)) * make_const(Int(8), 3);
+        check(min(stair8, x8), min(stair8, x8));
+        check(max(stair8, x8), max(stair8, x8));
+        // Still valid on Int(32) and unsigned integers (which cannot underflow).
+        check(min((x / 3) * 3, x), (x / 3) * 3);
+        check(max((x / 3) * 3, x), x);
+        check(min((u8 / make_const(UInt(8), 3)) * make_const(UInt(8), 3), u8),
+              (u8 / make_const(UInt(8), 3)) * make_const(UInt(8), 3));
+        check(max((u8 / make_const(UInt(8), 3)) * make_const(UInt(8), 3), u8), u8);
+
+        // Simplify_Select: select(0 < x, min(x * c0, c1), x * c0)
+        Expr sel_wrap = select(make_const(Int(8), 0) < x8,
+                               min(x8 * make_const(Int(8), 2), make_const(Int(8), 10)),
+                               x8 * make_const(Int(8), 2));
+        check(sel_wrap, sel_wrap);
+        check(select(0 < x, min(x * 2, 11), x * 2), min(x * 2, 11));
+    }
+
+    // Constant-folding is_finite/is_inf/is_nan must preserve vector lanes and
+    // update ExprInfo.
+    {
+        check(Halide::is_finite(Broadcast::make(Expr(1.0f), 4)), const_true(4));
+        check(Halide::is_inf(Broadcast::make(Expr(1.0), 2)), const_false(2));
+        check(Halide::is_nan(Broadcast::make(Expr(0.25f), 4)), const_false(4));
+    }
+
+    // Float VectorReduce (Add/Mul) must not inherit per-lane bounds from op->value.
+    {
+        Expr neg_one_f32x4 = Cast::make(Float(32, 4), Broadcast::make(IntImm::make(Int(64), -1), 4));
+        Expr mul_red = VectorReduce::make(VectorReduce::Mul, neg_one_f32x4, 2);
+        Expr mul_cast = Cast::make(Int(32, 2), mul_red);
+        // Must not fold to x2(-1); (-1.0f) * (-1.0f) == 1.0f.
+        Expr s_mul = simplify(mul_cast);
+        check(s_mul, Cast::make(Int(32, 2), VectorReduce::make(VectorReduce::Mul, Broadcast::make(Expr(-1.0f), 4), 2)));
+
+        Expr one_f32x4 = Cast::make(Float(32, 4), Broadcast::make(Expr(1), 4));
+        Expr add_red = VectorReduce::make(VectorReduce::Add, one_f32x4, 2);
+        Expr add_cast = Cast::make(Int(32, 2), add_red);
+        check(add_cast, Broadcast::make(Expr(2), 2));
+    }
+
+    // Secondary constant-overflow and INT_MIN/INT_MAX boundary guards in
+    // Div, LT, Sub, and Min/Max rules.
+    {
+        auto has_overflow = [](const Expr &e) {
+            bool found = false;
+            visit_with(e, [&](auto *self, const Call *op) {
+                if (op->is_intrinsic(Call::signed_integer_overflow)) {
+                    found = true;
+                } else if (!found) {
+                    self->visit_base(op);
+                }
+            });
+            return found;
+        };
+
+        Expr s1 = simplify((((x * 95) + (-2147483647)) + (-95)) / 95);
+        internal_assert(!has_overflow(s1)) << s1;
+
+        Expr s2 = simplify(max(0 - x, (IntImm::make(Int(32), -2147483648) - x) + (-1)));
+        internal_assert(!has_overflow(s2)) << s2;
+
+        Expr x64 = Variable::make(Int(64), "x64");
+        Expr q64 = x64 / IntImm::make(Int(64), 32);
+        Expr s3 = simplify((q64 + IntImm::make(Int(64), -9223372036854775807LL)) <
+                           (IntImm::make(Int(64), 9223372036854775807LL) - q64));
+        internal_assert(!has_overflow(s3)) << s3;
+
+        // Must not drop the min/max at INT32_MAX / INT32_MIN boundaries.
+        Expr s4 = simplify(x - min(y, x + 2147483647));
+        check(substitute("x", IntImm::make(Int(32), -2147483648), substitute("y", 0, s4)), -2147483647);
+
+        Expr s5 = simplify(x - max(x + 2147483647, y));
+        check(substitute("x", -1, substitute("y", 2147483647, s5)), IntImm::make(Int(32), -2147483648));
+
+        Expr s6 = simplify((x + 108) < select(y < 0, IntImm::make(Int(32), -2147483648), x + 108));
+        internal_assert(!has_overflow(s6)) << s6;
+    }
+
+    // Integer-division rewrite rules must not fire on floats or wrapping ints.
+    {
+        Expr xf32 = Variable::make(Float(32), "xf32");
+        Expr xf64 = Variable::make(Float(64), "xf64");
+        Expr yf64 = Variable::make(Float(64), "yf64");
+        Expr xi8 = Variable::make(Int(8), "xi8");
+        Expr yi8 = Variable::make(Int(8), "yi8");
+
+        // Sub: x - x % c0 must not rewrite to (x / c0) * c0 on floats.
+        check(xf32 - xf32 % 2.0f, xf32 - xf32 % 2.0f);
+        check(x - x % 2, (x / 2) * 2);
+
+        // EQ: x * c0 == c1 divisibility rule must not fire on floats.
+        Expr eq_f64 = simplify(xf64 * Expr(3.0) == Expr(10.5));
+        check(substitute("xf64", Expr(3.5), eq_f64), const_true());
+        check(x * 3 == 10, const_false());
+        check(x * 3 == 12, x == 4);
+
+        // Select: select(0 < x, (x * c0 + -1) / x, y) must only fire on
+        // no-overflow integers.
+        Expr sel_f64 = simplify(select(Expr(0.0) < xf64, ((xf64 * Expr(8.0)) + Expr(-1.0)) / xf64, yf64));
+        check(substitute("xf64", Expr(2.0), substitute("yf64", Expr(0.0), sel_f64)), Expr(7.5));
+
+        Expr sel_i8 = simplify(select(IntImm::make(Int(8), 0) < xi8,
+                                      ((xi8 * IntImm::make(Int(8), 2)) + IntImm::make(Int(8), -1)) / xi8,
+                                      yi8));
+        check(substitute("xi8", IntImm::make(Int(8), 100), substitute("yi8", IntImm::make(Int(8), 0), sel_i8)),
+              IntImm::make(Int(8), -1));
+
+        check(select(0 < x, ((x * 8) + -1) / x, y), select(0 < x, 7, y));
+    }
+
+    // EQ and LT must check truths/falsehoods on the mutated/commuted node
+    // (and complementary NE/LE/LT forms) so simplification with assumptions
+    // is idempotent on the first pass.
+    {
+        Scope<Interval> empty_bounds;
+        Scope<ModulusRemainder> empty_alignment;
+        Expr xu8 = cast<uint8_t>(x);
+        Expr yu8 = cast<uint8_t>(y);
+
+        Expr eq_assump = simplify(xu8 == make_zero(UInt(8)));
+        check(simplify(make_zero(UInt(8)) == xu8, empty_bounds, empty_alignment, {eq_assump}), const_true());
+        check(simplify(make_zero(UInt(8)) != xu8, empty_bounds, empty_alignment, {eq_assump}), const_false());
+
+        Expr ne_assump = simplify(x != 0);
+        check(simplify(0 == x, empty_bounds, empty_alignment, {ne_assump}), const_false());
+        check(simplify(0 != x, empty_bounds, empty_alignment, {ne_assump}), const_true());
+
+        Expr lt_assump = simplify(xu8 < yu8);
+        check(simplify((xu8 + make_zero(UInt(8))) < yu8, empty_bounds, empty_alignment, {lt_assump}), const_true());
+        check(simplify(yu8 < xu8, empty_bounds, empty_alignment, {lt_assump}), const_false());
+
+        Expr le_assump = simplify(xu8 <= yu8);
+        check(simplify((xu8 + make_zero(UInt(8))) <= yu8, empty_bounds, empty_alignment, {le_assump}), const_true());
+        check(simplify(yu8 < xu8, empty_bounds, empty_alignment, {le_assump}), const_false());
+    }
 }

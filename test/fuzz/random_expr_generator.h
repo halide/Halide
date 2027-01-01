@@ -22,6 +22,7 @@ public:
     bool gen_cast = true;
     bool gen_select = true;
     bool gen_arithmetic = true;
+    bool gen_arithmetic_abs = true;
     bool gen_bitwise = true;
     bool gen_bool_ops = true;
     bool gen_reinterpret = true;
@@ -33,6 +34,7 @@ public:
     bool gen_dag_reuse = false;
     bool gen_native_typed_vars = false;
     bool gen_intrinsics = false;
+    bool gen_control_intrinsics = false;
     bool interesting_constants = true;
     int max_nodes = 128;
 
@@ -49,7 +51,7 @@ public:
     explicit RandomExpressionGenerator(FuzzingContext &fuzz)
         : fuzz(fuzz) {
         for (int i = 0; i < 5; i++) {
-            fuzz_vars.emplace_back("a" + std::to_string(i));
+            fuzz_vars.emplace_back("fv" + std::to_string(i));
         }
     }
 
@@ -123,27 +125,41 @@ public:
             return UIntImm::make(UInt(1), fuzz.ConsumeBool() ? 1 : 0);
         }
         if (t.is_float()) {
+            // Use exact powers of two (plus 0) so fast-math reciprocal rewrites
+            // (x / c => x * (1 / c)) are bit-exact and do not trigger spurious
+            // discontinuity mismatches in float mod/comparisons.
             static constexpr double interesting_f[] = {
-                -256.0, -16.0, -2.0, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0, 2.0, 16.0, 256.0};
-            double v = fuzz.ConsumeBool() ?
-                           fuzz.PickValueInArray(interesting_f) :
-                           static_cast<double>(fuzz.ConsumeIntegralInRange<int>(-64, 64)) * 0.25;
-            return make_const(t, v);
+                -16.0, -8.0, -4.0, -2.0, -1.0, -0.5, -0.25, 0.0,
+                0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0};
+            return make_const(t, fuzz.PickValueInArray(interesting_f));
         }
-        if (overflow_undef) {
+        if (overflow_undef && t.is_int() && t.bits() >= 32) {
             // For no-overflow signed types, bias toward small signed values
             // (including negatives and 0/±1) that rarely trigger spurious
-            // overflow, while still sampling boundary values occasionally.
-            if (interesting_constants && fuzz.ConsumeIntegralInRange<int>(0, 4) == 0) {
-                static constexpr int interesting_small[] = {
-                    -128, -16, -4, -2, -1, 0, 1, 2, 3, 4, 8, 16, 127};
-                return cast(t, fuzz.PickValueInArray(interesting_small));
+            // overflow, while still sampling type-min/max boundaries.
+            if (interesting_constants && fuzz.ConsumeBool()) {
+                const int64_t lo = (t.bits() == 64) ?
+                                       std::numeric_limits<int64_t>::min() :
+                                       -(int64_t{1} << (t.bits() - 1));
+                const int64_t hi = (t.bits() == 64) ?
+                                       std::numeric_limits<int64_t>::max() :
+                                       (int64_t{1} << (t.bits() - 1)) - 1;
+                if (t.bits() == 64) {
+                    const int64_t interesting_64[] = {
+                        lo, lo + 1, -(int64_t{1} << 32), -128, -16, -4, -2, -1, 0,
+                        1, 2, 3, 4, 8, 16, 127, (int64_t{1} << 32), hi - 1, hi};
+                    return IntImm::make(t, fuzz.PickValueInArray(interesting_64));
+                }
+                const int64_t interesting_small[] = {
+                    lo, lo + 1, -128, -16, -4, -2, -1, 0, 1, 2, 3, 4, 8, 16, 127, hi - 1, hi};
+                return IntImm::make(t, fuzz.PickValueInArray(interesting_small));
             }
-            return cast(t, fuzz.ConsumeIntegralInRange<int>(-128, 127));
+            return IntImm::make(t, fuzz.ConsumeIntegralInRange<int>(-128, 127));
         }
         if (interesting_constants) {
             switch (fuzz.ConsumeIntegralInRange<int>(0, 3)) {
-            case 0: {
+            case 0:
+            case 1: {
                 if (t.is_int()) {
                     const int64_t lo = (t.bits() == 64) ?
                                            std::numeric_limits<int64_t>::min() :
@@ -152,7 +168,7 @@ public:
                                            std::numeric_limits<int64_t>::max() :
                                            (int64_t{1} << (t.bits() - 1)) - 1;
                     const int64_t interesting[] = {
-                        0, 1, -1, 2, -2, lo, lo + 1, hi, hi - 1, hi / 2, lo / 2};
+                        0, 1, -1, 2, -2, 3, -3, 4, lo, lo + 1, hi, hi - 1, hi / 2, lo / 2};
                     return IntImm::make(t, fuzz.PickValueInArray(interesting));
                 } else {
                     const uint64_t hi = (t.bits() == 64) ?
@@ -163,7 +179,6 @@ public:
                     return UIntImm::make(t, fuzz.PickValueInArray(interesting));
                 }
             }
-            case 1:
             case 2:
                 return cast(t, fuzz.ConsumeIntegralInRange<int>(t.is_int() ? -32 : 0, 32));
             default:
@@ -263,6 +278,225 @@ public:
         return random_expr_impl(t, depth, overflow_undef);
     }
 
+    // Build a small bottom-up scalar algebraic DAG of type t and append all
+    // generated compound nodes to `out`. Variables and constants live in a
+    // shared pool so repeated variables, constants, and subexpressions occur
+    // naturally at high density.
+    void random_algebraic_dag(Type t, std::vector<Expr> &out) {
+        internal_assert(t.is_scalar());
+        const bool is_bool_root = t.is_bool();
+        Type val_t = t;
+        if (is_bool_root) {
+            for (int attempt = 0; attempt < 8; attempt++) {
+                Type cand = random_scalar_type();
+                if (!cand.is_bool()) {
+                    val_t = cand;
+                    break;
+                }
+            }
+            if (val_t.is_bool()) {
+                out.push_back(random_expr(t, 4));
+                return;
+            }
+        }
+        const bool val_overflow_undef = val_t.is_int() && val_t.bits() >= 32;
+
+        std::vector<Expr> pool;
+        pool.reserve(16);
+
+        // Pick a generation profile (grammar slice) so each DAG explores a
+        // focused operator subset densely instead of diluting every step across
+        // all 8 operators at once:
+        //   0: linear + min/max algebra
+        //   1: affine + div/mod algebra
+        //   2: conditional select over arithmetic terms
+        //   3: unrestricted mix of all 8 operators
+        const int profile = fuzz.ConsumeIntegralInRange<int>(0, 3);
+
+        const size_t max_vars = std::min<size_t>(fuzz_vars.size(), 4);
+        size_t n_vars = 1;
+        if (profile == 0) {
+            n_vars = fuzz.ConsumeIntegralInRange<size_t>(std::min<size_t>(2, max_vars), max_vars);
+        } else if (profile == 1 || profile == 2) {
+            n_vars = fuzz.ConsumeIntegralInRange<size_t>(1, std::min<size_t>(2, max_vars));
+        } else {
+            n_vars = fuzz.ConsumeIntegralInRange<size_t>(1, max_vars);
+        }
+        for (size_t i = 0; i < n_vars; i++) {
+            const Param<int> &v = fuzz_vars[i];
+            if (gen_native_typed_vars && val_t != Int(32)) {
+                std::string typed_name = v.name() + "_" + type_suffix(val_t);
+                native_vars[typed_name] = val_t;
+                pool.push_back(Variable::make(val_t, typed_name));
+            } else {
+                pool.push_back(cast(val_t, v));
+            }
+        }
+
+        if (profile != 1 && fuzz.ConsumeBool()) {
+            pool.push_back(make_zero(val_t));
+        }
+        const int n_consts = (profile == 0) ? 1 : fuzz.ConsumeIntegralInRange<int>(2, 3);
+        const size_t consts_start = pool.size();
+        for (int i = 0; i < n_consts; i++) {
+            if (i == 1 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) {
+                int unit = fuzz.ConsumeIntegralInRange<int>(-1, 1);
+                pool.push_back(make_const(val_t, unit));
+            } else {
+                pool.push_back(random_scalar_const(val_t, val_overflow_undef));
+            }
+        }
+        const size_t consts_end = pool.size();
+
+        // Seed 1..2 affine/linear/quotient atoms from the pool's variables and
+        // constants, often sharing the primary constant c0 across atoms.
+        const int n_atoms = fuzz.ConsumeIntegralInRange<int>(1, 2);
+        const Expr primary_const = pool[consts_start];
+        const size_t atoms_start = pool.size();
+        for (int i = 0; i < n_atoms; i++) {
+            Expr v1 = pool[fuzz.ConsumeIntegralInRange<size_t>(0, n_vars - 1)];
+            Expr v2 = pool[fuzz.ConsumeIntegralInRange<size_t>(0, n_vars - 1)];
+            Expr c = fuzz.ConsumeBool() ?
+                         primary_const :
+                         pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
+            Expr c2 = (consts_end - consts_start >= 2 && fuzz.ConsumeBool()) ?
+                          pool[consts_start + 1] :
+                          pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
+            Expr atom;
+            int atom_kind = (profile == 0) ? fuzz.PickValueInArray({0, 3, 4, 5, 6}) :
+                            (profile == 1) ? fuzz.PickValueInArray({0, 1, 2, 4, 6}) :
+                            (profile == 2) ? fuzz.PickValueInArray({0, 1, 4, 6}) :
+                                             fuzz.ConsumeIntegralInRange<int>(0, 6);
+            switch (atom_kind) {
+            case 0:
+                atom = Mul::make(v1, c);
+                break;
+            case 1:
+                atom = Div::make(v1, c);
+                break;
+            case 2:
+                atom = Mod::make(v1, c);
+                break;
+            case 3:
+                atom = Sub::make(v1, v2);
+                break;
+            case 4:
+                atom = Add::make(Mul::make(v1, c), v2);
+                break;
+            case 5:
+                atom = Mul::make(Sub::make(v1, v2), c);
+                break;
+            default:
+                atom = Add::make(Mul::make(v1, c), c2);
+                break;
+            }
+            pool.push_back(std::move(atom));
+        }
+
+        auto pick_operand = [&]() -> Expr {
+            return pool[fuzz.ConsumeIntegralInRange<size_t>(0, pool.size() - 1)];
+        };
+        auto pick_var = [&]() -> Expr {
+            return pool[fuzz.ConsumeIntegralInRange<size_t>(0, n_vars - 1)];
+        };
+        auto pick_const_or_var = [&]() -> Expr {
+            if (fuzz.ConsumeBool()) {
+                return pool[fuzz.ConsumeIntegralInRange<size_t>(consts_start, consts_end - 1)];
+            }
+            return pick_var();
+        };
+
+        static make_bin_op_fn cmps[] = {
+            EQ::make, NE::make, LT::make, LE::make, GT::make, GE::make};
+
+        const int steps = (profile == 2) ? 2 : fuzz.ConsumeIntegralInRange<int>(2, 4);
+        for (int s = 0; s < steps; s++) {
+            int op_kind;
+            if (profile == 0) {
+                op_kind = fuzz.PickValueInArray({0, 1, 5, 6});  // Add, Sub, Min, Max
+            } else if (profile == 1) {
+                op_kind = fuzz.PickValueInArray({0, 1, 2, 3, 4, 5, 6});  // Arith + Div/Mod
+            } else if (profile == 2) {
+                // Build one arithmetic term, then wrap in Select on the final step.
+                op_kind = (s + 1 == steps) ? 7 : fuzz.PickValueInArray({0, 1, 2, 3, 5, 6});
+            } else {
+                op_kind = fuzz.ConsumeIntegralInRange<int>(0, 7);
+            }
+
+            Expr a, b;
+            if (op_kind == 2 || op_kind == 3 || op_kind == 4) {
+                a = (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0) ? pool.back() :
+                    (atoms_start < pool.size() && fuzz.ConsumeBool()) ?
+                                                                             pool[fuzz.ConsumeIntegralInRange<size_t>(atoms_start, pool.size() - 1)] :
+                                                                             pick_operand();
+                b = fuzz.ConsumeIntegralInRange<int>(0, 3) != 0 ? pick_const_or_var() : pick_operand();
+            } else if (op_kind == 7 || (s > 0 && fuzz.ConsumeIntegralInRange<int>(0, 3) != 0)) {
+                if (fuzz.ConsumeBool()) {
+                    a = pool.back();
+                    b = pick_operand();
+                } else {
+                    a = pick_operand();
+                    b = pool.back();
+                }
+            } else {
+                a = (atoms_start < pool.size() && fuzz.ConsumeBool()) ?
+                        pool[fuzz.ConsumeIntegralInRange<size_t>(atoms_start, pool.size() - 1)] :
+                        pick_operand();
+                b = pick_operand();
+                if (fuzz.ConsumeBool()) {
+                    std::swap(a, b);
+                }
+            }
+            Expr next;
+            switch (op_kind) {
+            case 0:
+                next = Add::make(a, b);
+                break;
+            case 1:
+                next = Sub::make(a, b);
+                break;
+            case 2:
+                next = Mul::make(a, b);
+                break;
+            case 3:
+                next = Div::make(a, b);
+                break;
+            case 4:
+                next = Mod::make(a, b);
+                break;
+            case 5:
+                next = Min::make(a, b);
+                break;
+            case 6:
+                next = Max::make(a, b);
+                break;
+            default: {
+                Expr c1 = fuzz.ConsumeIntegralInRange<int>(0, 3) != 0 ? pick_var() : pick_operand();
+                Expr c2 = fuzz.ConsumeBool() ? make_zero(val_t) : pick_const_or_var();
+                if (fuzz.ConsumeBool()) {
+                    std::swap(c1, c2);
+                }
+                Expr cond = fuzz.PickValueInArray(cmps)(c1, c2);
+                next = Select::make(cond, a, b);
+                break;
+            }
+            }
+            pool.push_back(next);
+            if (!is_bool_root) {
+                out.push_back(std::move(next));
+            }
+        }
+
+        if (is_bool_root) {
+            Expr a = pool.back();
+            Expr b = pick_operand();
+            if (fuzz.ConsumeBool()) {
+                std::swap(a, b);
+            }
+            out.push_back(fuzz.PickValueInArray(cmps)(a, b));
+        }
+    }
+
 private:
     enum class OpKind : uint8_t {
         Leaf,
@@ -282,6 +516,7 @@ private:
         VectorReduce,
         Let,
         Intrinsic,
+        ControlIntrinsic,
     };
 
     int nodes_remaining = 128;
@@ -306,16 +541,22 @@ private:
         }
         nodes_remaining--;
 
-        if (gen_dag_reuse && !expr_pool.empty() && fuzz.ConsumeIntegralInRange<int>(0, 4) == 0) {
-            const Expr &cand = expr_pool[fuzz.ConsumeIntegralInRange<size_t>(0, expr_pool.size() - 1)];
-            if (cand.type() == t) {
-                return cand;
+        if (gen_dag_reuse && !expr_pool.empty() && fuzz.ConsumeIntegralInRange<int>(0, 3) == 0) {
+            size_t matches[32];
+            size_t num_matches = 0;
+            for (size_t i = 0; i < expr_pool.size() && num_matches < 32; i++) {
+                if (expr_pool[i].type() == t) {
+                    matches[num_matches++] = i;
+                }
+            }
+            if (num_matches > 0) {
+                return expr_pool[matches[fuzz.ConsumeIntegralInRange<size_t>(0, num_matches - 1)]];
             }
         }
 
         // Stack-allocated candidate list filtered upfront so scalar/non-bool
         // expressions never burn depth or entropy on inapplicable vector/bool ops.
-        OpKind ops[18];
+        OpKind ops[19];
         int num_ops = 0;
 
         ops[num_ops++] = OpKind::Leaf;
@@ -348,7 +589,7 @@ private:
                 ops[num_ops++] = OpKind::Cast;
             }
         }
-        if (gen_reinterpret && (t.bits() * t.lanes() % 8 == 0)) {
+        if (gen_reinterpret && !t.is_float() && (t.bits() * t.lanes() % 8 == 0)) {
             ops[num_ops++] = OpKind::Reinterpret;
         }
         if (gen_broadcast_of_vector && t.lanes() != 1) {
@@ -375,6 +616,9 @@ private:
         if (gen_intrinsics && !t.is_float() && !t.is_bool() && t.bits() <= 32) {
             ops[num_ops++] = OpKind::Intrinsic;
         }
+        if (gen_control_intrinsics) {
+            ops[num_ops++] = OpKind::ControlIntrinsic;
+        }
 
         OpKind choice = ops[fuzz.ConsumeIntegralInRange<int>(0, num_ops - 1)];
         Expr e;
@@ -396,9 +640,10 @@ private:
                 make_absd,
                 make_abs,
             };
+            const size_t n_ops = gen_arithmetic_abs ? std::size(make_bin_op) : 7;
             Expr a = random_expr_impl(t, depth, overflow_undef);
             Expr b = random_expr_impl(t, depth, overflow_undef);
-            e = fuzz.PickValueInArray(make_bin_op)(a, b);
+            e = make_bin_op[fuzz.ConsumeIntegralInRange<size_t>(0, n_ops - 1)](a, b);
             break;
         }
 
@@ -486,9 +731,36 @@ private:
             e = Not::make(random_expr_impl(t, depth, false));
             break;
 
-        case OpKind::BoolCond:
-            e = random_condition(random_type(t.lanes()), depth, false);
+        case OpKind::BoolCond: {
+            bool has_float = false;
+            Type float_t = Float(32);
+            for (const Type &ft : fuzz_types) {
+                if (ft.is_float()) {
+                    has_float = true;
+                    float_t = ft;
+                    if (fuzz.ConsumeBool()) {
+                        break;
+                    }
+                }
+            }
+            if (has_float && fuzz.ConsumeIntegralInRange<int>(0, 4) == 0) {
+                Expr arg = random_expr_impl(float_t.with_lanes(t.lanes()), depth, false);
+                switch (fuzz.ConsumeIntegralInRange<int>(0, 2)) {
+                case 0:
+                    e = Halide::is_finite(arg);
+                    break;
+                case 1:
+                    e = Halide::is_inf(arg);
+                    break;
+                default:
+                    e = Halide::is_nan(arg);
+                    break;
+                }
+            } else {
+                e = random_condition(random_type(t.lanes()), depth, false);
+            }
             break;
+        }
 
         case OpKind::ShuffleInterleave: {
             int half = t.lanes() / 2;
@@ -520,7 +792,7 @@ private:
             int input_lanes = t.lanes() * factor;
             auto op = t.is_bool() ?
                           fuzz.PickValueInArray({VectorReduce::And, VectorReduce::Or}) :
-                          fuzz.PickValueInArray({VectorReduce::Add, VectorReduce::Min, VectorReduce::Max});
+                          fuzz.PickValueInArray({VectorReduce::Add, VectorReduce::Mul, VectorReduce::Min, VectorReduce::Max});
             Expr val = random_expr_impl(t.with_lanes(input_lanes), depth, false);
             e = VectorReduce::make(op, val, t.lanes());
             break;
@@ -540,9 +812,14 @@ private:
         }
 
         case OpKind::Intrinsic: {
+            if (t.is_uint() && t.bits() >= 8 && fuzz.ConsumeIntegralInRange<int>(0, 5) == 0) {
+                Type signed_t = t.with_code(halide_type_int);
+                e = abs(random_expr_impl(signed_t, depth, signed_t.bits() >= 32));
+                break;
+            }
             Expr a = random_expr_impl(t, depth, overflow_undef);
             Expr b = random_expr_impl(t, depth, overflow_undef);
-            switch (fuzz.ConsumeIntegralInRange<int>(0, 6)) {
+            switch (fuzz.ConsumeIntegralInRange<int>(0, 7)) {
             case 0:
                 e = halving_add(a, b);
                 break;
@@ -561,6 +838,17 @@ private:
             case 5:
                 e = likely(a);
                 break;
+            case 6: {
+                if (t.bits() <= 16) {
+                    Type wide = t.widen();
+                    Expr wa = random_expr_impl(wide, depth, false);
+                    int lsb = fuzz.ConsumeBool() ? 0 : t.bits();
+                    e = extract_bits(t, wa, lsb);
+                } else {
+                    e = likely(a);
+                }
+                break;
+            }
             default: {
                 if (t.bits() >= 16) {
                     Type narrow = t.narrow();
@@ -582,6 +870,42 @@ private:
                 }
                 break;
             }
+            }
+            break;
+        }
+
+        case OpKind::ControlIntrinsic: {
+            if (fuzz.ConsumeBool()) {
+                // promise_clamped / unsafe_promise_clamped (often with
+                // broadcast/leaf bounds in real Halide IR).
+                auto make_pc_arg = [&]() {
+                    if (t.is_vector() && fuzz.ConsumeBool()) {
+                        int b_lanes = get_random_divisor(t.lanes());
+                        return Broadcast::make(random_leaf(t.with_lanes(t.lanes() / b_lanes), overflow_undef), b_lanes);
+                    }
+                    return random_expr_impl(t, depth, overflow_undef);
+                };
+                Expr a = make_pc_arg();
+                Expr lo = make_pc_arg();
+                Expr hi = make_pc_arg();
+                auto intrin = fuzz.ConsumeBool() ? Call::promise_clamped : Call::unsafe_promise_clamped;
+                e = Call::make(t, intrin, {a, lo, hi}, Call::Intrinsic);
+            } else {
+                // 2-arg or 3-arg if_then_else, occasionally with an unreachable branch
+                Expr cond = random_condition(random_scalar_type(), depth, false);
+                auto make_branch = [&]() {
+                    if (fuzz.ConsumeIntegralInRange<int>(0, 3) == 0) {
+                        return Call::make(t, Call::unreachable, {}, Call::PureIntrinsic);
+                    }
+                    return random_expr_impl(t, depth, overflow_undef);
+                };
+                Expr tv = make_branch();
+                if (fuzz.ConsumeBool()) {
+                    Expr fv = make_branch();
+                    e = Call::make(t, Call::if_then_else, {cond, tv, fv}, Call::PureIntrinsic);
+                } else {
+                    e = Call::make(t, Call::if_then_else, {cond, tv}, Call::PureIntrinsic);
+                }
             }
             break;
         }

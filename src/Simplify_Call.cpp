@@ -416,11 +416,13 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
         } else if (a.type().is_int() && a_info.bounds >= 0) {
             return mutate(cast(op->type, a), info);
         } else if (a.type().is_int() && a_info.bounds <= 0) {
-            if (info) {
-                // Preserve alignment info
-                info->alignment = negative_alignment;
+            // Negate in the signed type when a cannot be INT_MIN so downstream
+            // passes keep tight non-negative bounds through the cast; otherwise
+            // negate in the unsigned result type to avoid signed overflow.
+            if (a_info.bounds.min_defined && ta.can_represent(a_info.bounds.min) && !ta.is_min(a_info.bounds.min)) {
+                return mutate(cast(op->type, -a), info);
             }
-            return cast(op->type, -a);
+            return mutate(make_zero(op->type) - cast(op->type, a), info);
         } else if (a.same_as(op->args[0])) {
             return op;
         } else {
@@ -447,7 +449,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
         if (ta.is_int() && ia && ib) {
             // Note that absd(int, int) always produces a uint result
             internal_assert(op->type.is_uint());
-            const uint64_t d = *ia > *ib ? (uint64_t)(*ia - *ib) : (uint64_t)(*ib - *ia);
+            const uint64_t d = *ia > *ib ? (uint64_t)*ia - (uint64_t)*ib : (uint64_t)*ib - (uint64_t)*ia;
             return make_const(op->type, d, info);
         } else if (ta.is_uint() && ua && ub) {
             const uint64_t d = *ua > *ub ? *ua - *ub : *ub - *ua;
@@ -639,12 +641,15 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
                 return l->args[0];
             }
             return arg;
-        } else if (b_arg && b_lower && b_upper) {
+        } else if (b_arg && b_lower && b_upper &&
+                   b_arg->lanes == b_lower->lanes &&
+                   b_arg->lanes == b_upper->lanes) {
             // Move broadcasts outwards
-            return Broadcast::make(Call::make(b_arg->value.type(), op->name,
-                                              {b_arg->value, b_lower->value, b_upper->value},
-                                              Call::Intrinsic),
-                                   b_arg->lanes);
+            return mutate(Broadcast::make(Call::make(b_arg->value.type(), op->name,
+                                                     {b_arg->value, b_lower->value, b_upper->value},
+                                                     Call::Intrinsic),
+                                          b_arg->lanes),
+                          info);
         } else if (arg.same_as(op->args[0]) &&
                    lower.same_as(op->args[1]) &&
                    upper.same_as(op->args[2])) {
@@ -686,10 +691,11 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
                 return mutate(make_zero(op->type), info);
             }
         } else {
-            Expr true_value = mutate(op->args[1], nullptr);
+            ExprInfo true_info, false_info;
+            Expr true_value = mutate(op->args[1], &true_info);
             bool true_unreachable = in_unreachable;
             in_unreachable = false;
-            Expr false_value = op->args.size() == 3 ? mutate(op->args[2], nullptr) : Expr();
+            Expr false_value = op->args.size() == 3 ? mutate(op->args[2], &false_info) : Expr();
             bool false_unreachable = in_unreachable;
 
             if (true_unreachable && false_unreachable) {
@@ -697,8 +703,18 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
             }
             in_unreachable = false;
             if (true_unreachable) {
-                return false_value;
+                if (op->args.size() == 3) {
+                    if (info) {
+                        *info = false_info;
+                    }
+                    return false_value;
+                } else {
+                    return mutate(make_zero(op->type), info);
+                }
             } else if (false_unreachable) {
+                if (info) {
+                    *info = true_info;
+                }
                 return true_value;
             }
 
@@ -783,7 +799,7 @@ Expr Simplify::visit(const Call *op, ExprInfo *info) {
                 Expr arg = mutate(op->args[0], nullptr);
                 if (auto f = as_const_float(arg)) {
                     auto fn = it->second;
-                    return make_bool(fn(*f));
+                    return fn(*f) ? const_true(op->type.lanes(), info) : const_false(op->type.lanes(), info);
                 } else if (Expr e = lift_broadcast_out({arg}); e.defined()) {
                     return e;
                 } else if (arg.same_as(op->args[0])) {
