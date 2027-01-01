@@ -178,8 +178,23 @@ class OptimizeSmallTableLookups : public IRMutator {
     }
 
     bool can_prove_index_span_safe_to_load(const Load *op, const ConstantInterval &ib) const {
-        if (!ib.is_bounded() || op->param.defined()) {
+        if (!ib.is_bounded()) {
             return false;
+        }
+        if (op->param.defined()) {
+            // Flattened indices are relative to the buffer's host pointer,
+            // even for nonzero minima. Only use layout constraints checked
+            // at pipeline entry, never the current binding or estimates.
+            const Parameter &p = op->param;
+            int64_t size = 1;
+            for (int d = 0; d < p.dimensions(); d++) {
+                const auto extent = as_const_int(p.extent_constraint(d));
+                if (!extent || *extent <= 0 || as_const_int(p.stride_constraint(d)) != size ||
+                    !mul_with_overflow(64, size, *extent, &size)) {
+                    return false;
+                }
+            }
+            return p.type() == op->type.element_of() && ib.min >= 0 && ib.max < size;
         }
         if (op->image.defined()) {
             // An embedded Buffer's shape is fixed and known at compile time.
