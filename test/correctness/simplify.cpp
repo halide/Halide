@@ -3241,6 +3241,66 @@ int main(int argc, char **argv) {
                                 Ramp::make(const_false(), const_true(), 2)}),
           Ramp::make(const_false(), const_true(), 4));
 
+    // Single-point variable bounds must populate constant alignment on the first pass.
+    {
+        Scope<Interval> b;
+        b.push("a1", Interval(-60, -60));
+        Expr e = Cast::make(UInt(1, 6), Ramp::make(Variable::make(Int(32), "a1"), 80, 6));
+        Expr s = simplify(e, b);
+        internal_assert(equal(s, Broadcast::make(const_false(), 6))) << "Got: " << s;
+    }
+
+    // extract_element and slice-of-slice must be idempotent in a single pass,
+    // and extract_element of a bit-width-changing reinterpret must terminate.
+    {
+        Expr e = Shuffle::make_extract_element(
+            Cast::make(UInt(16, 2),
+                       And::make(Cast::make(UInt(1, 2), Ramp::make(make_const(UInt(16), 16), make_const(UInt(16), 1), 2)),
+                                 Broadcast::make(const_true(), 2))),
+            0);
+        check(e, make_const(UInt(16), 0));
+
+        Expr s = Shuffle::make_extract_element(
+            VectorReduce::make(
+                VectorReduce::Max,
+                Shuffle::make_slice(Broadcast::make(Ramp::make(make_const(UInt(32), 10), make_const(UInt(32), 3), 8), 2), 1, 2, 8),
+                2),
+            1);
+        Expr s1 = simplify(s);
+        Expr s2 = simplify(s1);
+        internal_assert(equal(s1, s2)) << "Not idempotent: " << s1 << " vs " << s2;
+
+        Expr reint = Reinterpret::make(UInt(16, 2), Ramp::make(make_const(UInt(8), 1), cast<uint8_t>(x), 4));
+        Expr ee = Shuffle::make_extract_element(reint, 1);
+        Expr ee1 = simplify(ee);
+        Expr ee2 = simplify(ee1);
+        internal_assert(equal(ee1, ee2)) << "Not idempotent: " << ee1 << " vs " << ee2;
+    }
+
+    // Cast into a no-overflow type when bounds overflow must not depend on
+    // whether the caller passes an ExprInfo* (which broke 1-pass idempotency
+    // when wrapping likely(const) inside a Select).
+    {
+        Scope<Interval> b;
+        b.push("a1", Interval(-8, -8));
+        Expr inner = Cast::make(Int(32),
+                                Call::make(UInt(32), Call::likely,
+                                           {Cast::make(UInt(32), Variable::make(Int(32), "a1"))},
+                                           Call::PureIntrinsic));
+        Expr cond = LT::make(
+            Shuffle::make_slice(
+                Select::make(Broadcast::make(const_false(), 4),
+                             Broadcast::make(0, 4),
+                             Shuffle::make_concat({Broadcast::make(0, 2), Ramp::make(-72, 0, 2)})),
+                0, 2, 2),
+            Broadcast::make(0, 2));
+        Expr e = Shuffle::make_extract_element(
+            Select::make(cond, Broadcast::make(inner, 2), Broadcast::make(0, 2)), 1);
+        Expr s1 = simplify(e, b);
+        Expr s2 = simplify(s1, b);
+        internal_assert(equal(s1, s2)) << "Not idempotent: " << s1 << " vs " << s2;
+    }
+
     printf("Success!\n");
 
     return 0;

@@ -1,50 +1,28 @@
 #include "Halide.h"
-#include <functional>
 
-#include "IRGraphCXXPrinter.h"
+#include "ExprInterpreter.h"
 #include "fuzz_helpers.h"
+#include "fuzz_minimize.h"
 #include "random_expr_generator.h"
 
-// Test the solver in Halide by generating random expressions and verifying that
-// solve_expression, solve_for_inner_interval, and solve_for_outer_interval
-// satisfy their respective contracts under random concrete substitutions.
+#include <iostream>
+#include <optional>
+#include <string>
+#include <vector>
+
+// Test Halide's solver (solve_expression, solve_for_inner_interval,
+// solve_for_outer_interval) against ExprInterpreter, including Scope<Expr>
+// bindings, inner-subset-of-outer consistency, and boundary-targeted sampling.
 namespace {
 
-using std::map;
 using std::string;
 using namespace Halide;
 using namespace Halide::Internal;
 
-// Wrap a call that may throw InternalError in a std::variant so callers can
-// report the failure with context rather than aborting the whole fuzzer.
-template<typename T>
-struct SafeResult : std::variant<T, InternalError> {
-    using std::variant<T, InternalError>::variant;
-    bool ok() const {
-        return this->index() == 0;
-    }
-    bool failed() const {
-        return this->index() == 1;
-    }
-    const T &value() const {
-        return std::get<T>(*this);
-    }
-};
-
-SafeResult<Expr> safe_simplify(const Expr &e) {
+SafeResult<SolverResult> safe_solve_expression(const Expr &e, const string &var,
+                                               const Scope<Expr> &scope = Scope<Expr>::empty_scope()) {
     try {
-        return simplify(e);
-    } catch (InternalError &err) {
-        std::cerr << "simplify threw on:\n"
-                  << e << "\n"
-                  << err.what() << "\n";
-        return err;
-    }
-}
-
-SafeResult<SolverResult> safe_solve_expression(const Expr &e, const string &var) {
-    try {
-        return solve_expression(e, var);
+        return solve_expression(e, var, scope);
     } catch (InternalError &err) {
         std::cerr << "solve_expression threw on:\n"
                   << e << "\n  solving for \"" << var << "\"\n"
@@ -75,137 +53,107 @@ SafeResult<Interval> safe_solve_for_outer_interval(const Expr &c, const string &
     }
 }
 
-Expr random_int_val(FuzzingContext &fuzz, int lo, int hi) {
-    return cast(Int(32), fuzz.ConsumeIntegralInRange(lo, hi));
-}
-
-bool no_overflow_int(Type t) {
-    return t.is_int() && t.bits() >= 32;
-}
-
-// Returns true if the expression, under the given substitution, contains a
-// narrowing cast whose source value doesn't fit in the destination type.
-// Halide assumes casts to no-overflow integer types don't overflow; skip
-// substitutions that violate that programmer-level contract.
-bool has_overflowing_cast(const Expr &e, const map<string, Expr> &vars) {
-    Expr inlined = substitute_in_all_lets(e);
+bool contains_inf_var(const Expr &e) {
     bool found = false;
-    auto check_cast = [&](const Cast *op) {
-        if (found) {
-            return;
-        }
-        Type to = op->type;
-        Type from = op->value.type();
-        if (!no_overflow_int(to) || !from.is_int_or_uint() || to.can_represent(from)) {
-            return;
-        }
-        SafeResult<Expr> r = safe_simplify(substitute(vars, op->value));
-        if (!r.ok()) {
-            return;
-        }
-        if (auto iv = as_const_int(r.value()); iv && !to.can_represent(*iv)) {
-            found = true;
-        }
-        if (auto uv = as_const_uint(r.value()); uv && !to.can_represent(*uv)) {
-            found = true;
-        }
-    };
-    visit_with(
-        inlined,
-        [&](auto *self, const Cast *op) {
-            check_cast(op);
+    visit_with(e, [&](auto *self, const auto *op) {
+        if (!found) {
+            if constexpr (std::is_same_v<decltype(op), const Variable *>) {
+                if (op->name == Interval::pos_inf().as<Variable>()->name ||
+                    op->name == Interval::neg_inf().as<Variable>()->name) {
+                    found = true;
+                }
+            }
             self->visit_base(op);
-        });
+        }
+    });
     return found;
 }
 
-// Test that solve_expression(test, var) produces an expression equivalent to
-// `test` under random concrete substitutions of all variables. Modeled after
-// the brute-force check at the bottom of Solve.cpp's solve_test().
+// Evaluate an interval endpoint under `ei`. Returns std::nullopt if the
+// endpoint is infinite, undefined, or overflows.
+std::optional<int64_t> eval_finite_bound(ExprInterpreter &ei, const Expr &bound) {
+    if (!bound.defined() || contains_inf_var(bound)) {
+        return std::nullopt;
+    }
+    ExprInterpreter::EvalValue v = ei.eval(bound);
+    if (v.did_overflow || !v.type.is_int() || v.type.lanes() != 1) {
+        return std::nullopt;
+    }
+    return std::get<int64_t>(v.lanes[0]);
+}
+
 bool test_solve_expression_equivalence(RandomExpressionGenerator &reg,
                                        const Expr &test,
                                        const string &var,
-                                       int samples) {
-    SafeResult<SolverResult> res = safe_solve_expression(test, var);
+                                       const Scope<Expr> &scope,
+                                       const std::vector<std::pair<string, Expr>> &scope_bindings,
+                                       int samples,
+                                       bool verbose) {
+    SafeResult<SolverResult> res = safe_solve_expression(test, var, scope);
     if (res.failed()) {
         return false;
     }
     Expr solved = res.value().result;
     if (!solved.defined()) {
-        std::cerr << "solve_expression returned an undefined Expr for:\n"
-                  << test << "\n";
+        if (verbose) {
+            std::cerr << "solve_expression returned an undefined Expr for:\n"
+                      << test << "\n";
+        }
         return false;
     }
 
     // Solving again should not throw.
-    if (safe_solve_expression(solved, var).failed()) {
+    if (safe_solve_expression(solved, var, scope).failed()) {
         return false;
     }
 
-    map<string, Expr> vars;
-    for (const auto &v : reg.fuzz_vars) {
-        vars[v.name()] = Expr();
-    }
-
     for (int i = 0; i < samples; i++) {
-        for (auto &[name, val] : vars) {
-            val = random_int_val(reg.fuzz, -32, 32);
+        ExprInterpreter ei;
+        for (const auto &v : reg.fuzz_vars) {
+            ExprInterpreter::EvalValue ev(Int(32));
+            ev.lanes[0] = static_cast<int64_t>(reg.fuzz.ConsumeIntegralInRange<int32_t>(-32, 32));
+            ei.var_env[v.name()] = std::move(ev);
         }
-
-        // Skip substitutions that violate Halide's no-overflow cast contract
-        if (has_overflowing_cast(test, vars)) {
-            continue;
-        }
-
-        SafeResult<Expr> test_v = safe_simplify(substitute(vars, test));
-        SafeResult<Expr> solved_v = safe_simplify(substitute(vars, solved));
-        if (test_v.failed() || solved_v.failed()) {
-            return false;
-        }
-
-        // If either side didn't simplify to a constant, there's likely UB
-        // (e.g. signed integer overflow) somewhere -- skip this sample.
-        if (!Internal::is_const(test_v.value()) || !Internal::is_const(solved_v.value())) {
-            continue;
-        }
-
-        if (!equal(test_v.value(), solved_v.value())) {
-            std::cerr << "solve_expression produced a non-equivalent result:\n";
-            for (const auto &[name, val] : vars) {
-                std::cerr << "  " << name << " = " << val << "\n";
+        bool scope_overflow = false;
+        for (const auto &[bname, bexpr] : scope_bindings) {
+            ExprInterpreter::EvalValue bv = ei.eval(bexpr);
+            if (bv.did_overflow) {
+                scope_overflow = true;
+                break;
             }
-            std::cerr << "  variable being solved: " << var << "\n";
-            std::cerr << "  original: " << test << " -> " << test_v.value() << "\n";
-            std::cerr << "  solved:   " << solved << " -> " << solved_v.value() << "\n";
+            ei.var_env[bname] = std::move(bv);
+        }
+        if (scope_overflow) {
+            continue;
+        }
+
+        ExprInterpreter::EvalValue test_v = ei.eval(test);
+        ExprInterpreter::EvalValue solved_v = ei.eval(solved);
+        if (test_v.did_overflow || solved_v.did_overflow) {
+            continue;
+        }
+
+        if (test_v.type != solved_v.type || test_v != solved_v) {
+            if (verbose) {
+                std::cerr << "solve_expression produced a non-equivalent result:\n";
+                for (const auto &[name, val] : ei.var_env) {
+                    std::cerr << "  " << name << " = " << val << "\n";
+                }
+                std::cerr << "  variable being solved: " << var << "\n"
+                          << "  original: " << test << " -> " << test_v << "\n"
+                          << "  solved:   " << solved << " -> " << solved_v << "\n";
+            }
             return false;
         }
     }
     return true;
 }
 
-// Returns 1 if `c` simplifies to a true constant, 0 if a false constant, -1
-// otherwise. Used to handle partial results from the simplifier safely.
-std::optional<bool> try_resolve_bool(const Expr &c) {
-    if (const SafeResult<Expr> r = safe_simplify(c); r.ok()) {
-        if (is_const_one(r.value())) {
-            return true;
-        }
-        if (is_const_zero(r.value())) {
-            return false;
-        }
-    }
-    return std::nullopt;
-}
-
-// Test the contracts of solve_for_inner_interval and solve_for_outer_interval
-// by sampling values of `var` and checking:
-//   - if sample is inside the inner interval, the condition must be true
-//   - if sample is outside the outer interval, the condition must be false
-// Non-solving variables are given concrete random values before sampling.
 bool test_solve_intervals(RandomExpressionGenerator &reg,
                           const Expr &cond,
                           const string &var,
-                          int samples) {
+                          int samples,
+                          bool verbose) {
     internal_assert(cond.type().is_bool());
 
     SafeResult<Interval> inner_res = safe_solve_for_inner_interval(cond, var);
@@ -216,73 +164,113 @@ bool test_solve_intervals(RandomExpressionGenerator &reg,
     const Interval &inner = inner_res.value();
     const Interval &outer = outer_res.value();
 
-    map<string, Expr> other_vars;
-    for (const auto &v : reg.fuzz_vars) {
-        if (v.name() != var) {
-            other_vars[v.name()] = Expr();
-        }
-    }
-
     for (int i = 0; i < samples; i++) {
-        for (auto &[name, val] : other_vars) {
-            val = random_int_val(reg.fuzz, -16, 16);
+        ExprInterpreter ei;
+        for (const auto &v : reg.fuzz_vars) {
+            if (v.name() != var) {
+                ExprInterpreter::EvalValue ev(Int(32));
+                ev.lanes[0] = static_cast<int64_t>(reg.fuzz.ConsumeIntegralInRange<int32_t>(-16, 16));
+                ei.var_env[v.name()] = std::move(ev);
+            }
         }
-        // Skip substitutions that violate the "assumed not to overflow"
-        // contract for casts to no-overflow integer types.
-        if (has_overflowing_cast(cond, other_vars)) {
+
+        const bool inner_empty = inner.is_empty();
+        const bool outer_empty = outer.is_empty();
+        const bool inner_lb_inf = inner.has_lower_bound() && contains_inf_var(inner.min);
+        const bool inner_ub_inf = inner.has_upper_bound() && contains_inf_var(inner.max);
+        const bool outer_lb_inf = outer.has_lower_bound() && contains_inf_var(outer.min);
+        const bool outer_ub_inf = outer.has_upper_bound() && contains_inf_var(outer.max);
+
+        auto inner_lo = (!inner_empty && inner.has_lower_bound()) ? eval_finite_bound(ei, inner.min) : std::nullopt;
+        auto inner_hi = (!inner_empty && inner.has_upper_bound()) ? eval_finite_bound(ei, inner.max) : std::nullopt;
+        auto outer_lo = (!outer_empty && outer.has_lower_bound()) ? eval_finite_bound(ei, outer.min) : std::nullopt;
+        auto outer_hi = (!outer_empty && outer.has_upper_bound()) ? eval_finite_bound(ei, outer.max) : std::nullopt;
+
+        // If a non-infinite bound overflowed during evaluation, skip this env.
+        if ((!inner_empty && inner.has_lower_bound() && !inner_lb_inf && !inner_lo) ||
+            (!inner_empty && inner.has_upper_bound() && !inner_ub_inf && !inner_hi) ||
+            (!outer_empty && outer.has_lower_bound() && !outer_lb_inf && !outer_lo) ||
+            (!outer_empty && outer.has_upper_bound() && !outer_ub_inf && !outer_hi)) {
             continue;
         }
 
-        Expr inner_min_v = inner.has_lower_bound() ? simplify(substitute(other_vars, inner.min)) : Expr();
-        Expr inner_max_v = inner.has_upper_bound() ? simplify(substitute(other_vars, inner.max)) : Expr();
-        Expr outer_min_v = outer.has_lower_bound() ? simplify(substitute(other_vars, outer.min)) : Expr();
-        Expr outer_max_v = outer.has_upper_bound() ? simplify(substitute(other_vars, outer.max)) : Expr();
-        Expr cond_sub = substitute(other_vars, cond);
-
-        int val = reg.fuzz.ConsumeIntegralInRange(-64, 64);
-        Expr var_val = cast(Int(32), val);
-        map<string, Expr> vars = other_vars;
-        vars[var] = var_val;
-        auto cond_truth = try_resolve_bool(substitute(var, var_val, cond_sub));
-        if (!cond_truth.has_value()) {
-            // Can't resolve (symbolic leftover or UB) -- skip.
-            continue;
-        }
-
-        // Inner interval: var_val in [inner.min, inner.max] => cond is true.
-        // An empty inner interval is a trivial (vacuously true) claim.
-        std::optional in_inner = !inner.is_empty();
-        if (in_inner.value_or(false) && inner.has_lower_bound()) {
-            in_inner = try_resolve_bool(var_val >= inner_min_v);
-        }
-        if (in_inner.value_or(false) && inner.has_upper_bound()) {
-            in_inner = try_resolve_bool(var_val <= inner_max_v);
-        }
-        if (in_inner.value_or(false) && !*cond_truth) {
-            std::cerr << "solve_for_inner_interval violation\n"
-                      << "  cond: " << cond << "\n"
-                      << "  var: " << var << " = " << val << "\n"
-                      << "  inner interval: [" << inner.min << ", " << inner.max << "]\n";
-            for (const auto &[name, v] : other_vars) {
-                std::cerr << "  " << name << " = " << v << "\n";
+        // Build candidate values for `var`: boundary-targeted points around
+        // every finite endpoint (b - 1, b, b + 1) plus random interior/exterior values.
+        std::vector<int32_t> candidates;
+        candidates.reserve(16);
+        auto add_around = [&](std::optional<int64_t> b) {
+            if (!b) {
+                return;
             }
-            return false;
-        }
-
-        // Outer interval: var_val NOT in [outer.min, outer.max] => cond is false.
-        // An empty outer interval means cond is unsatisfiable, so any sample
-        // that evaluates to true is a violation.
-        auto out_lb = outer.has_lower_bound() ? try_resolve_bool(var_val < outer_min_v) : outer.is_empty();
-        auto out_ub = outer.has_upper_bound() ? try_resolve_bool(var_val > outer_max_v) : false;
-        if ((out_lb.value_or(false) || out_ub.value_or(false)) && *cond_truth) {
-            std::cerr << "solve_for_outer_interval violation\n"
-                      << "  cond: " << cond << "\n"
-                      << "  var: " << var << " = " << val << "\n"
-                      << "  outer interval: [" << outer.min << ", " << outer.max << "]\n";
-            for (const auto &[name, v] : other_vars) {
-                std::cerr << "  " << name << " = " << v << "\n";
+            for (int64_t d : {-1, 0, 1}) {
+                int64_t x = *b + d;
+                if (x >= std::numeric_limits<int32_t>::min() && x <= std::numeric_limits<int32_t>::max()) {
+                    candidates.push_back(static_cast<int32_t>(x));
+                }
             }
-            return false;
+        };
+        add_around(inner_lo);
+        add_around(inner_hi);
+        add_around(outer_lo);
+        add_around(outer_hi);
+        candidates.push_back(reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64));
+        candidates.push_back(reg.fuzz.ConsumeIntegralInRange<int32_t>(-64, 64));
+
+        for (int32_t val : candidates) {
+            ExprInterpreter::EvalValue xv(Int(32));
+            xv.lanes[0] = static_cast<int64_t>(val);
+            ei.var_env[var] = std::move(xv);
+
+            ExprInterpreter::EvalValue cv = ei.eval(cond);
+            if (cv.did_overflow) {
+                continue;
+            }
+            const bool cond_truth = (std::get<uint64_t>(cv.lanes[0]) != 0);
+
+            bool in_inner = !inner_empty;
+            if (in_inner && inner_lo) {
+                in_inner &= (val >= *inner_lo);
+            }
+            if (in_inner && inner_hi) {
+                in_inner &= (val <= *inner_hi);
+            }
+
+            bool in_outer = !outer_empty;
+            if (in_outer && outer_lo) {
+                in_outer &= (val >= *outer_lo);
+            }
+            if (in_outer && outer_hi) {
+                in_outer &= (val <= *outer_hi);
+            }
+
+            if (in_inner && !cond_truth) {
+                if (verbose) {
+                    std::cerr << "solve_for_inner_interval violation\n"
+                              << "  cond: " << cond << "\n"
+                              << "  var: " << var << " = " << val << "\n"
+                              << "  inner: [" << inner.min << ", " << inner.max << "]\n";
+                }
+                return false;
+            }
+            if (!in_outer && cond_truth) {
+                if (verbose) {
+                    std::cerr << "solve_for_outer_interval violation\n"
+                              << "  cond: " << cond << "\n"
+                              << "  var: " << var << " = " << val << "\n"
+                              << "  outer: [" << outer.min << ", " << outer.max << "]\n";
+                }
+                return false;
+            }
+            if (in_inner && !in_outer) {
+                if (verbose) {
+                    std::cerr << "solve_for_inner_interval not a subset of outer interval\n"
+                              << "  cond: " << cond << "\n"
+                              << "  var: " << var << " = " << val << "\n"
+                              << "  inner: [" << inner.min << ", " << inner.max << "]\n"
+                              << "  outer: [" << outer.min << ", " << outer.max << "]\n";
+                }
+                return false;
+            }
         }
     }
     return true;
@@ -303,68 +291,69 @@ Expr random_comparison(RandomExpressionGenerator &reg, int depth) {
     return reg.fuzz.PickValueInArray(ops)(a, b);
 }
 
-[[noreturn]]
-void exit_and_report_failure(const char *description, const string &var, const Expr &expr) {
-    std::cerr << "Failing " << description << " (C++):\n";
-    IRGraphCXXPrinter printer(std::cerr);
-    printer.print(expr);
-    std::cerr << "Expr final_expr = " << printer.node_names[expr.get()] << ";\n";
-    std::cerr << "  solving for \"" << var << "\"\n";
-    std::exit(1);
-}
-
 }  // namespace
 
 FUZZ_TEST(solve, FuzzingContext &fuzz) {
-    // Depth of the randomly generated expression trees.
     constexpr int depth = 6;
-    // Number of samples to test each invariant at.
-    constexpr int samples = 20;
+    constexpr int samples = 12;
 
     RandomExpressionGenerator reg{fuzz};
-    // Float types are excluded from the equivalence check.  Halide's solver
-    // applies fast-math rewrites (treats floats as reals, reassociation
-    // permitted) that are correct under Halide semantics but differ from
-    // concrete IEEE 754 evaluation.  The interval tests below still exercise
-    // the solver on integer expressions containing comparisons.
+    // Float types are excluded because Halide's solver applies fast-math
+    // rewrites (treats floats as reals, reassociation permitted).
     reg.fuzz_types = {Int(8), Int(16), Int(32), Int(64),
                       UInt(1), UInt(8), UInt(16), UInt(32), UInt(64)};
-    // Leave gen_shuffles / gen_vector_reduce / gen_reinterpret off -- those
-    // exercise Deinterleaver / shuffle lowering more than the solver proper.
     reg.gen_shuffles = false;
     reg.gen_vector_reduce = false;
     reg.gen_reinterpret = false;
+    reg.gen_let = true;
+    reg.gen_dag_reuse = true;
 
-    // Pick one of the generator's variables to solve for.
-    const string var = reg.fuzz_vars[fuzz.ConsumeIntegralInRange<size_t>(0, reg.fuzz_vars.size() - 1)].name();
+    const size_t var_idx = fuzz.ConsumeIntegralInRange<size_t>(0, reg.fuzz_vars.size() - 1);
+    const string var = reg.fuzz_vars[var_idx].name();
 
-    // solve_expression: arithmetic equivalence. Pick a random vector width
-    // so the generator produces Broadcast/Ramp nodes within the tree (those
-    // generators fall through to plain recursion for scalar types). Vector
-    // subtrees containing scalar variables exercise the solver's
-    // vector-aware handling.
+    // Optionally supply a Scope<Expr> binding another variable in terms of `var`.
+    Scope<Expr> scope;
+    std::vector<std::pair<string, Expr>> scope_bindings;
+    if (fuzz.ConsumeBool() && reg.fuzz_vars.size() >= 2) {
+        size_t other_idx = (var_idx + 1) % reg.fuzz_vars.size();
+        const string &other = reg.fuzz_vars[other_idx].name();
+        Expr rhs = Variable::make(Int(32), var) * fuzz.ConsumeIntegralInRange<int32_t>(-3, 3) +
+                   fuzz.ConsumeIntegralInRange<int32_t>(-8, 8);
+        scope.push(other, rhs);
+        scope_bindings.emplace_back(other, rhs);
+    }
+
     int width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
     Expr test_expr = reg.random_expr(Int(32).with_lanes(width), depth);
-    if (!test_solve_expression_equivalence(reg, test_expr, var, samples)) {
-        exit_and_report_failure("expression", var, test_expr);
+    if (!test_solve_expression_equivalence(reg, test_expr, var, scope, scope_bindings, samples, true)) {
+        Expr minimal = minimize_failing_expr(test_expr, [&](const Expr &cand) {
+            return !test_solve_expression_equivalence(reg, cand, var, scope, scope_bindings, 40, false);
+        });
+        test_solve_expression_equivalence(reg, minimal, var, scope, scope_bindings, 40, true);
+        std::cerr << "Solving for \"" << var << "\"\n";
+        print_expr_repro(std::cerr, minimal);
+        return 1;
     }
 
-    // solve_expression: also handle comparisons (the solver inverts these).
     Expr cmp = random_comparison(reg, depth);
-    if (!test_solve_expression_equivalence(reg, cmp, var, samples)) {
-        exit_and_report_failure("comparison", var, cmp);
+    if (!test_solve_expression_equivalence(reg, cmp, var, scope, scope_bindings, samples, true)) {
+        std::cerr << "Solving comparison for \"" << var << "\"\n";
+        print_expr_repro(std::cerr, cmp);
+        return 1;
     }
 
-    // solve_for_inner_interval / solve_for_outer_interval.
-    if (!test_solve_intervals(reg, cmp, var, samples)) {
-        exit_and_report_failure("condition", var, cmp);
+    if (!test_solve_intervals(reg, cmp, var, samples, true)) {
+        std::cerr << "Solving condition intervals for \"" << var << "\"\n";
+        print_expr_repro(std::cerr, cmp);
+        return 1;
     }
 
-    // Also exercise solve_for_*_interval with compound boolean conditions.
     Expr cmp2 = random_comparison(reg, depth);
     Expr compound = fuzz.ConsumeBool() ? (cmp && cmp2) : (cmp || cmp2);
-    if (!test_solve_intervals(reg, compound, var, samples)) {
-        exit_and_report_failure("compound condition", var, compound);
+    if (!test_solve_intervals(reg, compound, var, samples, true)) {
+        std::cerr << "Solving compound condition intervals for \"" << var << "\"\n";
+        print_expr_repro(std::cerr, compound);
+        return 1;
     }
 
     return 0;

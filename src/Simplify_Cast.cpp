@@ -10,12 +10,16 @@ Expr Simplify::visit(const Cast *op, ExprInfo *info) {
     ExprInfo value_info;
     Expr value = mutate(op->value, &value_info);
 
-    if (info && no_overflow(op->type) && !op->type.can_represent(value_info.bounds)) {
+    if (no_overflow(op->type) && !op->type.can_represent(value_info.bounds)) {
         // If there's overflow in a no-overflow type (e.g. due to casting
         // from a UInt(64) to an Int(32)), then forget everything we know
         // about the Expr. The expression may or may not overflow. We don't
-        // know.
-        *info = ExprInfo{};
+        // know. Do this regardless of whether info is non-null so the
+        // returned Expr never depends on whether the caller requested info.
+        value_info = ExprInfo{};
+        if (info) {
+            *info = value_info;
+        }
     } else {
         int64_t old_min = value_info.bounds.min;
         bool old_min_defined = value_info.bounds.min_defined;
