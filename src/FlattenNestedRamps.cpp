@@ -33,7 +33,7 @@ class FlattenRamps : public IRMutator {
                 std::vector<Expr> ramp_elems;
                 ramp_elems.reserve(op->lanes);
                 for (int ix = 0; ix < op->lanes; ix++) {
-                    ramp_elems.push_back(base + ix * stride);
+                    ramp_elems.push_back(base + make_const(stride.type(), ix) * stride);
                 }
 
                 return Shuffle::make_concat(ramp_elems);

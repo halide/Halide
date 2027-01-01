@@ -3231,6 +3231,16 @@ int main(int argc, char **argv) {
     // Check a bounds-related fuzz tester failure found in issue https://github.com/halide/Halide/issues/3764
     check(Let::make("b", 105, 336 / max(cast<int32_t>(cast<int16_t>(Variable::make(Int(32), "b"))), 38) + 29), 32);
 
+    // Interleaving wrapping uint8 ramps where terms * diff wraps to r->stride must keep diff as the stride.
+    check(Shuffle::make_interleave({Ramp::make(make_const(UInt(8), 0), make_const(UInt(8), 2), 2),
+                                    Ramp::make(make_const(UInt(8), 129), make_const(UInt(8), 2), 2)}),
+          Ramp::make(make_const(UInt(8), 0), make_const(UInt(8), 129), 4));
+
+    // Concatenating uint1 ramps must not trigger an implicit int coercion error.
+    check(Shuffle::make_concat({Ramp::make(const_false(), const_true(), 2),
+                                Ramp::make(const_false(), const_true(), 2)}),
+          Ramp::make(const_false(), const_true(), 4));
+
     printf("Success!\n");
 
     return 0;
