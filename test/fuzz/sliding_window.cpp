@@ -713,7 +713,12 @@ FUZZ_TEST(sliding_window, FuzzingContext &fuzz) {
         std::cout << source.str() << "\n";
     }
 
-    scale_param.set(2);
+    // Vary scale_param at runtime (including negative values) so symbolic
+    // scale modes actually exercise negative, unit, and >2 resampling factors.
+    static constexpr int scale_choices[] = {-2, -1, 1, 2, 3};
+    int runtime_scale = scale_choices[fuzz() % (sizeof(scale_choices) / sizeof(scale_choices[0]))];
+    scale_param.set(runtime_scale);
+    source << "scale_param.set(" << runtime_scale << ");\n";
 
     if (boundary_condition) {
         input.set(input_buf);
