@@ -226,23 +226,150 @@ bool test(int n, int vec, const Target &target) {
     return true;
 }
 
-// The generic (non-target-specific) lowering of dynamic_shuffle.
+// The generic (non-target-specific) lowering of dynamic_shuffle, covering both
+// scalar and vector indices, narrow/non-power-of-two constant and non-constant
+// tables, and bool elements.
 bool test_generic_dynamic_shuffle(const Target &target) {
-    const int n = 13;
-    std::vector<Expr> table;
-    for (int i = 0; i < n; i++) {
-        table.push_back(cast<int16_t>(i * 1000 - 5000));
-    }
     Buffer<uint8_t> in(W);
     in.for_each_value([](uint8_t &v) { v = (uint8_t)rng(); });
     Var x;
-    Func f;
-    Expr idx = cast<uint8_t>(in(x) % n);
-    f(x) = Call::make(Int(16), Call::dynamic_shuffle,
-                      {Shuffle::make_concat(table), idx, 0, n - 1},
-                      Call::PureIntrinsic);
-    Buffer<int16_t> out = f.realize({W}, target);
-    return check<int16_t>(out, [&](int x) { return (int16_t)((in(x) % n) * 1000 - 5000); }, "generic dynamic_shuffle");
+
+    // Scalar index into a non-power-of-two int16 table.
+    {
+        const int n = 13;
+        std::vector<Expr> table;
+        for (int i = 0; i < n; i++) {
+            table.push_back(cast<int16_t>(i * 1000 - 5000));
+        }
+        Func f;
+        Expr idx = cast<uint8_t>(in(x) % n);
+        f(x) = Call::make(Int(16), Call::dynamic_shuffle,
+                          {Shuffle::make_concat(table), idx, 0, n - 1},
+                          Call::PureIntrinsic);
+        Buffer<int16_t> out = f.realize({W}, target);
+        if (!check<int16_t>(out, [&](int x) { return (int16_t)((in(x) % n) * 1000 - 5000); }, "generic dynamic_shuffle scalar")) {
+            return false;
+        }
+    }
+
+    // Vector indices packed into scalar words (as SWAR vectorization produces)
+    // indexing narrow (<4 x i8>) and non-power-of-two (<19 x i8>) constant
+    // tables, exercising targets without hardware table-lookup instructions
+    // (e.g., arm-64-no_neon, x86 without SSE4.1, scalar wasm) and non-streaming
+    // SME2 hosts.
+    auto run_packed_u8 = [&](int vec, int n, const std::vector<Expr> &table,
+                             const std::function<uint8_t(int)> &table_ref,
+                             const std::string &label) -> bool {
+        const int words = W / vec;
+        Buffer<uint8_t> idx_bytes(words * vec);
+        idx_bytes.for_each_element([&](int i) { idx_bytes(i) = (uint8_t)(in(i) % n); });
+
+        auto make_idx_vec = [&]() {
+            std::vector<Expr> lanes;
+            lanes.reserve(vec);
+            for (int l = 0; l < vec; l++) {
+                lanes.push_back(idx_bytes(x * vec + l));
+            }
+            return Shuffle::make_concat(lanes);
+        };
+
+        Type word_t = UInt(8 * vec);
+        Expr shuffled = Call::make(UInt(8, vec), Call::dynamic_shuffle,
+                                   {Shuffle::make_concat(table), make_idx_vec(), 0, n - 1},
+                                   Call::PureIntrinsic);
+        Func f;
+        f(x) = Reinterpret::make(word_t, shuffled);
+        auto check_words = [&](auto tag) -> bool {
+            using WordT = decltype(tag);
+            Buffer<WordT> out = f.realize({words}, target);
+            for (int w = 0; w < words; w++) {
+                WordT got_word = out(w);
+                for (int l = 0; l < vec; l++) {
+                    uint8_t got = (uint8_t)((got_word >> (8 * l)) & 0xff);
+                    uint8_t want = table_ref(idx_bytes(w * vec + l));
+                    if (got != want) {
+                        std::cerr << label << " (" << target << ") word " << w << " lane " << l
+                                  << ": got " << (int)got << ", expected " << (int)want << "\n";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+        if (vec == 2) {
+            return check_words(uint16_t{});
+        } else if (vec == 4) {
+            return check_words(uint32_t{});
+        } else {
+            return check_words(uint64_t{});
+        }
+    };
+
+    for (int n : {4, 19}) {
+        std::vector<Expr> table;
+        for (int i = 0; i < n; i++) {
+            table.push_back(cast<uint8_t>(i * 13 + 10));
+        }
+        auto ref = [](int i) { return (uint8_t)(i * 13 + 10); };
+        for (int vec : {2, 4, 8}) {
+            if (!run_packed_u8(vec, n, table, ref,
+                               "generic dynamic_shuffle const u8 n=" + std::to_string(n) + " vec=" + std::to_string(vec))) {
+                return false;
+            }
+        }
+    }
+
+    // Vector indices into a runtime (non-constant) narrow <4 x i8> table and
+    // a runtime <4 x bool> table.
+    {
+        Param<uint8_t> salt;
+        salt.set(7);
+        std::vector<Expr> u8_table = {
+            cast<uint8_t>(10 + salt),
+            cast<uint8_t>(200 + salt),
+            cast<uint8_t>(30 + salt),
+            cast<uint8_t>(40 + salt),
+        };
+        const uint8_t expected_u8[4] = {17, 207, 37, 47};
+        if (!run_packed_u8(8, 4, u8_table, [&](int i) { return expected_u8[i]; }, "generic dynamic_shuffle runtime u8")) {
+            return false;
+        }
+
+        const int words = W / 8;
+        Buffer<uint8_t> idx_bytes(words * 8);
+        idx_bytes.for_each_element([&](int i) { idx_bytes(i) = (uint8_t)(in(i) % 4); });
+        std::vector<Expr> idx_lanes;
+        for (int l = 0; l < 8; l++) {
+            idx_lanes.push_back(idx_bytes(x * 8 + l));
+        }
+        std::vector<Expr> bool_table = {
+            (salt & 1) != 0,
+            (salt & 2) == 0,
+            (salt & 4) != 0,
+            (salt & 8) != 0,
+        };
+        const uint8_t expected_bool[4] = {1, 0, 1, 0};
+        Expr shuffled_bool = Call::make(UInt(1, 8), Call::dynamic_shuffle,
+                                        {Shuffle::make_concat(bool_table), Shuffle::make_concat(idx_lanes), 0, 3},
+                                        Call::PureIntrinsic);
+        Func f_bool;
+        f_bool(x) = Reinterpret::make(UInt(64), Cast::make(UInt(8, 8), shuffled_bool));
+        Buffer<uint64_t> out_bool = f_bool.realize({words}, target);
+        for (int w = 0; w < words; w++) {
+            uint64_t got_word = out_bool(w);
+            for (int l = 0; l < 8; l++) {
+                uint8_t got = (uint8_t)((got_word >> (8 * l)) & 0xff);
+                uint8_t want = expected_bool[idx_bytes(w * 8 + l)];
+                if (got != want) {
+                    std::cerr << "generic dynamic_shuffle runtime bool (" << target << ") word " << w
+                              << " lane " << l << ": got " << (int)got << ", expected " << (int)want << "\n";
+                    return false;
+                }
+            }
+        }
+    }
+
+    return true;
 }
 
 }  // namespace

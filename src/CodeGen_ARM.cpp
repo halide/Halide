@@ -2581,7 +2581,12 @@ void CodeGen_ARM::visit(const Ramp *op) {
 void CodeGen_ARM::visit(const Call *op) {
     if (op->is_intrinsic(Call::dynamic_shuffle) &&
         op->type.is_vector() &&
-        op->args[0].type().lanes() <= max_dynamic_shuffle_table_size(op->type.element_of(), target)) {
+        !simd_intrinsics_disabled() &&
+        !in_streaming &&
+        target_vscale() == 0 &&
+        op->type.element_of().is_int_or_uint() &&
+        op->type.element_of().bits() == 8 &&
+        op->args[0].type().lanes() <= (target.bits == 64 ? 64 : 32)) {
         const int table_lanes = op->args[0].type().lanes();
         // Each table register holds 16 (AArch64) or 8 (ARMv7) bytes.
         const int reg_lanes = target.bits == 64 ? 16 : 8;
