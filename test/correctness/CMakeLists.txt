@@ -268,6 +268,7 @@ tests(
     split_reuse_inner_name_bug.cpp
     split_storage.cpp
     split_storage_errors.cpp
+    split_storage_vector_index.cpp
     split_store_compute.cpp
     stack_allocations.cpp
     stage_strided_loads.cpp
