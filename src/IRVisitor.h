@@ -1,7 +1,10 @@
 #ifndef HALIDE_IR_VISITOR_H
 #define HALIDE_IR_VISITOR_H
 
+#include <algorithm>
+#include <cstdint>
 #include <set>
+#include <vector>
 
 #include "IR.h"
 
@@ -125,13 +128,130 @@ public:
         include(s);
     }
 
-private:
+protected:
+    /** Compact open-addressed pointer hash set with inline small storage so
+     * small DAGs perform zero heap allocations. */
+    struct PtrHashSet {
+        static constexpr size_t kInlineCap = 16;
+        const IRNode *inline_slots[kInlineCap] = {};
+        std::vector<const IRNode *> heap_slots;
+        const IRNode **slots = inline_slots;
+        size_t mask = kInlineCap - 1;
+        size_t count = 0;
+
+        PtrHashSet() = default;
+
+        PtrHashSet(const PtrHashSet &other)
+            : heap_slots(other.heap_slots), mask(other.mask), count(other.count) {
+            if (other.slots == other.inline_slots) {
+                std::copy_n(other.inline_slots, kInlineCap, inline_slots);
+                slots = inline_slots;
+            } else {
+                slots = heap_slots.data();
+            }
+        }
+
+        PtrHashSet &operator=(const PtrHashSet &other) {
+            if (this != &other) {
+                heap_slots = other.heap_slots;
+                mask = other.mask;
+                count = other.count;
+                if (other.slots == other.inline_slots) {
+                    std::copy_n(other.inline_slots, kInlineCap, inline_slots);
+                    slots = inline_slots;
+                } else {
+                    slots = heap_slots.data();
+                }
+            }
+            return *this;
+        }
+
+        PtrHashSet(PtrHashSet &&other) noexcept
+            : heap_slots(std::move(other.heap_slots)), mask(other.mask), count(other.count) {
+            if (other.slots == other.inline_slots) {
+                std::copy_n(other.inline_slots, kInlineCap, inline_slots);
+                std::fill_n(other.inline_slots, kInlineCap, nullptr);
+                slots = inline_slots;
+            } else {
+                slots = heap_slots.data();
+            }
+            other.slots = other.inline_slots;
+            other.mask = kInlineCap - 1;
+            other.count = 0;
+        }
+
+        PtrHashSet &operator=(PtrHashSet &&other) noexcept {
+            if (this != &other) {
+                heap_slots = std::move(other.heap_slots);
+                mask = other.mask;
+                count = other.count;
+                if (other.slots == other.inline_slots) {
+                    std::copy_n(other.inline_slots, kInlineCap, inline_slots);
+                    std::fill_n(other.inline_slots, kInlineCap, nullptr);
+                    slots = inline_slots;
+                } else {
+                    slots = heap_slots.data();
+                }
+                other.slots = other.inline_slots;
+                other.mask = kInlineCap - 1;
+                other.count = 0;
+            }
+            return *this;
+        }
+
+        static HALIDE_ALWAYS_INLINE size_t hash_ptr(const IRNode *p) {
+            uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p)) >> 4;
+            x ^= x >> 30;
+            x *= 0xbf58476d1ce4e5b9ULL;
+            x ^= x >> 27;
+            return static_cast<size_t>(x);
+        }
+
+        void grow() {
+            const size_t new_cap = (mask + 1) * 2;
+            const size_t new_mask = new_cap - 1;
+            std::vector<const IRNode *> new_table(new_cap, nullptr);
+            const size_t old_cap = mask + 1;
+            for (size_t i = 0; i < old_cap; i++) {
+                if (const IRNode *p = slots[i]) {
+                    size_t idx = hash_ptr(p) & new_mask;
+                    while (new_table[idx] != nullptr) {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    new_table[idx] = p;
+                }
+            }
+            heap_slots = std::move(new_table);
+            slots = heap_slots.data();
+            mask = new_mask;
+        }
+
+        // Insert a non-null pointer. Returns true iff newly inserted.
+        HALIDE_ALWAYS_INLINE bool insert(const IRNode *p) {
+            if ((count + 1) * 10 > (mask + 1) * 7) {
+                grow();
+            }
+            size_t idx = hash_ptr(p) & mask;
+            while (true) {
+                const IRNode *cur = slots[idx];
+                if (cur == nullptr) {
+                    slots[idx] = p;
+                    count++;
+                    return true;
+                }
+                if (cur == p) {
+                    return false;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+    };
+
     /** The nodes visited so far. Only includes nodes with a ref count greater
      * than one, because we know that nodes with a ref count of 1 will only be
      * visited once if their parents are only visited once. */
-    std::set<const IRNode *> visited;
+    PtrHashSet visited;
 
-protected:
     /** By default these methods add the node to the visited set, and
      * return whether or not it was already there. If it wasn't there,
      * it delegates to the appropriate visit method. You can override

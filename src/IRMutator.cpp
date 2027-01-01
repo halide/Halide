@@ -339,33 +339,37 @@ Stmt IRMutator::visit(const HoistedStorage *op) {
 }
 
 Stmt IRGraphMutator::mutate(const Stmt &s) {
+    if (!s.defined()) {
+        return Stmt();
+    }
     if (s.is_sole_reference()) {
         // There's no point in caching mutations of this Stmt. We can never
         // possibly see it again, and it can't be in the cache already if this
         // is the sole reference. Doing this here and in the Expr mutate method
         // below speeds up lowering by about 5%
         return IRMutator::mutate(s);
-    } else {
-        auto p = stmt_replacements.emplace(s, Stmt());
-        if (p.second) {
-            // N.B: Inserting into a map (as the recursive mutate call
-            // does), does not invalidate existing iterators.
-            p.first->second = IRMutator::mutate(s);
-        }
-        return p.first->second;
     }
+    if (const Stmt *found = stmt_replacements.find(s)) {
+        return *found;
+    }
+    Stmt result = IRMutator::mutate(s);
+    stmt_replacements.insert_or_assign(s, result);
+    return result;
 }
 
 Expr IRGraphMutator::mutate(const Expr &e) {
+    if (!e.defined()) {
+        return Expr();
+    }
     if (e.is_sole_reference()) {
         return IRMutator::mutate(e);
-    } else {
-        auto p = expr_replacements.emplace(e, Expr());
-        if (p.second) {
-            p.first->second = IRMutator::mutate(e);
-        }
-        return p.first->second;
     }
+    if (const Expr *found = expr_replacements.find(e)) {
+        return *found;
+    }
+    Expr result = IRMutator::mutate(e);
+    expr_replacements.insert_or_assign(e, result);
+    return result;
 }
 
 std::pair<std::vector<Expr>, bool> IRMutator::mutate_with_changes(const std::vector<Expr> &old_exprs) {
