@@ -114,8 +114,9 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite(x - (y - z), x + (z - y)) ||
          rewrite(x - y * c0, x + y * fold(-c0), c0 < 0 && -c0 > 0) ||
          rewrite(x - (y + c0), (x - y) - c0) ||
-         rewrite((c0 - x) - c1, fold(c0 - c1) - x) ||
-         rewrite(x * y - z * y, (x - z) * y, !const_sub_overflows(x, z)) ||
+         rewrite((c0 - x) - c1, fold(c0 - c1) - x)) ||
+        EVAL_IN_LAMBDA  //
+        (rewrite(x * y - z * y, (x - z) * y, !const_sub_overflows(x, z)) ||
          rewrite(x * y - y * z, (x - z) * y, !const_sub_overflows(x, z)) ||
          rewrite(y * x - z * y, y * (x - z), !const_sub_overflows(x, z)) ||
          rewrite(y * x - y * z, y * (x - z), !const_sub_overflows(x, z)) ||
@@ -150,8 +151,9 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite(x * y - (z * y - u), (x - z) * y + u, !const_sub_overflows(x, z)) ||
          rewrite(x * y - (y * z - u), (x - z) * y + u, !const_sub_overflows(x, z)) ||
          rewrite(y * x - (z * y - u), y * (x - z) + u, !const_sub_overflows(x, z)) ||
-         rewrite(y * x - (y * z - u), y * (x - z) + u, !const_sub_overflows(x, z)) ||
-         rewrite((x + y) - (x + z), y - z) ||
+         rewrite(y * x - (y * z - u), y * (x - z) + u, !const_sub_overflows(x, z))) ||
+        EVAL_IN_LAMBDA  //
+        (rewrite((x + y) - (x + z), y - z) ||
          rewrite((x + y) - (z + x), y - z) ||
          rewrite((y + x) - (x + z), y - z) ||
          rewrite((y + x) - (z + x), y - z) ||
@@ -208,9 +210,10 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
          rewrite(slice(x, c0, c1, c2) - (slice(y, c0, c1, c2) + z), slice(x - y, c0, c1, c2) - z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite((slice(x, c0, c1, c2) - z) - slice(y, c0, c1, c2), slice(x - y, c0, c1, c2) - z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite((z - slice(x, c0, c1, c2)) - slice(y, c0, c1, c2), z - slice(x + y, c0, c1, c2), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
-         rewrite(transpose(x, c0) - transpose(y, c0), transpose(x - y, c0)) ||
+         rewrite(transpose(x, c0) - transpose(y, c0), transpose(x - y, c0))) ||
 
-         (no_overflow(op->type) && EVAL_IN_LAMBDA  //
+        (no_overflow(op->type) &&
+         (EVAL_IN_LAMBDA  //
           (rewrite(max(x, y) - x, max(y - x, 0)) ||
            rewrite(min(x, y) - x, min(y - x, 0)) ||
            rewrite(max(x, y) - y, max(x - y, 0)) ||
@@ -242,15 +245,16 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite(x * y - x, x * (y - 1), !const_sub_overflows(y, 1)) ||
            rewrite(x * y - y, (x - 1) * y, !const_sub_overflows(x, 1)) ||
            rewrite(x - x * y, x * (1 - y), !const_sub_overflows(1, y)) ||
-           rewrite(x - y * x, (1 - y) * x, !const_sub_overflows(1, y)) ||
+           rewrite(x - y * x, (1 - y) * x, !const_sub_overflows(1, y))) ||
 
-           // Cancel a term from one side of a min or max. Some of
-           // these rules introduce a new constant zero, so we require
-           // that the cancelled term is not a constant. This way
-           // there can't be a cycle. For some rules we know by
-           // context that the cancelled term is not a constant
-           // (e.g. it appears on the LHS of an addition).
-           rewrite((x - min(z, (x + y))), (0 - min(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
+          // Cancel a term from one side of a min or max. Some of
+          // these rules introduce a new constant zero, so we require
+          // that the cancelled term is not a constant. This way
+          // there can't be a cycle. For some rules we know by
+          // context that the cancelled term is not a constant
+          // (e.g. it appears on the LHS of an addition).
+          EVAL_IN_LAMBDA  //
+          (rewrite((x - min(z, (x + y))), (0 - min(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
            rewrite((x - min(z, (y + x))), (0 - min(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
            rewrite((x - min((x + y), z)), (0 - min(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
            rewrite((x - min((y + x), z)), (0 - min(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
@@ -297,13 +301,15 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite((min((w + (z + y)), x) - z), min(x - z, w + y), !const_add_overflows(w, y)) ||
            rewrite((min(((y + z) + w), x) - z), min(x - z, y + w), !const_add_overflows(y, w)) ||
            rewrite((min(((z + y) + w), x) - z), min(x - z, y + w), !const_add_overflows(y, w)) ||
+           rewrite(min(x, y) - min(y, x), 0)) ||
 
-           rewrite(min(x, y) - min(y, x), 0) ||
-           rewrite(min(x, y) - min(z, w), y - w, can_prove(x - y == z - w)) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(min(x, y) - min(z, w), y - w, can_prove(x - y == z - w)) ||
            rewrite(min(x, y) - min(w, z), y - w, can_prove(x - y == z - w)) ||
-           rewrite(min(x * c0, c1) - min(x, c2) * c0, min(c1 - min(x, c2) * c0, 0), c0 > 0 && c1 <= c2 * c0) ||
+           rewrite(min(x * c0, c1) - min(x, c2) * c0, min(c1 - min(x, c2) * c0, 0), c0 > 0 && c1 <= c2 * c0)) ||
 
-           rewrite((x - max(z, (x + y))), (0 - max(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite((x - max(z, (x + y))), (0 - max(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
            rewrite((x - max(z, (y + x))), (0 - max(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
            rewrite((x - max((x + y), z)), (0 - max(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
            rewrite((x - max((y + x), z)), (0 - max(z - x, y)), !is_const(x) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min))) && !const_sub_overflows(0, y)) ||
@@ -329,38 +335,41 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite((max(((y + z) + w), x) - z), max(x - z, y + w), !const_add_overflows(y, w)) ||
            rewrite((max(((z + y) + w), x) - z), max(x - z, y + w), !const_add_overflows(y, w)) ||
 
-           rewrite(max(x, y) - max(y, x), 0) ||
-           rewrite(max(x, y) - max(z, w), y - w, can_prove(x - y == z - w)) ||
-           rewrite(max(x, y) - max(w, z), y - w, can_prove(x - y == z - w)) ||
+           rewrite(max(x, y) - max(y, x), 0)) ||
 
-           // When you have min(x, y) - min(z, w) and no further
-           // information, there are four possible ways for the
-           // mins to resolve. However if you can prove that the
-           // decisions are correlated (i.e. x < y implies z < w or
-           // vice versa), then there are simplifications to be
-           // made that tame x. Whether or not these
-           // simplifications are profitable depends on what terms
-           // end up being constant.
+          EVAL_IN_LAMBDA  //
+          (rewrite(max(x, y) - max(z, w), y - w, can_prove(x - y == z - w)) ||
+           rewrite(max(x, y) - max(w, z), y - w, can_prove(x - y == z - w))) ||
 
-           // If x < y implies z < w:
-           //   min(x, y) - min(z, w)
-           // = min(x - min(z, w), y - min(z, w))   using the distributive properties of min/max
-           // = min(x - z, y - min(z, w))           using the implication
-           // This duplicates z, so it's good if x - z causes some cancellation (e.g. they are equal)
+          // When you have min(x, y) - min(z, w) and no further
+          // information, there are four possible ways for the
+          // mins to resolve. However if you can prove that the
+          // decisions are correlated (i.e. x < y implies z < w or
+          // vice versa), then there are simplifications to be
+          // made that tame x. Whether or not these
+          // simplifications are profitable depends on what terms
+          // end up being constant.
 
-           // If, on the other hand, z < w implies x < y:
-           //   min(x, y) - min(z, w)
-           // = max(min(x, y) - z, min(x, y) - w)   using the distributive properties of min/max
-           // = max(x - z, min(x, y) - w)           using the implication
-           // Again, this is profitable when x - z causes some cancellation
+          // If x < y implies z < w:
+          //   min(x, y) - min(z, w)
+          // = min(x - min(z, w), y - min(z, w))   using the distributive properties of min/max
+          // = min(x - z, y - min(z, w))           using the implication
+          // This duplicates z, so it's good if x - z causes some cancellation (e.g. they are equal)
 
-           // What follows are special cases of this general
-           // transformation where it is easy to see that x - z
-           // cancels and that there is an implication in one
-           // direction or the other.
+          // If, on the other hand, z < w implies x < y:
+          //   min(x, y) - min(z, w)
+          // = max(min(x, y) - z, min(x, y) - w)   using the distributive properties of min/max
+          // = max(x - z, min(x, y) - w)           using the implication
+          // Again, this is profitable when x - z causes some cancellation
 
-           // Then the actual rules. We consider only cases where x and z differ by a constant.
-           rewrite(min(x, y) - min(x, w), min(y - min(x, w), 0), can_prove(y <= w)) ||
+          // What follows are special cases of this general
+          // transformation where it is easy to see that x - z
+          // cancels and that there is an implication in one
+          // direction or the other.
+
+          // Then the actual rules. We consider only cases where x and z differ by a constant.
+          EVAL_IN_LAMBDA  //
+          (rewrite(min(x, y) - min(x, w), min(y - min(x, w), 0), can_prove(y <= w)) ||
            rewrite(min(x, y) - min(x, w), max(min(x, y) - w, 0), can_prove(y >= w)) ||
            rewrite(min(x + c0, y) - min(x, w), min(y - min(x, w), c0), can_prove(y <= w + c0)) ||
            rewrite(min(x + c0, y) - min(x, w), max(min(x + c0, y) - w, c0), can_prove(y >= w + c0)) ||
@@ -394,12 +403,13 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite(min(y, x) - min(x + c1, w), min(y - min(x + c1, w), fold(-c1)), can_prove(y + c1 <= w)) ||
            rewrite(min(y, x) - min(x + c1, w), max(min(x, y) - w, fold(-c1)), can_prove(y + c1 >= w)) ||
            rewrite(min(y, x + c0) - min(x + c1, w), min(y - min(x + c1, w), fold(c0 - c1)), can_prove(y + c1 <= w + c0)) ||
-           rewrite(min(y, x + c0) - min(x + c1, w), max(min(x + c0, y) - w, fold(c0 - c1)), can_prove(y + c1 >= w + c0)) ||
+           rewrite(min(y, x + c0) - min(x + c1, w), max(min(x + c0, y) - w, fold(c0 - c1)), can_prove(y + c1 >= w + c0))) ||
 
-           // The equivalent rules for max are what you'd
-           // expect. Just swap < and > and min and max (apply the
-           // isomorphism x -> -x).
-           rewrite(max(x, y) - max(x, w), max(y - max(x, w), 0), can_prove(y >= w)) ||
+          // The equivalent rules for max are what you'd
+          // expect. Just swap < and > and min and max (apply the
+          // isomorphism x -> -x).
+          EVAL_IN_LAMBDA  //
+          (rewrite(max(x, y) - max(x, w), max(y - max(x, w), 0), can_prove(y >= w)) ||
            rewrite(max(x, y) - max(x, w), min(max(x, y) - w, 0), can_prove(y <= w)) ||
            rewrite(max(x + c0, y) - max(x, w), max(y - max(x, w), c0), can_prove(y >= w + c0)) ||
            rewrite(max(x + c0, y) - max(x, w), min(max(x + c0, y) - w, c0), can_prove(y <= w + c0)) ||
@@ -433,9 +443,10 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite(max(y, x) - max(x + c1, w), max(y - max(x + c1, w), fold(-c1)), can_prove(y + c1 >= w)) ||
            rewrite(max(y, x) - max(x + c1, w), min(max(x, y) - w, fold(-c1)), can_prove(y + c1 <= w)) ||
            rewrite(max(y, x + c0) - max(x + c1, w), max(y - max(x + c1, w), fold(c0 - c1)), can_prove(y + c1 >= w + c0)) ||
-           rewrite(max(y, x + c0) - max(x + c1, w), min(max(x + c0, y) - w, fold(c0 - c1)), can_prove(y + c1 <= w + c0)))) ||
+           rewrite(max(y, x + c0) - max(x + c1, w), min(max(x + c0, y) - w, fold(c0 - c1)), can_prove(y + c1 <= w + c0))))) ||
 
-         (no_overflow_int(op->type) && EVAL_IN_LAMBDA  //
+        (no_overflow_int(op->type) &&
+         (EVAL_IN_LAMBDA  //
           (rewrite(c0 - (c1 - x) / c2, (fold(c0 * c2 - c1 + c2 - 1) + x) / c2, c2 > 0) ||
            rewrite(c0 - (x + c1) / c2, (fold(c0 * c2 - c1 + c2 - 1) - x) / c2, c2 > 0) ||
            rewrite(x - x / c0, (x * fold(c0 - 1) + fold(c0 - 1)) / c0, c0 > 0 && !is_const(x)) ||
@@ -458,12 +469,13 @@ Expr Simplify::visit(const Sub *op, ExprInfo *info) {
            rewrite(((x + c0) / c1) * c1 - x, (-x) % c1, c1 > 0 && c0 + 1 == c1) ||
            rewrite(x - ((x + c0) / c1) * c1, ((x + c0) % c1) + fold(-c0), c1 > 0 && c0 + 1 == c1) ||
            rewrite(x * c0 - y * c1, (x * fold(c0 / c1) - y) * c1, c0 % c1 == 0) ||
-           rewrite(x * c0 - y * c1, (x - y * fold(c1 / c0)) * c0, c1 % c0 == 0) ||
-           // Various forms of (x +/- a)/c - (x +/- b)/c. We can
-           // *almost* cancel the x.  The right thing to do depends
-           // on which of a or b is a constant, and we also need to
-           // catch the cases where that constant is zero.
-           rewrite(((x + y) + z) / c0 - ((y + x) + w) / c0, ((x + y) + z) / c0 - ((x + y) + w) / c0, c0 > 0) ||
+           rewrite(x * c0 - y * c1, (x - y * fold(c1 / c0)) * c0, c1 % c0 == 0)) ||
+          // Various forms of (x +/- a)/c - (x +/- b)/c. We can
+          // *almost* cancel the x.  The right thing to do depends
+          // on which of a or b is a constant, and we also need to
+          // catch the cases where that constant is zero.
+          EVAL_IN_LAMBDA  //
+          (rewrite(((x + y) + z) / c0 - ((y + x) + w) / c0, ((x + y) + z) / c0 - ((x + y) + w) / c0, c0 > 0) ||
            rewrite((x + y) / c0 - (y + x) / c0, 0, c0 != 0) ||
            rewrite((x + y) / c0 - (x + c1) / c0, (((x + fold(c1 % c0)) % c0) + (y - c1)) / c0,
                    c0 > 0 && !const_sub_overflows(y, c1)) ||

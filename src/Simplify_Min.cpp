@@ -134,40 +134,42 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
          rewrite(min(likely(x), x), b) ||
          rewrite(min(x, likely(x)), a) ||
          rewrite(min(likely_if_innermost(x), x), b) ||
-         rewrite(min(x, likely_if_innermost(x)), a) ||
+         rewrite(min(x, likely_if_innermost(x)), a)) ||
 
-         (no_overflow(op->type) &&
+        (no_overflow(op->type) &&
+         (EVAL_IN_LAMBDA  //
           (rewrite(min(ramp(x, y, lanes), broadcast(z, lanes)), a,
                    can_prove(x + y * (lanes - 1) <= z && x <= z)) ||
            rewrite(min(ramp(x, y, lanes), broadcast(z, lanes)), b,
-                   can_prove(x + y * (lanes - 1) >= z && x >= z)) ||
-           // Compare x to a stair-step function in x
-           rewrite(min(((x + c0) / c1) * c1 + c2, x), b, c1 > 0 && c0 + c2 >= c1 - 1) ||
-           rewrite(min(x, ((x + c0) / c1) * c1 + c2), a, c1 > 0 && c0 + c2 >= c1 - 1) ||
-           rewrite(min(((x + c0) / c1) * c1 + c2, x), a, c1 > 0 && c0 + c2 <= 0) ||
-           rewrite(min(x, ((x + c0) / c1) * c1 + c2), b, c1 > 0 && c0 + c2 <= 0) ||
-           rewrite(min((x / c0) * c0, (x / c1) * c1 + c2), a, c2 >= c1 && c1 > 0 && c0 != 0) ||
-           // Special cases where c0 or c2 is zero
-           rewrite(min((x / c1) * c1 + c2, x), b, c1 > 0 && c2 >= c1 - 1) ||
-           rewrite(min(x, (x / c1) * c1 + c2), a, c1 > 0 && c2 >= c1 - 1) ||
-           rewrite(min(((x + c0) / c1) * c1, x), b, c1 > 0 && c0 >= c1 - 1) ||
-           rewrite(min(x, ((x + c0) / c1) * c1), a, c1 > 0 && c0 >= c1 - 1) ||
-           rewrite(min((x / c1) * c1 + c2, x), a, c1 > 0 && c2 <= 0) ||
-           rewrite(min(x, (x / c1) * c1 + c2), b, c1 > 0 && c2 <= 0) ||
-           rewrite(min(((x + c0) / c1) * c1, x), a, c1 > 0 && c0 <= 0) ||
-           rewrite(min(x, ((x + c0) / c1) * c1), b, c1 > 0 && c0 <= 0) ||
+                   can_prove(x + y * (lanes - 1) >= z && x >= z))) ||
+          EVAL_IN_LAMBDA  //
+          (               // Compare x to a stair-step function in x
+              rewrite(min(((x + c0) / c1) * c1 + c2, x), b, c1 > 0 && c0 + c2 >= c1 - 1) ||
+              rewrite(min(x, ((x + c0) / c1) * c1 + c2), a, c1 > 0 && c0 + c2 >= c1 - 1) ||
+              rewrite(min(((x + c0) / c1) * c1 + c2, x), a, c1 > 0 && c0 + c2 <= 0) ||
+              rewrite(min(x, ((x + c0) / c1) * c1 + c2), b, c1 > 0 && c0 + c2 <= 0) ||
+              rewrite(min((x / c0) * c0, (x / c1) * c1 + c2), a, c2 >= c1 && c1 > 0 && c0 != 0) ||
+              // Special cases where c0 or c2 is zero
+              rewrite(min((x / c1) * c1 + c2, x), b, c1 > 0 && c2 >= c1 - 1) ||
+              rewrite(min(x, (x / c1) * c1 + c2), a, c1 > 0 && c2 >= c1 - 1) ||
+              rewrite(min(((x + c0) / c1) * c1, x), b, c1 > 0 && c0 >= c1 - 1) ||
+              rewrite(min(x, ((x + c0) / c1) * c1), a, c1 > 0 && c0 >= c1 - 1) ||
+              rewrite(min((x / c1) * c1 + c2, x), a, c1 > 0 && c2 <= 0) ||
+              rewrite(min(x, (x / c1) * c1 + c2), b, c1 > 0 && c2 <= 0) ||
+              rewrite(min(((x + c0) / c1) * c1, x), a, c1 > 0 && c0 <= 0) ||
+              rewrite(min(x, ((x + c0) / c1) * c1), b, c1 > 0 && c0 <= 0) ||
 
-           rewrite(min(x, max(x, y) + c0), a, 0 <= c0) ||
-           rewrite(min(x, max(y, x) + c0), a, 0 <= c0) ||
-           rewrite(min(max(x, y) + c0, x), b, 0 <= c0) ||
-           rewrite(min(max(x, y) + c0, y), b, 0 <= c0) ||
-           rewrite(min(max(x, y + c0), y), b, 0 <= c0) ||
+              rewrite(min(x, max(x, y) + c0), a, 0 <= c0) ||
+              rewrite(min(x, max(y, x) + c0), a, 0 <= c0) ||
+              rewrite(min(max(x, y) + c0, x), b, 0 <= c0) ||
+              rewrite(min(max(x, y) + c0, y), b, 0 <= c0) ||
+              rewrite(min(max(x, y + c0), y), b, 0 <= c0) ||
 
-           (no_overflow_int(op->type) &&
-            (rewrite(min(max(c0 - x, x), c1), b, 2 * c1 <= c0 + 1) ||
-             rewrite(min(max(x, c0 - x), c1), b, 2 * c1 <= c0 + 1))) ||
+              (no_overflow_int(op->type) &&
+               (rewrite(min(max(c0 - x, x), c1), b, 2 * c1 <= c0 + 1) ||
+                rewrite(min(max(x, c0 - x), c1), b, 2 * c1 <= c0 + 1))) ||
 
-           false)))) {
+              false)))) {
         // One of the cancellation rules above may give us tighter bounds
         // than just applying min to two constant intervals.
         if (info) {
@@ -242,8 +244,9 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
          rewrite(min(slice(x, c0, c1, c2), slice(y, c0, c1, c2)), slice(min(x, y), c0, c1, c2), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(min(slice(x, c0, c1, c2), min(slice(y, c0, c1, c2), z)), min(slice(min(x, y), c0, c1, c2), z), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(min(slice(x, c0, c1, c2), min(z, slice(y, c0, c1, c2))), min(slice(min(x, y), c0, c1, c2), z), c2 > 1 && lanes_of(x) == lanes_of(y)) ||
-         rewrite(min(transpose(x, c0), transpose(y, c0)), transpose(min(x, y), c0)) ||
-         (no_overflow(op->type) &&
+         rewrite(min(transpose(x, c0), transpose(y, c0)), transpose(min(x, y), c0))) ||
+        (no_overflow(op->type) &&
+         (EVAL_IN_LAMBDA  //
           (rewrite(min(max(x, c0), max(y, c1) + c2), max(min(x, y + c2), c0), c0 == c1 + c2) ||
            rewrite(min(max(x + c0, y), max(x, y) + c1), max(x + c0, y), c0 <= c1 && 0 <= c1) ||
            rewrite(min(max(y, x + c0), max(y, x) + c1), max(y, x + c0), c0 <= c1 && 0 <= c1) ||
@@ -289,9 +292,10 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(x, min(y, x + c0)), min(y, x + c0), c0 < 0) ||
            rewrite(min(x, min(y, x + c0)), min(x, y), c0 > 0) ||
 
-           rewrite(min(max(x + c0, y), x), x, c0 > 0) ||
+           rewrite(min(max(x + c0, y), x), x, c0 > 0)) ||
 
-           rewrite(min(x + y, x + z), x + min(y, z)) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(min(x + y, x + z), x + min(y, z)) ||
            rewrite(min(x + y, z + x), x + min(y, z)) ||
            rewrite(min(y + x, x + z), min(y, z) + x) ||
            rewrite(min(y + x, z + x), min(y, z) + x) ||
@@ -342,9 +346,10 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(y + x, (x + w) + z), min(w + z, y) + x,
                    !const_add_overflows(w, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
            rewrite(min(x, (w + x) + z), x + min(w + z, 0), !const_add_overflows(w, z)) ||
-           rewrite(min(x, (x + w) + z), x + min(w + z, 0), !const_add_overflows(w, z)) ||
+           rewrite(min(x, (x + w) + z), x + min(w + z, 0), !const_add_overflows(w, z))) ||
 
-           rewrite(min(y - x, z - x), min(y, z) - x) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(min(y - x, z - x), min(y, z) - x) ||
            rewrite(min(x - y, x - z), x - max(y, z)) ||
            rewrite(min(x - y, x + z), x - max(y, 0 - z),
                    !const_sub_overflows(0, z) && (!op->type.is_int() || (!is_const(y, ty_int_max) && !is_const(y, ty_int_min)))) ||
@@ -367,9 +372,10 @@ Expr Simplify::visit(const Min *op, ExprInfo *info) {
            rewrite(min(x, (x - y) - z), x - max(y + z, 0), !const_add_overflows(y, z)) ||
            rewrite(min((x - y) + z, x), min(z - y, 0) + x, !const_sub_overflows(z, y)) ||
            rewrite(min(z + (x - y), x), min(z - y, 0) + x, !const_sub_overflows(z, y)) ||
-           rewrite(min((x - y) - z, x), x - max(y + z, 0), !const_add_overflows(y, z)) ||
+           rewrite(min((x - y) - z, x), x - max(y + z, 0), !const_add_overflows(y, z))) ||
 
-           rewrite(min(x * c0, c1), min(x, fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||
+          EVAL_IN_LAMBDA  //
+          (rewrite(min(x * c0, c1), min(x, fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||
            rewrite(min(x * c0, c1), max(x, fold(c1 / c0)) * c0, c0 < 0 && c1 % c0 == 0) ||
 
            rewrite(min(x * c0, y * c1), min(x, y * fold(c1 / c0)) * c0, c0 > 0 && c1 % c0 == 0) ||

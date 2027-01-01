@@ -100,9 +100,10 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          rewrite(select(x, z * y, 0 - w * y), select(x, z, 0 - w) * y) ||
 
          rewrite(select(x, z / y, w / y), select(x, z, w) / y) ||
-         rewrite(select(x, z % y, w % y), select(x, z, w) % y) ||
+         rewrite(select(x, z % y, w % y), select(x, z, w) % y)) ||
 
-         rewrite(select(x, (y + z) + u, y + w), y + select(x, z + u, w), !const_add_overflows(z, u)) ||
+        EVAL_IN_LAMBDA  //
+        (rewrite(select(x, (y + z) + u, y + w), y + select(x, z + u, w), !const_add_overflows(z, u)) ||
          rewrite(select(x, (y + z) - u, y + w), y + select(x, z - u, w), !const_sub_overflows(z, u)) ||
          rewrite(select(x, u + (y + z), y + w), y + select(x, u + z, w), !const_add_overflows(u, z)) ||
          rewrite(select(x, y + z, (y + w) + u), y + select(x, z, w + u), !const_add_overflows(w, u)) ||
@@ -144,9 +145,10 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          rewrite(select(x, y, (y + z) - u), y + select(x, 0, z - u), !const_sub_overflows(z, u)) ||
          rewrite(select(x, y, (z + y) - u), y + select(x, 0, z - u), !const_sub_overflows(z, u)) ||
          rewrite(select(x, y, u + (y + z)), y + select(x, 0, u + z), !const_add_overflows(u, z)) ||
-         rewrite(select(x, y, u + (z + y)), y + select(x, 0, u + z), !const_add_overflows(u, z)) ||
+         rewrite(select(x, y, u + (z + y)), y + select(x, 0, u + z), !const_add_overflows(u, z))) ||
 
-         rewrite(select(x, (y + z) + w, (u + y) + v), y + select(x, z + w, u + v), !const_add_overflows(z, w) && !const_add_overflows(u, v)) ||
+        EVAL_IN_LAMBDA  //
+        (rewrite(select(x, (y + z) + w, (u + y) + v), y + select(x, z + w, u + v), !const_add_overflows(z, w) && !const_add_overflows(u, v)) ||
          rewrite(select(x, (y - z) + w, (u + y) + v), y + select(x, w - z, u + v), !const_sub_overflows(w, z) && !const_add_overflows(u, v)) ||
 
          rewrite(select(x, y + (z + w), u + (v + w)), w + select(x, z + y, u + v), !const_add_overflows(z, y) && !const_add_overflows(u, v)) ||
@@ -187,9 +189,10 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
           rewrite(select(0 < x, min(x * c0, c1), x * c0), min(x * c0, c1), c1 >= 0 && c0 >= 0)) ||
          rewrite(select(x < c0, 0, min(x, c0) + c1), 0, c0 == -c1) ||
          (no_overflow_int(op->type) &&
-          rewrite(select(0 < x, ((x * c0) + c1) / x, y), select(0 < x, fold(c0 - 1), y), c1 == -1 && !overflows(c0 - 1))) ||
+          rewrite(select(0 < x, ((x * c0) + c1) / x, y), select(0 < x, fold(c0 - 1), y), c1 == -1 && !overflows(c0 - 1)))) ||
 
-         rewrite(select(x, select(y, z, min(w, z)), min(u, z)), min(select(x, select(y, z, w), u), z)) ||
+        EVAL_IN_LAMBDA  //
+        (rewrite(select(x, select(y, z, min(w, z)), min(u, z)), min(select(x, select(y, z, w), u), z)) ||
          rewrite(select(x, select(y, min(w, z), z), min(u, z)), min(select(x, select(y, w, z), u), z)) ||
          rewrite(select(x, min(u, z), select(y, z, min(w, z))), min(select(x, u, select(y, z, w)), z)) ||
          rewrite(select(x, min(u, z), select(y, min(w, z), z)), min(select(x, u, select(y, w, z)), z)) ||
@@ -221,13 +224,14 @@ Expr Simplify::visit(const Select *op, ExprInfo *info) {
          rewrite(select(x, select(y, z, max(z, w)), max(z, u)), max(select(x, select(y, z, w), u), z)) ||
          rewrite(select(x, select(y, max(z, w), z), max(z, u)), max(select(x, select(y, w, z), u), z)) ||
          rewrite(select(x, max(z, u), select(y, z, max(z, w))), max(select(x, u, select(y, z, w)), z)) ||
-         rewrite(select(x, max(z, u), select(y, max(z, w), z)), max(select(x, u, select(y, w, z)), z)) ||
+         rewrite(select(x, max(z, u), select(y, max(z, w), z)), max(select(x, u, select(y, w, z)), z))) ||
 
-         // Note that in the rules below we know y is not a
-         // constant because it appears on the LHS of an
-         // addition. These rules therefore trade a non-constant
-         // for a constant.
-         rewrite(select(x, y + z, y), y + select(x, z, 0)) ||
+        // Note that in the rules below we know y is not a
+        // constant because it appears on the LHS of an
+        // addition. These rules therefore trade a non-constant
+        // for a constant.
+        EVAL_IN_LAMBDA  //
+        (rewrite(select(x, y + z, y), y + select(x, z, 0)) ||
          rewrite(select(x, y, y + z), y + select(x, 0, z)) ||
 
          rewrite(select(x, y - z, y), y + select(x, 0 - z, 0), !is_const(y) && !const_sub_overflows(0, z)) ||

@@ -130,9 +130,10 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
                  !const_sub_overflows(y, u) && !const_sub_overflows(z, v)) ||
          rewrite(select(x, c0 - y, c1) + c2, select(x, fold(c0 + c2) - y, fold(c1 + c2))) ||
          rewrite(select(x, y, z + c0) + c1, select(x, y + c1, z), !const_add_overflows(y, c1) && (c0 + c1) == 0) ||
-         rewrite(select(x, c0 - y, c1) + c2, fold(c0 + c2) - select(x, y, fold(c0 - c1))) ||
+         rewrite(select(x, c0 - y, c1) + c2, fold(c0 + c2) - select(x, y, fold(c0 - c1)))) ||
 
-         rewrite(x + y * (-1), x - y) ||
+        EVAL_IN_LAMBDA  //
+        (rewrite(x + y * (-1), x - y) ||
          rewrite(x * (-1) + y, y - x) ||
 
          rewrite((x + c0) + c1, x + fold(c0 + c1)) ||
@@ -195,80 +196,82 @@ Expr Simplify::visit(const Add *op, ExprInfo *info) {
          rewrite(slice(x, c0, c1, c2) + (slice(y, c0, c1, c2) + z), slice(x + y, c0, c1, c2) + z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(slice(x, c0, c1, c2) + (z - slice(y, c0, c1, c2)), slice(x - y, c0, c1, c2) + z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
          rewrite(slice(x, c0, c1, c2) + (slice(y, c0, c1, c2) - z), slice(x + y, c0, c1, c2) - z, c2 > 1 && lanes_of(x) == lanes_of(y)) ||
-         rewrite(transpose(x, c0) + transpose(y, c0), transpose(x + y, c0)) ||
+         rewrite(transpose(x, c0) + transpose(y, c0), transpose(x + y, c0))) ||
 
-         (no_overflow(op->type) &&
-          (rewrite(x + x * y, x * (y + 1), !const_add_overflows(y, 1)) ||
-           rewrite(x + y * x, (y + 1) * x, !const_add_overflows(y, 1)) ||
-           rewrite(x * y + x, x * (y + 1), !const_add_overflows(y, 1)) ||
-           rewrite(y * x + x, (y + 1) * x, !is_const(x) && !const_add_overflows(y, 1)) ||
+        (no_overflow(op->type) &&
+         EVAL_IN_LAMBDA  //
+         (rewrite(x + x * y, x * (y + 1), !const_add_overflows(y, 1)) ||
+          rewrite(x + y * x, (y + 1) * x, !const_add_overflows(y, 1)) ||
+          rewrite(x * y + x, x * (y + 1), !const_add_overflows(y, 1)) ||
+          rewrite(y * x + x, (y + 1) * x, !is_const(x) && !const_add_overflows(y, 1)) ||
 
-           rewrite(x + (x + y) / c0, (fold(c0 + 1) * x + y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
-           rewrite(x + (y + x) / c0, (fold(c0 + 1) * x + y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
-           rewrite(x + (y - x) / c0, (fold(c0 - 1) * x + y) / c0, c0 != 0 && !overflows(c0 - 1) && !const_mul_overflows(x, fold(c0 - 1))) ||
-           rewrite(x + (x - y) / c0, (fold(c0 + 1) * x - y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
-           rewrite((x - y) / c0 + x, (fold(c0 + 1) * x - y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
-           rewrite((y - x) / c0 + x, (y + fold(c0 - 1) * x) / c0, c0 != 0 && !overflows(c0 - 1) && !const_mul_overflows(x, fold(c0 - 1))) ||
-           rewrite((x + y) / c0 + x, (fold(c0 + 1) * x + y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
-           rewrite((y + x) / c0 + x, (y + fold(c0 + 1) * x) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
-           rewrite(min(x, y - z) + z, min(x + z, y), !const_add_overflows(x, z)) ||
-           rewrite(min(y - z, x) + z, min(y, x + z), !const_add_overflows(x, z)) ||
-           rewrite(min(x, y + c0) + c1, min(x + c1, y), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
-           rewrite(min(y + c0, x) + c1, min(y, x + c1), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
-           rewrite(z + min(x, y - z), min(z + x, y), !const_add_overflows(z, x)) ||
-           rewrite(z + min(y - z, x), min(y, z + x), !const_add_overflows(z, x)) ||
-           rewrite(z + max(x, y - z), max(z + x, y), !const_add_overflows(z, x)) ||
-           rewrite(z + max(y - z, x), max(y, z + x), !const_add_overflows(z, x)) ||
-           rewrite(max(x, y - z) + z, max(x + z, y), !const_add_overflows(x, z)) ||
-           rewrite(max(y - z, x) + z, max(y, x + z), !const_add_overflows(x, z)) ||
-           rewrite(max(x, y + c0) + c1, max(x + c1, y), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
-           rewrite(max(y + c0, x) + c1, max(y, x + c1), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
-           rewrite(max(x, y) + min(x, y), x + y) ||
-           rewrite(max(x, y) + min(y, x), x + y) ||
+          rewrite(x + (x + y) / c0, (fold(c0 + 1) * x + y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
+          rewrite(x + (y + x) / c0, (fold(c0 + 1) * x + y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
+          rewrite(x + (y - x) / c0, (fold(c0 - 1) * x + y) / c0, c0 != 0 && !overflows(c0 - 1) && !const_mul_overflows(x, fold(c0 - 1))) ||
+          rewrite(x + (x - y) / c0, (fold(c0 + 1) * x - y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
+          rewrite((x - y) / c0 + x, (fold(c0 + 1) * x - y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
+          rewrite((y - x) / c0 + x, (y + fold(c0 - 1) * x) / c0, c0 != 0 && !overflows(c0 - 1) && !const_mul_overflows(x, fold(c0 - 1))) ||
+          rewrite((x + y) / c0 + x, (fold(c0 + 1) * x + y) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
+          rewrite((y + x) / c0 + x, (y + fold(c0 + 1) * x) / c0, c0 != 0 && !overflows(c0 + 1) && !const_mul_overflows(x, fold(c0 + 1))) ||
+          rewrite(min(x, y - z) + z, min(x + z, y), !const_add_overflows(x, z)) ||
+          rewrite(min(y - z, x) + z, min(y, x + z), !const_add_overflows(x, z)) ||
+          rewrite(min(x, y + c0) + c1, min(x + c1, y), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+          rewrite(min(y + c0, x) + c1, min(y, x + c1), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+          rewrite(z + min(x, y - z), min(z + x, y), !const_add_overflows(z, x)) ||
+          rewrite(z + min(y - z, x), min(y, z + x), !const_add_overflows(z, x)) ||
+          rewrite(z + max(x, y - z), max(z + x, y), !const_add_overflows(z, x)) ||
+          rewrite(z + max(y - z, x), max(y, z + x), !const_add_overflows(z, x)) ||
+          rewrite(max(x, y - z) + z, max(x + z, y), !const_add_overflows(x, z)) ||
+          rewrite(max(y - z, x) + z, max(y, x + z), !const_add_overflows(x, z)) ||
+          rewrite(max(x, y + c0) + c1, max(x + c1, y), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+          rewrite(max(y + c0, x) + c1, max(y, x + c1), c0 + c1 == 0 && !const_add_overflows(x, c1)) ||
+          rewrite(max(x, y) + min(x, y), x + y) ||
+          rewrite(max(x, y) + min(y, x), x + y) ||
 
-           rewrite(min(x, y + (z * c0)) + (z * c1), min(x + (z * c1), y), (c0 + c1) == 0) ||
-           rewrite(min(x, (y * c0) + z) + (y * c1), min(x + (y * c1), z), (c0 + c1) == 0) ||
-           rewrite(min(x, y * c0) + (y * c1), min(x + (y * c1), 0), (c0 + c1) == 0) ||
-           rewrite(min(x + (y * c0), z) + (y * c1), min((y * c1) + z, x), (c0 + c1) == 0) ||
-           rewrite(min((x * c0) + y, z) + (x * c1), min(y, (x * c1) + z), (c0 + c1) == 0) ||
-           rewrite(min(x * c0, y) + (x * c1), min((x * c1) + y, 0), (c0 + c1) == 0) ||
-           rewrite(max(x, y + (z * c0)) + (z * c1), max(x + (z * c1), y), (c0 + c1) == 0) ||
-           rewrite(max(x, (y * c0) + z) + (y * c1), max(x + (y * c1), z), (c0 + c1) == 0) ||
-           rewrite(max(x, y * c0) + (y * c1), max(x + (y * c1), 0), (c0 + c1) == 0) ||
-           rewrite(max(x + (y * c0), z) + (y * c1), max(x, (y * c1) + z), (c0 + c1) == 0) ||
-           rewrite(max((x * c0) + y, z) + (x * c1), max((x * c1) + z, y), (c0 + c1) == 0) ||
-           rewrite(max(x * c0, y) + (x * c1), max((x * c1) + y, 0), (c0 + c1) == 0) ||
+          rewrite(min(x, y + (z * c0)) + (z * c1), min(x + (z * c1), y), (c0 + c1) == 0) ||
+          rewrite(min(x, (y * c0) + z) + (y * c1), min(x + (y * c1), z), (c0 + c1) == 0) ||
+          rewrite(min(x, y * c0) + (y * c1), min(x + (y * c1), 0), (c0 + c1) == 0) ||
+          rewrite(min(x + (y * c0), z) + (y * c1), min((y * c1) + z, x), (c0 + c1) == 0) ||
+          rewrite(min((x * c0) + y, z) + (x * c1), min(y, (x * c1) + z), (c0 + c1) == 0) ||
+          rewrite(min(x * c0, y) + (x * c1), min((x * c1) + y, 0), (c0 + c1) == 0) ||
+          rewrite(max(x, y + (z * c0)) + (z * c1), max(x + (z * c1), y), (c0 + c1) == 0) ||
+          rewrite(max(x, (y * c0) + z) + (y * c1), max(x + (y * c1), z), (c0 + c1) == 0) ||
+          rewrite(max(x, y * c0) + (y * c1), max(x + (y * c1), 0), (c0 + c1) == 0) ||
+          rewrite(max(x + (y * c0), z) + (y * c1), max(x, (y * c1) + z), (c0 + c1) == 0) ||
+          rewrite(max((x * c0) + y, z) + (x * c1), max((x * c1) + z, y), (c0 + c1) == 0) ||
+          rewrite(max(x * c0, y) + (x * c1), max((x * c1) + y, 0), (c0 + c1) == 0) ||
 
-           false)) ||
-         (no_overflow_int(op->type) &&
-          (rewrite((x * (y / x)) + (y % x), select(x == 0, 0, y)) ||
-           rewrite(((x / y) * y) + (x % y), select(y == 0, 0, x)) ||
-           rewrite(w * (z + x / w) + x % w, select(w == 0, 0, z * w + x)) ||
-           rewrite((z + x / w) * w + x % w, select(w == 0, 0, z * w + x)) ||
-           rewrite(w * (x / w + z) + x % w, select(w == 0, 0, x + z * w)) ||
-           rewrite((x / w + z) * w + x % w, select(w == 0, 0, x + z * w)) ||
-           rewrite(x % w + (w * (x / w) + z), select(w == 0, 0, x) + z) ||
-           rewrite(x % w + ((x / w) * w + z), select(w == 0, 0, x) + z) ||
-           rewrite(x % w + (w * (x / w) - z), select(w == 0, 0, x) - z) ||
-           rewrite(x % w + ((x / w) * w - z), select(w == 0, 0, x) - z) ||
-           rewrite(x % w + (z + w * (x / w)), select(w == 0, 0, x) + z) ||
-           rewrite(x % w + (z + (x / w) * w), select(w == 0, 0, x) + z) ||
-           rewrite(w * (x / w) + (x % w + z), select(w == 0, 0, x) + z) ||
-           rewrite((x / w) * w + (x % w + z), select(w == 0, 0, x) + z) ||
-           rewrite(w * (x / w) + (x % w - z), select(w == 0, 0, x) - z) ||
-           rewrite((x / w) * w + (x % w - z), select(w == 0, 0, x) - z) ||
-           rewrite(w * (x / w) + (z + x % w), select(w == 0, 0, x) + z) ||
-           rewrite((x / w) * w + (z + x % w), select(w == 0, 0, x) + z) ||
-           rewrite(x / 2 + x % 2, (x + 1) / 2) ||
+          false)) ||
+        (no_overflow_int(op->type) &&
+         EVAL_IN_LAMBDA  //
+         (rewrite((x * (y / x)) + (y % x), select(x == 0, 0, y)) ||
+          rewrite(((x / y) * y) + (x % y), select(y == 0, 0, x)) ||
+          rewrite(w * (z + x / w) + x % w, select(w == 0, 0, z * w + x)) ||
+          rewrite((z + x / w) * w + x % w, select(w == 0, 0, z * w + x)) ||
+          rewrite(w * (x / w + z) + x % w, select(w == 0, 0, x + z * w)) ||
+          rewrite((x / w + z) * w + x % w, select(w == 0, 0, x + z * w)) ||
+          rewrite(x % w + (w * (x / w) + z), select(w == 0, 0, x) + z) ||
+          rewrite(x % w + ((x / w) * w + z), select(w == 0, 0, x) + z) ||
+          rewrite(x % w + (w * (x / w) - z), select(w == 0, 0, x) - z) ||
+          rewrite(x % w + ((x / w) * w - z), select(w == 0, 0, x) - z) ||
+          rewrite(x % w + (z + w * (x / w)), select(w == 0, 0, x) + z) ||
+          rewrite(x % w + (z + (x / w) * w), select(w == 0, 0, x) + z) ||
+          rewrite(w * (x / w) + (x % w + z), select(w == 0, 0, x) + z) ||
+          rewrite((x / w) * w + (x % w + z), select(w == 0, 0, x) + z) ||
+          rewrite(w * (x / w) + (x % w - z), select(w == 0, 0, x) - z) ||
+          rewrite((x / w) * w + (x % w - z), select(w == 0, 0, x) - z) ||
+          rewrite(w * (x / w) + (z + x % w), select(w == 0, 0, x) + z) ||
+          rewrite((x / w) * w + (z + x % w), select(w == 0, 0, x) + z) ||
+          rewrite(x / 2 + x % 2, (x + 1) / 2) ||
 
-           rewrite(x + ((c0 - x) / c1) * c1, c0 - ((c0 - x) % c1), c1 > 0) ||
-           rewrite(x + ((c0 - x) / c1 + y) * c1, y * c1 - ((c0 - x) % c1) + c0, c1 > 0) ||
-           rewrite(x + (y + (c0 - x) / c1) * c1, y * c1 - ((c0 - x) % c1) + c0, c1 > 0) ||
+          rewrite(x + ((c0 - x) / c1) * c1, c0 - ((c0 - x) % c1), c1 > 0) ||
+          rewrite(x + ((c0 - x) / c1 + y) * c1, y * c1 - ((c0 - x) % c1) + c0, c1 > 0) ||
+          rewrite(x + (y + (c0 - x) / c1) * c1, y * c1 - ((c0 - x) % c1) + c0, c1 > 0) ||
 
-           // Very specific form that shows up with working with aligned_splits:
-           rewrite(((c2 - x) / c0) + ((x % c0 + c1) / c0), fold(c2 / c0 + c1 / c0) - (x / c0), c0 > 0 && (c1 + 1) % c0 == 0 && c2 % c0 == 0) ||
+          // Very specific form that shows up with working with aligned_splits:
+          rewrite(((c2 - x) / c0) + ((x % c0 + c1) / c0), fold(c2 / c0 + c1 / c0) - (x / c0), c0 > 0 && (c1 + 1) % c0 == 0 && c2 % c0 == 0) ||
 
-           false)))) {
+          false))) {
         return mutate(rewrite.result, info);
     }
 

@@ -2939,6 +2939,8 @@ void check_expr_info() {
     }
 }
 
+void check_soundness_regressions();
+
 int main(int argc, char **argv) {
     check_invariant();
     check_casts();
@@ -3231,6 +3233,16 @@ int main(int argc, char **argv) {
     // Check a bounds-related fuzz tester failure found in issue https://github.com/halide/Halide/issues/3764
     check(Let::make("b", 105, 336 / max(cast<int32_t>(cast<int16_t>(Variable::make(Int(32), "b"))), 38) + 29), 32);
 
+    check_soundness_regressions();
+
+    printf("Success!\n");
+
+    return 0;
+}
+
+void check_soundness_regressions() {
+    Expr x = Var("x"), y = Var("y");
+
     // Interleaving wrapping uint8 ramps where terms * diff wraps to r->stride must keep diff as the stride.
     check(Shuffle::make_interleave({Ramp::make(make_const(UInt(8), 0), make_const(UInt(8), 2), 2),
                                     Ramp::make(make_const(UInt(8), 129), make_const(UInt(8), 2), 2)}),
@@ -3400,7 +3412,7 @@ int main(int argc, char **argv) {
         Expr add_div_sio = simplify(x64_min + x64_min / make_const(Int(64), -36));
         if (Call::as_intrinsic(add_div_sio, {Call::signed_integer_overflow})) {
             std::cerr << "Unexpected signed_integer_overflow in: " << add_div_sio << "\n";
-            return 1;
+            abort();
         }
         check(substitute("x", 0, add_div_sio), make_const(Int(64), (int64_t)-8967167258053254257LL));
         check(((x + -122) + -2147483647) == x, ((x + -122) + -2147483647) == x);
@@ -3614,8 +3626,4 @@ int main(int argc, char **argv) {
         check(simplify((xu8 + make_zero(UInt(8))) <= yu8, empty_bounds, empty_alignment, {le_assump}), const_true());
         check(simplify(yu8 < xu8, empty_bounds, empty_alignment, {le_assump}), const_false());
     }
-
-    printf("Success!\n");
-
-    return 0;
 }

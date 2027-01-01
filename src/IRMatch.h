@@ -2494,6 +2494,112 @@ std::ostream &operator<<(std::ostream &s, const Overflows<A> &op) {
     return s;
 }
 
+template<typename T>
+struct is_wild : std::false_type {};
+
+template<int i>
+struct is_wild<Wild<i>> : std::true_type {};
+
+inline bool is_const_node(const BaseExprNode *n) noexcept {
+    if (!n) {
+        return false;
+    }
+    switch (n->node_type) {
+    case IRNodeType::IntImm:
+    case IRNodeType::UIntImm:
+    case IRNodeType::FloatImm:
+    case IRNodeType::StringImm:
+        return true;
+    case IRNodeType::Cast:
+        return is_const_node(((const Cast *)n)->value.get());
+    case IRNodeType::Ramp: {
+        const auto *r = (const Ramp *)n;
+        return is_const_node(r->base.get()) && is_const_node(r->stride.get());
+    }
+    case IRNodeType::Broadcast:
+        return is_const_node(((const Broadcast *)n)->value.get());
+    default:
+        return false;
+    }
+}
+
+inline bool is_const_node(const BaseExprNode *n, int64_t value) noexcept {
+    if (!n) {
+        return false;
+    }
+    switch (n->node_type) {
+    case IRNodeType::IntImm:
+        return ((const IntImm *)n)->value == value;
+    case IRNodeType::UIntImm:
+        return (value >= 0) && (((const UIntImm *)n)->value == (uint64_t)value);
+    case IRNodeType::FloatImm:
+        return ((const FloatImm *)n)->value == (double)value;
+    case IRNodeType::Cast: {
+        const auto *c = (const Cast *)n;
+        return c->type.can_represent(value) && is_const_node(c->value.get(), value);
+    }
+    case IRNodeType::Broadcast:
+        return is_const_node(((const Broadcast *)n)->value.get(), value);
+    default:
+        return false;
+    }
+}
+
+template<typename P>
+HALIDE_ALWAYS_INLINE bool try_get_const_int(const P &p, MatcherState &state,
+                                            int64_t &out_val, Type &out_ty,
+                                            bool &inner_overflow) noexcept {
+    if constexpr (std::is_same_v<P, IntLiteral>) {
+        (void)state;
+        (void)inner_overflow;
+        out_val = p.v;
+        out_ty = Type();
+        return true;
+    } else if constexpr (P::foldable) {
+        halide_scalar_value_t c;
+        Type t;
+        if (p.make_folded_const(c, t, state)) {
+            inner_overflow = true;
+            return false;
+        }
+        if (t.is_int()) {
+            out_val = c.u.i64;
+            out_ty = t;
+            return true;
+        }
+        return false;
+    } else if constexpr (is_wild<P>::value || std::is_same_v<P, SpecificExpr>) {
+        (void)inner_overflow;
+        const BaseExprNode *n = nullptr;
+        if constexpr (is_wild<P>::value) {
+            n = p.bound_node(state);
+        } else {
+            (void)state;
+            n = &p.expr;
+        }
+        while (n && n->node_type == IRNodeType::Broadcast) {
+            n = ((const Broadcast *)n)->value.get();
+        }
+        if (n && n->node_type == IRNodeType::IntImm) {
+            out_val = ((const IntImm *)n)->value;
+            out_ty = n->type;
+            return true;
+        }
+        return false;
+    } else {
+        (void)inner_overflow;
+        Expr e = p.make(state, {});
+        if (e.type().is_int()) {
+            if (auto ci = as_const_int(e)) {
+                out_val = *ci;
+                out_ty = e.type();
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
 template<typename Op, typename A, typename B>
 struct ConstOpOverflows {
     struct pattern_tag {};
@@ -2508,25 +2614,26 @@ struct ConstOpOverflows {
 
     template<typename A1 = A>
     [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
-        Expr ea, eb;
-        if constexpr (std::is_same_v<A, IntLiteral>) {
-            eb = b.make(state, {});
-            ea = a.make(state, eb.type());
-        } else {
-            ea = a.make(state, {});
-            eb = b.make(state, ea.type());
-        }
         ty = UInt(64, 1);
         val.u.u64 = 0;
-        if (ea.type().is_int() && ea.type().bits() >= 32) {
-            if (auto ca = as_const_int(ea)) {
-                if (auto cb = as_const_int(eb)) {
-                    bool ov = false;
-                    Type t = ea.type();
-                    (void)constant_fold_bin_op<Op>(t, *ca, *cb, ov);
-                    val.u.u64 = ov ? 1 : 0;
-                }
+        int64_t ca = 0, cb = 0;
+        Type ta, tb;
+        bool inner_ov = false;
+        if (try_get_const_int(a, state, ca, ta, inner_ov) &&
+            try_get_const_int(b, state, cb, tb, inner_ov)) {
+            Type t;
+            if constexpr (std::is_same_v<A, IntLiteral>) {
+                t = tb;
+            } else {
+                t = ta;
             }
+            if (t.is_int() && t.bits() >= 32) {
+                bool ov = false;
+                (void)constant_fold_bin_op<Op>(t, ca, cb, ov);
+                val.u.u64 = ov ? 1 : 0;
+            }
+        } else if (inner_ov) {
+            val.u.u64 = 1;
         }
         return false;
     }
@@ -2612,12 +2719,27 @@ struct IsConst {
 
     template<typename A1 = A>
     [[nodiscard]] HALIDE_ALWAYS_INLINE bool make_folded_const(halide_scalar_value_t &val, Type &ty, MatcherState &state) const noexcept {
-        Expr e = a.make(state, {});
         ty = UInt(64, 1);
-        if (check_v) {
-            val.u.u64 = ::Halide::Internal::is_const(e, v) ? 1 : 0;
+        if constexpr (is_wild<A>::value || std::is_same_v<A, SpecificExpr>) {
+            const BaseExprNode *n = nullptr;
+            if constexpr (is_wild<A>::value) {
+                n = a.bound_node(state);
+            } else {
+                (void)state;
+                n = &a.expr;
+            }
+            if (check_v) {
+                val.u.u64 = is_const_node(n, v) ? 1 : 0;
+            } else {
+                val.u.u64 = is_const_node(n) ? 1 : 0;
+            }
         } else {
-            val.u.u64 = ::Halide::Internal::is_const(e) ? 1 : 0;
+            Expr e = a.make(state, {});
+            if (check_v) {
+                val.u.u64 = ::Halide::Internal::is_const(e, v) ? 1 : 0;
+            } else {
+                val.u.u64 = ::Halide::Internal::is_const(e) ? 1 : 0;
+            }
         }
         return false;
     }
