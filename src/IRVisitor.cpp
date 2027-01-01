@@ -291,8 +291,9 @@ void IRVisitor::visit(const HoistedStorage *op) {
 }
 
 void IRGraphVisitor::include(const Expr &e) {
-    if (e.is_sole_reference()) {
-        // We can't have visited it before, and won't visit it again.
+    if (e.is_sole_reference() || (e.defined() && e.get()->node_type <= IRNodeType::FloatImm)) {
+        // We can't have visited it before, and won't visit it again (or it is
+        // a leaf constant with no children).
         e.accept(this);
     } else {
         auto r = visited.insert(e.get());
