@@ -618,6 +618,7 @@ tests(
     run_with_large_stack_throws.cpp
     runtime_prefixes.cpp
     rvar_fuse_reorder.cpp
+    scope.cpp
     shared_self_references.cpp
     shift_inwards_and_blend_race.cpp
     shifted_image.cpp
