@@ -463,7 +463,8 @@ int find_mpy_ops(const Expr &op, Type result_ty, Type a_ty, Type b_ty, int max_m
                     find_mpy_ops(add->args[1], result_ty, a_ty, b_ty, max_mpy_count, mpys, rest));
         }
     } else if (const Cast *cast = op.as<Cast>()) {
-        bool cast_is_lossless = cast->type.can_represent(constant_integer_bounds(cast->value));
+        bool cast_is_lossless = !cast->value.type().is_float() &&
+                                cast->type.can_represent(constant_integer_bounds(cast->value));
         if (cast_is_lossless) {
             return find_mpy_ops(cast->value, result_ty, a_ty, b_ty, max_mpy_count, mpys, rest);
         }
