@@ -134,6 +134,12 @@ void BlockStorage::initialize(void *user_context, const Config &cfg, const Syste
 
 BlockStorage &BlockStorage::operator=(const BlockStorage &other) {
     if (&other != this) {
+        if (config.entry_size != other.config.entry_size) {
+            // The existing allocation is sized in bytes from the current entry
+            // size, and allocate() only reallocates when the entry count changes,
+            // so release it before adopting a different entry size.
+            destroy(nullptr);
+        }
         config = other.config;
         resize(nullptr, other.count);
         if (count != 0 && other.ptr != nullptr) {

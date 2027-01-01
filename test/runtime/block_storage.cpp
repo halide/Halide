@@ -119,6 +119,37 @@ int main(int argc, char **argv) {
         HALIDE_CHECK(user_context, bs1 == bs2);
     }
 
+    // test assignment from storage with a larger entry size
+    {
+        BlockStorage::Config int_config = BlockStorage::default_config();
+        int_config.entry_size = sizeof(int);
+
+        BlockStorage::Config struct_config = BlockStorage::default_config();
+        struct_config.entry_size = sizeof(TestStruct);
+
+        const size_t entry_count = BlockStorage::default_capacity;
+        TestStruct values[BlockStorage::default_capacity];
+        for (size_t i = 0; i < entry_count; ++i) {
+            values[i] = TestStruct{(int8_t)i, (uint16_t)(i * 2), (float)i};
+        }
+
+        BlockStorage bs1(user_context, struct_config);
+        bs1.fill(user_context, values, entry_count);
+
+        // bs2 holds an allocation sized for int-sized entries, so taking bs1's
+        // entry size has to grow it before the entries are copied in.
+        BlockStorage bs2(user_context, int_config);
+        bs2 = bs1;
+
+        HALIDE_CHECK(user_context, bs2.size() == entry_count);
+        for (size_t i = 0; i < entry_count; ++i) {
+            const TestStruct e = read_as<TestStruct>(bs2, i);
+            HALIDE_CHECK(user_context, e.i8 == values[i].i8);
+            HALIDE_CHECK(user_context, e.ui16 == values[i].ui16);
+            HALIDE_CHECK(user_context, e.f32 == values[i].f32);
+        }
+    }
+
     // test struct storage
     {
         BlockStorage::Config config = BlockStorage::default_config();
