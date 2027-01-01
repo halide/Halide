@@ -4466,21 +4466,80 @@ void CodeGen_LLVM::visit(const Call *op) {
     } else if (op->is_intrinsic(Call::mux)) {
         value = codegen(lower_mux(op));
     } else if (op->is_intrinsic(Call::dynamic_shuffle)) {
-        // Targets with table-lookup instructions handle this
-        // themselves. This fallback is correct for any table and index
-        // type, but slow: it does one variable extractelement per lane.
+        // Targets with table-lookup instructions handle this themselves.
+        // Lower the generic fallback through memory (a private constant array
+        // global for constant tables, or an entry-block stack array otherwise)
+        // rather than emitting variable-index extractelement, which hits LLVM
+        // SelectionDAG legalization assertions on narrow vector types (e.g.,
+        // <4 x i8> on AArch64 without NEON or with SME2).
         internal_assert(op->args.size() == 4);
         Value *table = codegen(op->args[0]);
         Value *index = codegen(op->args[1]);
-        if (op->type.is_scalar()) {
-            value = builder->CreateExtractElement(table, index);
-        } else {
-            value = PoisonValue::get(llvm_type_of(op->type));
-            for (int i = 0; i < op->type.lanes(); i++) {
-                Value *idx = builder->CreateExtractElement(index, (uint64_t)i);
-                Value *elem = builder->CreateExtractElement(table, idx);
-                value = builder->CreateInsertElement(value, elem, (uint64_t)i);
+        if (auto *vec_ty = dyn_cast<VectorType>(table->getType())) {
+            llvm::Type *elem_ty = vec_ty->getElementType();
+            const bool bool_elems = elem_ty->isIntegerTy(1);
+            llvm::Type *store_elem_ty = bool_elems ? i8_t : elem_ty;
+            llvm::Type *store_ty = VectorType::get(store_elem_ty, vec_ty->getElementCount());
+            Value *store_val = bool_elems ? builder->CreateZExt(table, store_ty) : table;
+            const llvm::Align elem_align = module->getDataLayout().getABITypeAlign(store_elem_ty);
+
+            Value *table_ptr = nullptr;
+            if (auto *c = dyn_cast<Constant>(store_val);
+                c && !isa<ScalableVectorType>(store_ty)) {
+                const int n = op->args[0].type().lanes();
+                vector<Constant *> elems;
+                elems.reserve(n);
+                bool all_const = true;
+                for (int i = 0; i < n; i++) {
+                    Constant *e = c->getAggregateElement((unsigned)i);
+                    if (!e) {
+                        all_const = false;
+                        break;
+                    }
+                    elems.push_back(e);
+                }
+                if (all_const) {
+                    llvm::ArrayType *arr_ty = ArrayType::get(store_elem_ty, n);
+                    auto *gv = new GlobalVariable(
+                        *module, arr_ty, /*isConstant=*/true,
+                        GlobalValue::PrivateLinkage, ConstantArray::get(arr_ty, elems),
+                        "dynamic_shuffle_table");
+                    gv->setUnnamedAddr(GlobalValue::UnnamedAddr::Global);
+                    gv->setAlignment(elem_align);
+                    table_ptr = gv;
+                }
             }
+            if (!table_ptr) {
+                if (isa<ScalableVectorType>(store_ty)) {
+                    table_ptr = create_alloca_at_entry(store_ty, 1, /*zero_initialize=*/false, "dynamic_shuffle_table");
+                } else {
+                    table_ptr = create_alloca_at_entry(store_elem_ty, op->args[0].type().lanes(), /*zero_initialize=*/false, "dynamic_shuffle_table");
+                }
+                builder->CreateStore(store_val, table_ptr)->setAlignment(elem_align);
+            }
+
+            llvm::Type *idx_ty = module->getDataLayout().getIndexType(table_ptr->getType());
+            const bool is_signed = op->args[1].type().is_int();
+            auto load_elem = [&](Value *lane_idx) -> Value * {
+                Value *gep_idx = builder->CreateIntCast(lane_idx, idx_ty, is_signed);
+                Value *ptr = CreateInBoundsGEP(builder.get(), store_elem_ty, table_ptr, {gep_idx});
+                LoadInst *ld = builder->CreateLoad(store_elem_ty, ptr);
+                ld->setAlignment(elem_align);
+                return bool_elems ? builder->CreateTrunc(ld, i1_t) : static_cast<Value *>(ld);
+            };
+
+            if (op->type.is_scalar()) {
+                value = load_elem(index);
+            } else {
+                value = PoisonValue::get(llvm_type_of(op->type));
+                for (int i = 0; i < op->type.lanes(); i++) {
+                    Value *idx = builder->CreateExtractElement(index, (uint64_t)i);
+                    value = builder->CreateInsertElement(value, load_elem(idx), (uint64_t)i);
+                }
+            }
+        } else {
+            // Degenerate 1-element scalar table.
+            value = op->type.is_scalar() ? table : create_broadcast(table, op->type.lanes());
         }
     } else if (op->is_intrinsic(Call::extract_bits)) {
         value = codegen(lower_extract_bits(op));
