@@ -424,6 +424,7 @@ void compile_module_impl(
 
     llvm::for_each(*m, set_function_attributes_from_halide_target_options);
     apply_arm64e_pointer_authentication(*m, target);
+    workaround_aarch64_sve_bitcast_i1_extract(*m, target);
 
     llvm::TargetOptions options;
     get_target_options(*m, options);

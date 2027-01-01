@@ -339,6 +339,11 @@ float float16_to_float(const uint16_t &value) {
 uint16_t float_to_bfloat16(float f) {
     uint32_t ret;
     memcpy(&ret, &f, sizeof(float));
+    if ((ret & 0x7fffffff) > 0x7f800000) {
+        // Quiet NaNs rather than adding a rounding bias, which can overflow
+        // high-payload NaNs (e.g. 0x7fffxxxx) into -0.0 or truncate low payloads to inf.
+        return (ret >> 16) | 0x0040;
+    }
     // Round towards even
     ret += 0x7fff + ((ret >> 16) & 1);
     return ret >> 16;
@@ -353,6 +358,9 @@ uint16_t float_to_bfloat16(double f) {
     const double err = std::abs(f) - (double)std::abs(f32);
     uint32_t ret;
     memcpy(&ret, &f32, sizeof(float));
+    if ((ret & 0x7fffffff) > 0x7f800000) {
+        return (ret >> 16) | 0x0040;
+    }
     ret += 0x7fff + (((err >= 0) & ((ret >> 16) & 1)) | (err > 0));
     return ret >> 16;
 }

@@ -111,6 +111,38 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    {
+        // Regression: vectorizing a Func whose body contains
+        // `select(false < uint1_expr, expr_using_x, fallback)` used to
+        // mis-solve `false < uint1_expr` as always true in SolveForInterval
+        // (rewriting to `false <= (uint1_expr - true)`, which wrapped) and
+        // drop `fallback`.
+        using namespace Halide::Internal;
+        Param<int> a0("a0"), a1("a1");
+        Var vx("x");
+        Expr b_false = UIntImm::make(UInt(1), 0);
+        Expr b_true = UIntImm::make(UInt(1), 1);
+        Expr u1_x = Cast::make(UInt(1), Expr(vx));
+        Expr u1_a1 = Cast::make(UInt(1), Expr(a1));
+        Expr cond = LT::make(b_false, Select::make(EQ::make(Min::make(u1_x, b_true), b_false), u1_a1, u1_a1));
+        Expr body = Select::make(cond, Or::make(u1_x, b_true), Cast::make(UInt(1), Expr(a0)));
+
+        Func fn("partition_bool_lt");
+        fn(vx) = body;
+        fn.vectorize(vx, 4);
+
+        a0.set(0);
+        a1.set(0);  // u1_a1 == false -> cond is false -> must take fallback (0)
+        Buffer<bool> out(4);
+        fn.realize(out);
+        for (int i = 0; i < 4; i++) {
+            if (out(i) != false) {
+                printf("PartitionLoops miscompiled bool LT select at lane %d: expected false, got true\n", i);
+                return 1;
+            }
+        }
+    }
+
     printf("Success!\n");
     return 0;
 }

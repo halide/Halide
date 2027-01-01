@@ -1,4 +1,5 @@
 #include "Halide.h"
+#include "halide_test_dirs.h"
 
 using namespace Halide;
 using namespace Halide::ConciseCasts;
@@ -473,6 +474,43 @@ int main(int argc, char **argv) {
                       u32(u16x) * Broadcast::make(u32(s), 4));
         check_lowered(widen_right_add(u16x, Broadcast::make(v, 2)),
                       u16x + Broadcast::make(u16(v), 2));
+    }
+
+    // Widening cast of absd on SVE2 used to crash CodeGen_ARM::visit(Cast)
+    // because widening_absd is SveUnavailable and call_overloaded_intrin()
+    // returned nullptr without a null check before returning.
+    {
+        Target sve2_target("arm-64-linux-arm_dot_prod-arm_fp16-sve2-vector_bits_128-no_asserts-no_bounds_query-no_runtime");
+        if (sve2_target.supported()) {
+            Func f_u64("sve2_widening_absd_u64");
+            f_u64(x) = u64(absd(u32(x) & u32(11), u32(0)));
+            f_u64.vectorize(x, 8);
+            std::string ll_path = Internal::get_test_tmp_dir() + "sve2_widening_absd_u64.ll";
+            Internal::ensure_no_file_exists(ll_path);
+            f_u64.compile_to_llvm_assembly(ll_path, {}, "sve2_widening_absd_u64", sve2_target);
+            Internal::assert_file_exists(ll_path);
+
+            Func f_u16("sve2_widening_absd_u16");
+            f_u16(x) = u16(absd(u8(x), u8(3)));
+            f_u16.vectorize(x, 16);
+            std::string ll_path_u16 = Internal::get_test_tmp_dir() + "sve2_widening_absd_u16.ll";
+            Internal::ensure_no_file_exists(ll_path_u16);
+            f_u16.compile_to_llvm_assembly(ll_path_u16, {}, "sve2_widening_absd_u16", sve2_target);
+            Internal::assert_file_exists(ll_path_u16);
+        }
+
+        Func f_jit("jit_widening_absd_u64");
+        f_jit(x) = u64(absd(u32(x) & u32(11), u32(0)));
+        f_jit.vectorize(x, 8);
+        Buffer<uint64_t> out = f_jit.realize({8});
+        for (int i = 0; i < 8; i++) {
+            uint64_t expected = static_cast<uint64_t>(i & 11);
+            if (out(i) != expected) {
+                std::cerr << "jit_widening_absd_u64 mismatch at " << i
+                          << ": got " << out(i) << ", expected " << expected << "\n";
+                return 1;
+            }
+        }
     }
 
     printf("Success!\n");

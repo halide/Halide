@@ -1429,7 +1429,9 @@ void CodeGen_ARM::visit(const Cast *op) {
             t.bits() == op->value.type().bits() * 2) {
             if (const Call *absd = Call::as_intrinsic(op->value, {Call::absd})) {
                 value = call_overloaded_intrin(t, "widening_absd", absd->args);
-                return;
+                if (value) {
+                    return;
+                }
             }
         }
     }
@@ -1557,7 +1559,9 @@ void CodeGen_ARM::visit(const Sub *op) {
         for (const auto &i : negations) {
             if (expr_match(i.pattern, op, matches)) {
                 value = call_overloaded_intrin(op->type, i.intrin, matches);
-                return;
+                if (value) {
+                    return;
+                }
             }
         }
     }

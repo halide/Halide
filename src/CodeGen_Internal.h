@@ -122,6 +122,14 @@ void set_function_attributes_from_halide_target_options(llvm::Function &);
  * "ptrauth" operand bundles to indirect calls when targeting Apple arm64e. */
 void apply_arm64e_pointer_authentication(llvm::Module &module, const Target &target);
 
+/** Work around an upstream LLVM AArch64 SVE/SVE2 SelectionDAG bug
+ * (https://github.com/llvm/llvm-project/issues/257039) where InstCombine
+ * folds trunc(extractelement(<vscale x N x iM>, idx)) to i1 into
+ * extractelement(bitcast(<vscale x N x iM> to <vscale x K x i1>), idx*M),
+ * which silently miscompiles for i8/i16 and ICEs for i32/i64.
+ * Undoes that InstCombine fold post-optimization before instruction selection. */
+void workaround_aarch64_sve_bitcast_i1_extract(llvm::Module &module, const Target &target);
+
 /** Save a copy of the llvm IR currently represented by the module as
  * data in the __LLVM,__bitcode section. Emulates clang's
  * -fembed-bitcode flag and is useful to satisfy Apple's bitcode
