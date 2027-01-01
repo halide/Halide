@@ -375,6 +375,7 @@ tests(
     constant_blob_placement.cpp
     convolution_multiple_kernels.cpp
     cuda_8_bit_dot_product.cpp
+    cuda_f16_product.cpp
     custom_jit_context.cpp
     d3d12compute_sm6x.cpp
     d3d12compute_strict_float.cpp
