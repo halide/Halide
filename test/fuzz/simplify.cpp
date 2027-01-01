@@ -1,6 +1,7 @@
 #include "Halide.h"
 #include <functional>
 
+#include "ExprInterpreter.h"
 #include "IRGraphCXXPrinter.h"
 #include "fuzz_helpers.h"
 #include "random_expr_generator.h"
@@ -86,43 +87,6 @@ bool test_idempotency(const Expr &a, const Expr &b) {
     return true;
 }
 
-bool test_simplification(Expr a, Expr b, const map<string, Expr> &vars) {
-    Expr a_v = substitute(vars, a);
-    if (SimplifyResult res = safe_simplify(a_v); res.ok()) {
-        a_v = res;
-    } else {
-        return false;
-    }
-
-    Expr b_v = substitute(vars, b);
-    if (SimplifyResult res = safe_simplify(b_v); res.ok()) {
-        b_v = res;
-    } else {
-        return false;
-    }
-
-    // If the simplifier didn't produce constants, there must be
-    // undefined behavior in this expression. Ignore it.
-    if (!Internal::is_const(a_v) || !Internal::is_const(b_v)) {
-        return true;
-    }
-    if (!equal(a_v, b_v)) {
-        std::cerr << "Simplified Expr is not equal() to Original Expr!\n";
-
-        for (const auto &[var, val] : vars) {
-            std::cerr << "Var " << var << " = " << val << "\n";
-        }
-
-        std::cerr << "Original Expr is: " << a << "\n";
-        std::cerr << "Simplified Expr is: " << b << "\n";
-        std::cerr << "   " << a << " -> " << a_v << "\n";
-        std::cerr << "   " << b << " -> " << b_v << "\n";
-        return false;
-    }
-
-    return true;
-}
-
 bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
     Expr simplified;
     if (SimplifyResult res = safe_simplify(test); res.ok()) {
@@ -135,20 +99,56 @@ bool test_expression(RandomExpressionGenerator &reg, Expr test, int samples) {
         return false;
     }
 
-    map<string, Expr> vars;
-    for (const auto &fuzz_var : reg.fuzz_vars) {
-        vars[fuzz_var.name()] = Expr();
-    }
-
-    for (int i = 0; i < samples; i++) {
-        for (auto &[var, val] : vars) {
-            val = cast(Int(32), reg.fuzz.ConsumeIntegralInRange<int>(-128, 127));
+    // Evaluate both original and simplified expressions with the independent
+    // ExprInterpreter over random concrete substitutions.
+    for (int i = 0; i < samples; ++i) {
+        ExprInterpreter ei;
+        const bool use_small = (i + 1 < samples);
+        for (const auto &fuzz_var : reg.fuzz_vars) {
+            ExprInterpreter::EvalValue val(Int(32));
+            val.lanes[0] = static_cast<int64_t>(
+                use_small ?
+                    reg.fuzz.ConsumeIntegralInRange<int32_t>(-128, 127) :
+                    reg.fuzz.ConsumeIntegral<int32_t>());
+            ei.var_env[fuzz_var.name()] = std::move(val);
         }
+        ExprInterpreter::EvalValue eval_test = ei.eval(test);
+        ExprInterpreter::EvalValue eval_simplified = ei.eval(simplified);
+        if (eval_test.did_overflow || eval_simplified.did_overflow) {
+            // The expression interpreter detected overflow on types that are
+            // defined by halide to be not-overflowable. So the simplifier will
+            // have done transformations which don't hold when the numbers do overflow.
+            continue;  // Try different numbers instead!
+        }
+        bool good = true;
+        if (eval_test.type != eval_simplified.type) {
+            good = false;
+        } else {
+            if (eval_test.type.is_float()) {
+                if (!eval_test.is_close(eval_simplified, 1e-5)) {
+                    good = false;
+                }
+            } else {
+                if (eval_test != eval_simplified) {
+                    good = false;
+                }
+            }
+        }
+        if (!good) {
+            std::cerr << "ExprInterpreter of the following Exprs did not match:\n\n";
+            std::cerr << "Original: " << test << "\n";
+            std::cerr << "Value: " << eval_test << "\n\n";
+            std::cerr << "Simplified: " << simplified << "\n";
+            std::cerr << "Value: " << eval_simplified << "\n\n";
+            std::cerr << "With the following variables values:\n";
+            for (const auto &var : ei.var_env) {
+                std::cerr << "\t" << var.first << " = " << var.second << "\n";
+            }
 
-        if (!test_simplification(test, simplified, vars)) {
             return false;
         }
     }
+
     return true;
 }
 
@@ -186,6 +186,7 @@ FUZZ_TEST(simplify, FuzzingContext &fuzz) {
 
     int width = fuzz.PickValueInArray({1, 2, 3, 4, 6, 8});
     Expr test = reg.random_expr(reg.random_type(width), depth);
+    debug(1) << "Testing " << test << "\n";
 
     if (!test_expression(reg, test, samples)) {
         // Failure. Find the minimal subexpression that failed.
