@@ -18,8 +18,8 @@ IRMatcher::WildConst<1> c1;
 Expr make_max_helper(const Expr &a, const Expr &b) {
     auto rewrite = IRMatcher::rewriter(IRMatcher::max(a, b), a.type());
 
-    Expr pos_inf = Interval::pos_inf();
-    Expr neg_inf = Interval::neg_inf();
+    const Expr &pos_inf = Interval::pos_inf_ref();
+    const Expr &neg_inf = Interval::neg_inf_ref();
     if (rewrite(max(x, x), x) ||
         rewrite(max(x, pos_inf), pos_inf) ||
         rewrite(max(pos_inf, x), pos_inf) ||
@@ -43,8 +43,8 @@ Expr make_max_helper(const Expr &a, const Expr &b) {
 Expr make_min_helper(const Expr &a, const Expr &b) {
     auto rewrite = IRMatcher::rewriter(IRMatcher::min(a, b), a.type());
 
-    Expr pos_inf = Interval::pos_inf();
-    Expr neg_inf = Interval::neg_inf();
+    const Expr &pos_inf = Interval::pos_inf_ref();
+    const Expr &neg_inf = Interval::neg_inf_ref();
     if (rewrite(min(x, x), x) ||
         rewrite(min(x, pos_inf), x) ||
         rewrite(min(pos_inf, x), x) ||
@@ -67,52 +67,12 @@ Expr make_min_helper(const Expr &a, const Expr &b) {
 
 }  // namespace
 
-Interval Interval::everything() {
-    return Interval(neg_inf(), pos_inf());
-}
-
-Interval Interval::nothing() {
-    return Interval(pos_inf(), neg_inf());
-}
-
-Interval Interval::single_point(const Expr &e) {
-    return Interval(e, e);
-}
-
-bool Interval::is_empty() const {
-    return min.same_as(pos_inf()) || max.same_as(neg_inf());
-}
-
-bool Interval::is_everything() const {
-    return min.same_as(neg_inf()) && max.same_as(pos_inf());
-}
-
 bool Interval::is_single_point() const {
     return is_bounded() && equal(min, max);
 }
 
 bool Interval::is_single_point(const Expr &e) const {
     return is_bounded() && equal(min, e) && equal(max, e);
-}
-
-bool Interval::has_upper_bound() const {
-    return !max.same_as(pos_inf()) && !is_empty();
-}
-
-bool Interval::has_lower_bound() const {
-    return !min.same_as(neg_inf()) && !is_empty();
-}
-
-bool Interval::is_bounded() const {
-    return has_upper_bound() && has_lower_bound();
-}
-
-bool Interval::same_as(const Interval &other) const {
-    return min.same_as(other.min) && max.same_as(other.max);
-}
-
-bool Interval::operator==(const Interval &other) const {
-    return (min.same_as(other.min)) && (max.same_as(other.max));
 }
 
 // This is called repeatedly by bounds inference and the solver to
@@ -156,6 +116,12 @@ Expr Interval::pos_inf_noinline() {
     return Interval::pos_inf_expr;
 }
 Expr Interval::neg_inf_noinline() {
+    return Interval::neg_inf_expr;
+}
+const Expr &Interval::pos_inf_noinline_ref() {
+    return Interval::pos_inf_expr;
+}
+const Expr &Interval::neg_inf_noinline_ref() {
     return Interval::neg_inf_expr;
 }
 
