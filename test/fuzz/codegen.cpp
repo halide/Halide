@@ -228,6 +228,17 @@ bool test_codegen(std::vector<Param<int>> &params,
         return false;
     }
 
+    Expr simplified_raw;
+    if (!float_mode) {
+        Scope<Interval> bounds;
+        bounds.push(x_param_name, Interval(0, width - 1));
+        try {
+            simplified_raw = simplify(raw_expr, bounds);
+        } catch (const Error &) {
+            simplified_raw = raw_expr;
+        }
+    }
+
     Buffer<> out(elem_t, width);
     for (const auto &vals : trials) {
         for (size_t p = 0; p + 1 < params.size(); p++) {
@@ -270,6 +281,18 @@ bool test_codegen(std::vector<Param<int>> &params,
             }
             if (expected.did_overflow || ei.saw_float_minmax_nan) {
                 continue;
+            }
+            // Lowering simplifies integer expressions under Halide's no-overflow
+            // assumptions, which can legitimately introduce intermediate signed
+            // overflow on large inputs (e.g. (a - y) + c < y => a + c < y * 2).
+            if (!float_mode && simplified_raw.defined()) {
+                try {
+                    if (ei.eval(simplified_raw).did_overflow) {
+                        continue;
+                    }
+                } catch (const Error &) {
+                    continue;
+                }
             }
 
             ExprInterpreter::Scalar actual = read_buffer_lane(out, elem_t, lane);
