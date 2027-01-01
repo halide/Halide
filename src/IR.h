@@ -1029,6 +1029,10 @@ struct Call : public ExprNode<Call> {
     // call node refer to?
     int value_index;
 
+    // Cached IntrinsicOp tag for known intrinsics (IntrinsicOpCount otherwise).
+    // Fills the 4-byte alignment padding after value_index at zero size cost.
+    IntrinsicOp intrinsic_op = IntrinsicOpCount;
+
     // If it's a call to an image, this call nodes hold a
     // pointer to that image's buffer
     Buffer<> image;
@@ -1100,38 +1104,42 @@ struct Call : public ExprNode<Call> {
                 call_type == PureIntrinsic);
     }
 
-    bool is_intrinsic(IntrinsicOp op) const {
-        return is_intrinsic() && this->name == get_intrinsic_name(op);
+    HALIDE_ALWAYS_INLINE bool is_intrinsic(IntrinsicOp op) const {
+        return intrinsic_op == op;
     }
 
-    bool is_intrinsic(std::initializer_list<IntrinsicOp> intrinsics) const {
+    HALIDE_ALWAYS_INLINE bool is_intrinsic(std::initializer_list<IntrinsicOp> intrinsics) const {
+        if (intrinsic_op == IntrinsicOpCount) {
+            return false;
+        }
         for (IntrinsicOp i : intrinsics) {
-            if (is_intrinsic(i)) {
+            if (intrinsic_op == i) {
                 return true;
             }
         }
         return false;
     }
 
-    bool is_tag() const {
-        return is_intrinsic({Call::likely, Call::likely_if_innermost});
+    HALIDE_ALWAYS_INLINE bool is_tag() const {
+        return intrinsic_op == Call::likely || intrinsic_op == Call::likely_if_innermost;
     }
 
     /** Returns a pointer to a call node if the expression is a call to
      * one of the requested intrinsics. */
     static const Call *as_intrinsic(const Expr &e, std::initializer_list<IntrinsicOp> intrinsics) {
         if (const Call *c = e.as<Call>()) {
-            for (IntrinsicOp i : intrinsics) {
-                if (c->is_intrinsic(i)) {
-                    return c;
-                }
+            if (c->is_intrinsic(intrinsics)) {
+                return c;
             }
         }
         return nullptr;
     }
 
     static const Call *as_tag(const Expr &e) {
-        return as_intrinsic(e, {Call::likely, Call::likely_if_innermost});
+        if (const Call *c = e.as<Call>(); c && c->is_tag()) {
+            return c;
+        }
+        return nullptr;
     }
 
     bool is_extern() const {
@@ -1140,19 +1148,19 @@ struct Call : public ExprNode<Call> {
                 call_type == PureExtern);
     }
 
-    bool is_strict_float_intrinsic() const {
-        return is_intrinsic(
-            {Call::strict_add,
-             Call::strict_cast,
-             Call::strict_div,
-             Call::strict_eq,
-             Call::strict_fma,
-             Call::strict_lt,
-             Call::strict_le,
-             Call::strict_max,
-             Call::strict_min,
-             Call::strict_mul,
-             Call::strict_sub});
+    HALIDE_ALWAYS_INLINE bool is_strict_float_intrinsic() const {
+        static_assert(Call::strict_cast == Call::strict_add + 1 &&
+                          Call::strict_div == Call::strict_add + 2 &&
+                          Call::strict_eq == Call::strict_add + 3 &&
+                          Call::strict_fma == Call::strict_add + 4 &&
+                          Call::strict_le == Call::strict_add + 5 &&
+                          Call::strict_lt == Call::strict_add + 6 &&
+                          Call::strict_max == Call::strict_add + 7 &&
+                          Call::strict_min == Call::strict_add + 8 &&
+                          Call::strict_mul == Call::strict_add + 9 &&
+                          Call::strict_sub == Call::strict_add + 10,
+                      "strict_* IntrinsicOp values must remain contiguous");
+        return intrinsic_op >= Call::strict_add && intrinsic_op <= Call::strict_sub;
     }
 
     static const IRNodeType _node_type = IRNodeType::Call;
