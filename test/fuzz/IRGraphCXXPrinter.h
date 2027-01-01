@@ -28,6 +28,12 @@ public:
         }
     }
 
+    void print(const Stmt &s) {
+        if (s.defined()) {
+            s.accept(this);
+        }
+    }
+
 private:
     template<typename T, typename... Args>
     void emit_node(const char *node_type_str, const T *op, Args &&...args);
@@ -72,6 +78,24 @@ protected:
     void visit(const Variable *) override;
     void visit(const Shuffle *) override;
     void visit(const VectorReduce *) override;
+
+    void visit(const LetStmt *) override;
+    void visit(const AssertStmt *) override;
+    void visit(const ProducerConsumer *) override;
+    void visit(const For *) override;
+    void visit(const Acquire *) override;
+    void visit(const Store *) override;
+    void visit(const Provide *) override;
+    void visit(const Allocate *) override;
+    void visit(const Free *) override;
+    void visit(const Realize *) override;
+    void visit(const Block *) override;
+    void visit(const Fork *) override;
+    void visit(const IfThenElse *) override;
+    void visit(const Evaluate *) override;
+    void visit(const Prefetch *) override;
+    void visit(const Atomic *) override;
+    void visit(const HoistedStorage *) override;
 
 public:
     static void test();

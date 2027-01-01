@@ -42,6 +42,7 @@ tests(
         bounds.cpp
         cse.cpp
         simplify.cpp
+        simplify_stmt.cpp
         solve.cpp
     ARGS ${FUZZ_ARGS}
     USE_EXIT_CODE_ONLY

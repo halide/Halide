@@ -63,7 +63,6 @@ std::string IRGraphCXXPrinter::to_cpp_arg<std::string>(const std::string &s) {
     case x:            \
         return #x;
 
-// Not used, but leaving in place in case we ever want to expand this to Stmts.
 template<>
 std::string IRGraphCXXPrinter::to_cpp_arg<ForType>(const ForType &f) {
     switch (f) {
@@ -75,6 +74,62 @@ std::string IRGraphCXXPrinter::to_cpp_arg<ForType>(const ForType &f) {
         ENUM_TO_STR(ForType::GPUBlock);
         ENUM_TO_STR(ForType::GPUThread);
         ENUM_TO_STR(ForType::GPULane);
+    }
+    return "";
+}
+
+template<>
+std::string IRGraphCXXPrinter::to_cpp_arg<Partition>(const Partition &p) {
+    switch (p) {
+        ENUM_TO_STR(Partition::Auto);
+        ENUM_TO_STR(Partition::Never);
+        ENUM_TO_STR(Partition::Always);
+    }
+    return "";
+}
+
+template<>
+std::string IRGraphCXXPrinter::to_cpp_arg<DeviceAPI>(const DeviceAPI &d) {
+    switch (d) {
+        ENUM_TO_STR(DeviceAPI::None);
+        ENUM_TO_STR(DeviceAPI::Host);
+        ENUM_TO_STR(DeviceAPI::Default_GPU);
+        ENUM_TO_STR(DeviceAPI::CUDA);
+        ENUM_TO_STR(DeviceAPI::OpenCL);
+        ENUM_TO_STR(DeviceAPI::Metal);
+        ENUM_TO_STR(DeviceAPI::Hexagon);
+        ENUM_TO_STR(DeviceAPI::HexagonDma);
+        ENUM_TO_STR(DeviceAPI::D3D12Compute);
+        ENUM_TO_STR(DeviceAPI::Vulkan);
+        ENUM_TO_STR(DeviceAPI::WebGPU);
+        ENUM_TO_STR(DeviceAPI::SMEStreaming);
+    }
+    return "";
+}
+
+template<>
+std::string IRGraphCXXPrinter::to_cpp_arg<MemoryType>(const MemoryType &m) {
+    switch (m) {
+        ENUM_TO_STR(MemoryType::Auto);
+        ENUM_TO_STR(MemoryType::Heap);
+        ENUM_TO_STR(MemoryType::Stack);
+        ENUM_TO_STR(MemoryType::Register);
+        ENUM_TO_STR(MemoryType::GPUShared);
+        ENUM_TO_STR(MemoryType::GPUTexture);
+        ENUM_TO_STR(MemoryType::LockedCache);
+        ENUM_TO_STR(MemoryType::VTCM);
+        ENUM_TO_STR(MemoryType::Tile);
+        ENUM_TO_STR(MemoryType::GPUSharedAsync);
+    }
+    return "";
+}
+
+template<>
+std::string IRGraphCXXPrinter::to_cpp_arg<PrefetchBoundStrategy>(const PrefetchBoundStrategy &s) {
+    switch (s) {
+        ENUM_TO_STR(PrefetchBoundStrategy::Clamp);
+        ENUM_TO_STR(PrefetchBoundStrategy::GuardWithIf);
+        ENUM_TO_STR(PrefetchBoundStrategy::NonFaulting);
     }
     return "";
 }
@@ -113,6 +168,13 @@ std::string IRGraphCXXPrinter::to_cpp_arg<Halide::Parameter>(const Halide::Param
         return "Parameter()";
     }
     return "/* Parameter */ " + to_cpp_arg(p.name());
+}
+
+template<>
+std::string IRGraphCXXPrinter::to_cpp_arg<PrefetchDirective>(const PrefetchDirective &p) {
+    return "PrefetchDirective{" + to_cpp_arg(p.name) + ", " + to_cpp_arg(p.at) + ", " +
+           to_cpp_arg(p.from) + ", " + to_cpp_arg(p.offset) + ", " +
+           to_cpp_arg(p.strategy) + ", " + to_cpp_arg(p.param) + "}";
 }
 
 template<>
@@ -239,8 +301,8 @@ void IRGraphCXXPrinter::visit(const Call *op) {
         // the expected `const Function &func` signature.
         emit_node<Call>("Call", op, Internal::Function(op->func), op->args, op->value_index,
                         op->func.follow_global_wrappers);
-    } else if (op->is_intrinsic()) {
-
+    } else if (op->is_intrinsic() ||
+               (!op->func.defined() && !op->image.defined() && !op->param.defined())) {
         emit_node<Call>("Call", op, op->type, op->name, op->args, op->call_type);
     } else {
         // Variant 2: Fallback to the fully explicit string-name version.
@@ -254,7 +316,6 @@ void IRGraphCXXPrinter::visit(const Call *op) {
 VISIT_NODE(Let, op->name, op->value, op->body)
 VISIT_NODE(VectorReduce, op->op, op->value, op->type.lanes())
 
-#if 0  // Currently no support yet for Stmts, however, the macros below are already correct. We just can't print everything yet.
 // --- 6. Core Statements ---
 VISIT_NODE(LetStmt, op->name, op->value, op->body)
 VISIT_NODE(AssertStmt, op->condition, op->message)
@@ -278,7 +339,6 @@ VISIT_NODE(ProducerConsumer, op->name, op->is_producer, op->body)
 VISIT_NODE(Acquire, op->semaphore, op->count, op->body)
 VISIT_NODE(Fork, op->first, op->rest)
 VISIT_NODE(Atomic, op->producer_name, op->mutex_name, op->body)
-#endif
 
 #undef ENUM_TO_STR
 
