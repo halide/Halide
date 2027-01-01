@@ -164,6 +164,7 @@ target_sources(
     LowerSMEStreamingTasks.h
     LowerStructTypes.h
     LowerWarpShuffles.h
+    MatchMatmul.h
     Memoization.h
     Module.h
     ModulusRemainder.h
@@ -350,6 +351,7 @@ target_sources(
     LowerSMEStreamingTasks.cpp
     LowerStructTypes.cpp
     LowerWarpShuffles.cpp
+    MatchMatmul.cpp
     Memoization.cpp
     Module.cpp
     ModulusRemainder.cpp

@@ -1,5 +1,8 @@
 #include "Deinterleave.h"
 
+#include <algorithm>
+#include <utility>
+
 #include "CSE.h"
 #include "Debug.h"
 #include "FlattenNestedRamps.h"
@@ -153,39 +156,100 @@ std::string split_let_name(const std::string &name, int starting_lane, int lane_
 
 class Deinterleaver : public IRGraphMutator {
 public:
-    Deinterleaver(int starting_lane, int lane_stride, int new_lanes, const Scope<> &lets)
-        : starting_lane(starting_lane),
-          lane_stride(lane_stride),
-          new_lanes(new_lanes),
+    Deinterleaver(std::vector<int> lanes, const Scope<> &lets)
+        : lanes(std::move(lanes)),
+          new_lanes((int)this->lanes.size()),
           external_lets(lets) {
+        init_lane_properties();
+    }
+
+    Deinterleaver(int starting_lane, int lane_stride, int new_lanes, const Scope<> &lets)
+        : new_lanes(new_lanes),
+          external_lets(lets) {
+        lanes.reserve(new_lanes);
+        for (int i = 0; i < new_lanes; i++) {
+            lanes.push_back(starting_lane + i * lane_stride);
+        }
+        init_lane_properties();
     }
 
 private:
-    int starting_lane;
-    int lane_stride;
+    std::vector<int> lanes;
     int new_lanes;
+    bool is_regular_slice = false;
+    int starting_lane = 0;
+    int lane_stride = 0;
+    bool has_duplicates = false;
 
     // Vector lets which also have split versions named by split_let_name
     const Scope<> &external_lets;
+
+    void init_lane_properties() {
+        internal_assert(!lanes.empty());
+        starting_lane = lanes[0];
+        if (new_lanes == 1) {
+            is_regular_slice = true;
+            lane_stride = 0;
+            has_duplicates = false;
+            return;
+        }
+        lane_stride = lanes[1] - lanes[0];
+        is_regular_slice = true;
+        for (int i = 2; i < new_lanes; i++) {
+            if (lanes[i] - lanes[i - 1] != lane_stride) {
+                is_regular_slice = false;
+                break;
+            }
+        }
+        if (is_regular_slice) {
+            has_duplicates = (lane_stride == 0);
+        } else {
+            std::vector<int> sorted = lanes;
+            std::sort(sorted.begin(), sorted.end());
+            has_duplicates = std::adjacent_find(sorted.begin(), sorted.end()) != sorted.end();
+        }
+    }
+
+    bool is_identity_for(int input_lanes) const {
+        if (new_lanes != input_lanes) {
+            return false;
+        }
+        for (int i = 0; i < input_lanes; i++) {
+            if (lanes[i] != i) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Expr make_shuffle(const Expr &e) const {
+        if (is_identity_for(e.type().lanes())) {
+            return e;
+        }
+        return Shuffle::make({e}, lanes);
+    }
 
     using IRGraphMutator::mutate;
     using IRMutator::visit;
 
     Expr mutate(const Expr &e) override {
         // Scalars are the same in every lane.
-        if (e.type().is_scalar()) {
+        if (!e.defined() || e.type().is_scalar()) {
             return e;
-        } else {
-            return IRGraphMutator::mutate(e);
         }
+        if (is_identity_for(e.type().lanes()) && !e.as<Shuffle>()) {
+            return e;
+        }
+        return IRGraphMutator::mutate(e);
     }
 
     Expr visit(const VectorReduce *op) override {
         std::vector<int> input_lanes;
         int factor = op->value.type().lanes() / op->type.lanes();
-        for (int i = starting_lane; i < op->type.lanes(); i += lane_stride) {
+        input_lanes.reserve(lanes.size() * factor);
+        for (int l : lanes) {
             for (int j = 0; j < factor; j++) {
-                input_lanes.push_back(i * factor + j);
+                input_lanes.push_back(l * factor + j);
             }
         }
         Expr in = Shuffle::make({op->value}, input_lanes);
@@ -193,73 +257,198 @@ private:
     }
 
     Expr visit(const Broadcast *op) override {
-        if (new_lanes == 1) {
-            ScopedValue<int> old_starting_lane(starting_lane, starting_lane % op->value.type().lanes());
-            ScopedValue<int> old_lane_stride(lane_stride, op->value.type().lanes());
-            return mutate(op->value);
+        int v_lanes = op->value.type().lanes();
+        if (v_lanes == 1) {
+            return new_lanes == 1 ? op->value : Broadcast::make(op->value, new_lanes);
         }
-        if (op->value.type().lanes() > 1) {
-            // There is probably a more efficient way to do this.
-            return mutate(flatten_nested_ramps(op));
+        std::vector<int> sub_lanes;
+        sub_lanes.reserve(lanes.size());
+        for (int l : lanes) {
+            sub_lanes.push_back(l % v_lanes);
         }
-
-        return Broadcast::make(op->value, new_lanes);
+        return Deinterleaver(std::move(sub_lanes), external_lets)(op->value);
     }
 
     Expr visit(const Load *op) override {
-        Type t = op->type.with_lanes(new_lanes);
+        Expr new_index = mutate(op->index);
+        Expr new_predicate = mutate(op->predicate);
+
+        auto make_sub_load = [&](const Expr &idx, const Expr &pred, ModulusRemainder align) -> Expr {
+            if (const Broadcast *b = idx.as<Broadcast>();
+                b && b->value.type().is_scalar() && is_const_one(pred)) {
+                Expr scalar = Load::make(op->type.element_of(), op->name, b->value,
+                                         op->image, op->param, const_true(), align, op->is_streaming);
+                return Broadcast::make(scalar, b->lanes);
+            }
+            Type t = op->type.with_lanes(idx.type().lanes());
+            return Load::make(t, op->name, idx, op->image, op->param, pred, align, op->is_streaming);
+        };
+
+        if (const Shuffle *s = new_index.as<Shuffle>();
+            s && is_const_one(new_predicate)) {
+            // Only push the Load inside the Shuffle if every lane of every
+            // input vector is referenced in s->indices, so we never load
+            // unreferenced (potentially out-of-bounds) lanes.
+            int total_in_lanes = 0;
+            for (const Expr &v : s->vectors) {
+                total_in_lanes += v.type().lanes();
+            }
+            std::vector<bool> used(total_in_lanes, false);
+            for (int idx : s->indices) {
+                used[idx] = true;
+            }
+            if (std::all_of(used.begin(), used.end(), [](bool u) { return u; })) {
+                std::vector<Expr> sub_loads;
+                sub_loads.reserve(s->vectors.size());
+                for (size_t i = 0; i < s->vectors.size(); i++) {
+                    const Expr &idx_vec = s->vectors[i];
+                    ModulusRemainder align;
+                    if (i == 0 && lanes[0] == 0 && !s->indices.empty() && s->indices[0] == 0) {
+                        align = op->alignment;
+                    }
+                    sub_loads.push_back(make_sub_load(idx_vec, const_true(idx_vec.type().lanes()), align));
+                }
+                if (sub_loads.size() == 1 && (int)s->indices.size() == sub_loads[0].type().lanes()) {
+                    bool identity = true;
+                    for (size_t i = 0; i < s->indices.size(); i++) {
+                        if (s->indices[i] != (int)i) {
+                            identity = false;
+                            break;
+                        }
+                    }
+                    if (identity) {
+                        return sub_loads[0];
+                    }
+                }
+                return Shuffle::make(sub_loads, s->indices);
+            }
+        }
+
         ModulusRemainder align = op->alignment;
         // The alignment of a Load refers to the alignment of the first
         // lane, so we can preserve the existing alignment metadata if the
-        // deinterleave is asking for any subset of lanes that includes the
-        // first. Otherwise we just drop it. We could check if the index is
-        // a ramp with constant stride or some other special case, but if
-        // that's the case, the simplifier is very good at figuring out the
-        // alignment, and it has access to context (e.g. the alignment of
-        // enclosing lets) that we do not have here.
-        if (starting_lane != 0) {
+        // extracted lanes start at the first lane. Otherwise we just drop it.
+        if (lanes[0] != 0) {
             align = ModulusRemainder();
         }
-        return Load::make(t, op->name, mutate(op->index), op->image, op->param, mutate(op->predicate), align, op->is_streaming);
+        return make_sub_load(new_index, new_predicate, align);
     }
 
     Expr visit(const Ramp *op) override {
         int base_lanes = op->base.type().lanes();
-        if (new_lanes == 1) {
-            int index = starting_lane / base_lanes;
-            Expr expr = simplify(op->base + cast(op->base.type(), index) * op->stride);
-            ScopedValue<int> old_starting_lane(starting_lane, starting_lane % base_lanes);
-            ScopedValue<int> old_lane_stride(lane_stride, base_lanes);
-            return mutate(expr);
-        } else if (base_lanes == 1) {
-            Expr base = simplify(op->base + cast(op->base.type(), starting_lane) * op->stride);
-            return Ramp::make(base, simplify(op->stride * lane_stride), new_lanes);
-        } else if (base_lanes == lane_stride &&
-                   starting_lane < base_lanes) {
-            // Base class mutator actually works fine in this
-            // case, but we only want one lane from the base and
-            // one lane from the stride.
-            ScopedValue<int> old_new_lanes(new_lanes, 1);
-            return IRMutator::visit(op);
-        } else {
-            // There is probably a more efficient way to this by
-            // generalizing the cases above.
-            return mutate(flatten_nested_ramps(op));
+        if (base_lanes == 1) {
+            if (new_lanes == 1) {
+                return simplify(op->base + make_const(op->base.type(), lanes[0]) * op->stride);
+            }
+            if (is_regular_slice) {
+                Expr base = simplify(op->base + make_const(op->base.type(), starting_lane) * op->stride);
+                if (lane_stride == 0) {
+                    return Broadcast::make(base, new_lanes);
+                }
+                return Ramp::make(base, simplify(op->stride * lane_stride), new_lanes);
+            }
+            // Split non-uniform lane selections into maximal arithmetic runs.
+            std::vector<Expr> parts;
+            size_t i = 0;
+            while (i < lanes.size()) {
+                if (i + 1 == lanes.size()) {
+                    parts.push_back(simplify(op->base + make_const(op->base.type(), lanes[i]) * op->stride));
+                    break;
+                }
+                int step = lanes[i + 1] - lanes[i];
+                size_t j = i + 2;
+                while (j < lanes.size() && lanes[j] - lanes[j - 1] == step) {
+                    j++;
+                }
+                int run_len = (int)(j - i);
+                Expr run_base = simplify(op->base + make_const(op->base.type(), lanes[i]) * op->stride);
+                if (step == 0) {
+                    parts.push_back(Broadcast::make(run_base, run_len));
+                } else {
+                    parts.push_back(Ramp::make(run_base, simplify(op->stride * step), run_len));
+                }
+                i = j;
+            }
+            bool all_equal = parts.size() > 1 &&
+                             std::all_of(parts.begin() + 1, parts.end(),
+                                         [&](const Expr &p) { return graph_equal(parts[0], p); });
+            if (all_equal) {
+                return Shuffle::make_broadcast(parts[0], (int)parts.size());
+            }
+            return Shuffle::make_concat(parts);
         }
+
+        // Nested ramp (base_lanes > 1): lane l is base[l % base_lanes] +
+        // (l / base_lanes) * stride[l % base_lanes].
+        if (new_lanes == 1) {
+            int index = lanes[0] / base_lanes;
+            Expr expr = simplify(op->base + make_const(op->base.type(), index) * op->stride);
+            return Deinterleaver({lanes[0] % base_lanes}, external_lets)(expr);
+        }
+
+        int q0 = lanes[0] / base_lanes;
+        int inner_len = 1;
+        while (inner_len < new_lanes && lanes[inner_len] / base_lanes == q0) {
+            inner_len++;
+        }
+        if (inner_len == new_lanes) {
+            // All requested lanes fall in the same outer slice q0.
+            Expr slice = (q0 == 0) ? op->base : simplify(op->base + make_const(op->base.type(), q0) * op->stride);
+            std::vector<int> sub_lanes;
+            sub_lanes.reserve(lanes.size());
+            for (int l : lanes) {
+                sub_lanes.push_back(l % base_lanes);
+            }
+            return Deinterleaver(std::move(sub_lanes), external_lets)(slice);
+        }
+        if (new_lanes % inner_len == 0) {
+            int outer_count = new_lanes / inner_len;
+            int dq = (lanes[inner_len] / base_lanes) - q0;
+            bool separable = true;
+            for (int m = 0; m < outer_count && separable; m++) {
+                for (int j = 0; j < inner_len; j++) {
+                    int l = lanes[m * inner_len + j];
+                    if (l / base_lanes != q0 + m * dq || l % base_lanes != lanes[j] % base_lanes) {
+                        separable = false;
+                        break;
+                    }
+                }
+            }
+            if (separable) {
+                std::vector<int> inner(inner_len);
+                for (int j = 0; j < inner_len; j++) {
+                    inner[j] = lanes[j] % base_lanes;
+                }
+                Expr new_base = Deinterleaver(inner, external_lets)(op->base);
+                Expr new_stride = Deinterleaver(inner, external_lets)(op->stride);
+                if (q0 != 0) {
+                    new_base = simplify(new_base + make_const(new_base.type(), q0) * new_stride);
+                }
+                if (dq == 0) {
+                    return Broadcast::make(new_base, outer_count);
+                }
+                if (dq != 1) {
+                    new_stride = simplify(new_stride * make_const(new_stride.type(), dq));
+                }
+                return Ramp::make(new_base, new_stride, outer_count);
+            }
+        }
+        return mutate(flatten_nested_ramps(op));
     }
 
     Expr visit(const Variable *op) override {
         // The Interleaver below defines each vector let's even and odd
-        // lanes, and its lanes split three ways. A partial extract
-        // doesn't correspond to any of them.
-        if (external_lets.contains(op->name) &&
+        // lanes, and its lanes split three ways. A partial or non-strided
+        // extract doesn't correspond to any of them.
+        if (is_regular_slice &&
+            external_lets.contains(op->name) &&
             (lane_stride == 2 || lane_stride == 3) &&
             new_lanes * lane_stride == op->type.lanes()) {
             Type t = op->type.with_lanes(new_lanes);
             return Variable::make(t, split_let_name(op->name, starting_lane, lane_stride),
                                   op->image, op->param, op->reduction_domain);
         } else {
-            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
+            return make_shuffle(op);
         }
     }
 
@@ -271,7 +460,7 @@ private:
     Expr visit(const Reinterpret *op) override {
         if (op->type.bits() != op->value.type().bits()) {
             // The lanes of the value don't line up with ours.
-            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
+            return make_shuffle(op);
         } else {
             Type t = op->type.with_lanes(new_lanes);
             return Reinterpret::make(t, mutate(op->value));
@@ -288,51 +477,155 @@ private:
             return Call::make(t, op->name, args, op->call_type,
                               op->func, op->value_index, op->image, op->param);
         }
-        if (!op->is_lanewise()) {
-            return Shuffle::make_slice(op, starting_lane, lane_stride, new_lanes);
+        if (!op->is_lanewise() || (!op->is_pure() && has_duplicates)) {
+            return make_shuffle(op);
         }
         // Vector calls are otherwise parallel across the lanes, so we
-        // can just deinterleave the args.
+        // can just extract the requested lanes of each vector argument.
         auto args = mutate(op->args);
         return Call::make(t, op->name, args, op->call_type,
                           op->func, op->value_index, op->image, op->param);
     }
 
     Expr visit(const Shuffle *op) override {
-        if (op->is_interleave() && op->vectors.size() % lane_stride == 0) {
-            // Special case where we can discard some of the vector arguments
-            // entirely by picking up every lane-stride vector.
-            internal_assert(starting_lane >= 0 && starting_lane < lane_stride);
-            std::vector<Expr> new_vectors(op->vectors.size() / lane_stride);
-            for (size_t i = 0; i < new_vectors.size(); i++) {
-                new_vectors[i] = op->vectors[i * lane_stride + starting_lane];
-            }
-            return Shuffle::make_interleave(new_vectors);
+        // Compute the flat starting offset of each input vector.
+        std::vector<int> vec_offsets;
+        vec_offsets.reserve(op->vectors.size());
+        int offset = 0;
+        for (const Expr &v : op->vectors) {
+            vec_offsets.push_back(offset);
+            offset += v.type().lanes();
         }
 
-        // Keep the same set of vectors and extract every nth numeric
-        // arg to the shuffle.
-        std::vector<int> indices;
-        for (int i = 0; i < new_lanes; i++) {
-            int idx = i * lane_stride + starting_lane;
-            indices.push_back(op->indices[idx]);
-        }
-
-        // If this is extracting a single lane, try to recursively deinterleave rather
-        // than leaving behind a shuffle.
-        if (indices.size() == 1) {
-            int index = indices.front();
-            for (const auto &i : op->vectors) {
-                if (index < i.type().lanes()) {
-                    ScopedValue<int> lane(starting_lane, index);
-                    return mutate(i);
+        // Deduplicate structurally equal input vectors so patterns like
+        // Shuffle::make_concat({a, a}) collapse to a single source vector.
+        std::vector<Expr> unique_vecs;
+        std::vector<int> vec_to_unique(op->vectors.size());
+        for (size_t i = 0; i < op->vectors.size(); i++) {
+            int found = -1;
+            for (size_t u = 0; u < unique_vecs.size(); u++) {
+                if (unique_vecs[u].same_as(op->vectors[i]) ||
+                    graph_equal(unique_vecs[u], op->vectors[i])) {
+                    found = (int)u;
+                    break;
                 }
-                index -= i.type().lanes();
             }
-            internal_error << "extract_lane index out of bounds: " << Expr(op) << " " << index << "\n";
+            if (found < 0) {
+                found = (int)unique_vecs.size();
+                unique_vecs.push_back(op->vectors[i]);
+            }
+            vec_to_unique[i] = found;
         }
 
-        return Shuffle::make(op->vectors, indices);
+        // Map each requested output lane to (unique_vec_idx, local_lane).
+        std::vector<std::pair<int, int>> lane_sources;
+        lane_sources.reserve(lanes.size());
+        std::vector<int> used_unique;
+        std::vector<std::vector<int>> unique_used_lanes(unique_vecs.size());
+        for (int l : lanes) {
+            int flat = op->indices[l];
+            size_t vi = 0;
+            while (vi + 1 < op->vectors.size() && flat >= vec_offsets[vi + 1]) {
+                vi++;
+            }
+            int local = flat - vec_offsets[vi];
+            internal_assert(local >= 0 && local < op->vectors[vi].type().lanes())
+                << "Shuffle index out of bounds: " << Expr(op) << " " << flat << "\n";
+            int u = vec_to_unique[vi];
+            lane_sources.emplace_back(u, local);
+            if (unique_used_lanes[u].empty()) {
+                used_unique.push_back(u);
+            }
+            unique_used_lanes[u].push_back(local);
+        }
+
+        // All selected lanes come from a single source vector: recurse directly.
+        if (used_unique.size() == 1) {
+            int u = used_unique[0];
+            return Deinterleaver(std::move(unique_used_lanes[u]), external_lets)(unique_vecs[u]);
+        }
+
+        // Preserve the original order of op->vectors when emitting the new Shuffle.
+        std::sort(used_unique.begin(), used_unique.end());
+
+        // Multiple source vectors: extract only the distinct lanes used from
+        // each vector (sorted for canonical order and dense sub-loads), then
+        // flatten any returned Shuffles and deduplicate leaves.
+        std::vector<Expr> flat_vecs;
+        std::vector<int> flat_offsets;
+        int flat_total = 0;
+        auto add_leaf = [&](const Expr &leaf) -> int {
+            for (size_t i = 0; i < flat_vecs.size(); i++) {
+                if (flat_vecs[i].same_as(leaf) || graph_equal(flat_vecs[i], leaf)) {
+                    return flat_offsets[i];
+                }
+            }
+            int start = flat_total;
+            flat_vecs.push_back(leaf);
+            flat_offsets.push_back(start);
+            flat_total += leaf.type().lanes();
+            return start;
+        };
+
+        std::vector<std::vector<std::pair<int, int>>> u_lane_to_flat(unique_vecs.size());
+        for (int u : used_unique) {
+            auto &ul = unique_used_lanes[u];
+            std::sort(ul.begin(), ul.end());
+            ul.erase(std::unique(ul.begin(), ul.end()), ul.end());
+
+            Expr sub = Deinterleaver(ul, external_lets)(unique_vecs[u]);
+            u_lane_to_flat[u].reserve(ul.size());
+            if (const Shuffle *s = sub.as<Shuffle>()) {
+                std::vector<int> s_offsets;
+                s_offsets.reserve(s->vectors.size());
+                int so = 0;
+                for (const Expr &sv : s->vectors) {
+                    s_offsets.push_back(so);
+                    so += sv.type().lanes();
+                }
+                std::vector<int> sv_flat_start(s->vectors.size());
+                for (size_t si = 0; si < s->vectors.size(); si++) {
+                    sv_flat_start[si] = add_leaf(s->vectors[si]);
+                }
+                for (size_t k = 0; k < ul.size(); k++) {
+                    int sidx = s->indices[k];
+                    size_t si = 0;
+                    while (si + 1 < s->vectors.size() && sidx >= s_offsets[si + 1]) {
+                        si++;
+                    }
+                    u_lane_to_flat[u].emplace_back(ul[k], sv_flat_start[si] + (sidx - s_offsets[si]));
+                }
+            } else {
+                int start = add_leaf(sub);
+                for (size_t k = 0; k < ul.size(); k++) {
+                    u_lane_to_flat[u].emplace_back(ul[k], start + (int)k);
+                }
+            }
+        }
+
+        std::vector<int> out_indices;
+        out_indices.reserve(lanes.size());
+        for (const auto &[u, local] : lane_sources) {
+            const auto &map = u_lane_to_flat[u];
+            auto it = std::lower_bound(map.begin(), map.end(), std::make_pair(local, -1));
+            internal_assert(it != map.end() && it->first == local);
+            out_indices.push_back(it->second);
+        }
+
+        if (flat_vecs.size() == 1 && (int)out_indices.size() == flat_vecs[0].type().lanes()) {
+            bool identity = true;
+            for (size_t i = 0; i < out_indices.size(); i++) {
+                if (out_indices[i] != (int)i) {
+                    identity = false;
+                    break;
+                }
+            }
+            if (identity) {
+                return flat_vecs[0];
+            }
+        }
+
+        return Shuffle::make(flat_vecs, out_indices);
     }
 };
 
@@ -357,6 +650,26 @@ Expr extract_odd_lanes(const Expr &e) {
 
 Expr extract_lane(const Expr &e, int lane) {
     return deinterleave(e, lane, e.type().lanes(), 1, Scope<>());
+}
+
+Expr extract_lanes(const Expr &vec, const std::vector<int> &lanes) {
+    internal_assert(vec.defined());
+    internal_assert(!lanes.empty()) << "extract_lanes called with empty lane list\n";
+    const int in_lanes = vec.type().lanes();
+    for (int l : lanes) {
+        internal_assert(l >= 0 && l < in_lanes)
+            << "extract_lanes index " << l << " out of bounds for " << vec.type() << "\n";
+    }
+    if (vec.type().is_scalar()) {
+        return lanes.size() == 1 ? vec : Broadcast::make(vec, (int)lanes.size());
+    }
+    Expr e = substitute_in_all_lets(vec);
+    // Intentionally omit common_subexpression_elimination here (unlike
+    // deinterleave() above): CSE introduces fresh unique let names, which
+    // prevents comparing slices of the same expression with graph_equal().
+    // Deinterleaver is an IRGraphMutator, so DAG sharing is preserved; callers
+    // that retain the returned Expr are responsible for running CSE.
+    return Deinterleaver(lanes, Scope<>())(e);
 }
 
 namespace {

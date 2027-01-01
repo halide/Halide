@@ -482,6 +482,16 @@ int main(int argc, char **argv) {
         {"arm-64-linux-armv84a",
          "arm-64-linux-armv8a-armv81a-armv82a-armv83a-armv84a",
          "arm-64-linux-armv84a"},
+        // FEAT_I8MM is mandatory from ARM v8.6a, but implies nothing itself.
+        {"arm-64-linux-armv86a",
+         "arm-64-linux-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-arm_i8mm",
+         "arm-64-linux-armv86a"},
+        {"arm-64-linux-armv86a-arm_i8mm",
+         "arm-64-linux-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-arm_i8mm",
+         "arm-64-linux-armv86a"},
+        {"arm-64-linux-arm_i8mm",
+         "arm-64-linux-arm_i8mm",
+         "arm-64-linux-arm_i8mm"},
         {"arm-64-linux-sve2",
          "arm-64-linux-armv8a-armv81a-armv82a-arm_fp16-arm_dot_prod-sve2",
          "arm-64-linux-sve2"},
@@ -499,12 +509,12 @@ int main(int argc, char **argv) {
         {"arm-64-macos-arm64e",
          "arm-64-macos-armv8a-armv81a-armv82a-armv83a-armv84a-arm_fp16-arm64e",
          "arm-64-macos-arm64e"},
-        // Apple arm64e.x1 implies arm64e, ARM v8.7a, fp16, and dotprod.
+        // Apple arm64e.x1 implies arm64e, ARM v8.7a, fp16, dotprod, and i8mm.
         {"arm-64-ios-arm64e_x1",
-         "arm-64-ios-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-armv87a-arm_fp16-arm_dot_prod-arm64e-arm64e_x1",
+         "arm-64-ios-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-armv87a-arm_fp16-arm_dot_prod-arm_i8mm-arm64e-arm64e_x1",
          "arm-64-ios-arm64e_x1"},
         {"arm-64-macos-arm64e_x1",
-         "arm-64-macos-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-armv87a-arm_fp16-arm_dot_prod-arm64e-arm64e_x1",
+         "arm-64-macos-armv8a-armv81a-armv82a-armv83a-armv84a-armv85a-armv86a-armv87a-arm_fp16-arm_dot_prod-arm_i8mm-arm64e-arm64e_x1",
          "arm-64-macos-arm64e_x1"},
         // Tracing loads/stores implies tracing realizations.
         {"x86-64-linux-trace_loads",
