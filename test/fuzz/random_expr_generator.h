@@ -1,17 +1,19 @@
+#ifndef HALIDE_FUZZ_RANDOM_EXPR_GENERATOR_H_
+#define HALIDE_FUZZ_RANDOM_EXPR_GENERATOR_H_
+
 #include "Halide.h"
 
 #include <array>
-#include <functional>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <string>
 #include <vector>
 
 #include "fuzz_helpers.h"
 
 namespace Halide {
 namespace Internal {
-
-using namespace std;
-using namespace Halide;
-using namespace Halide::Internal;
 
 class RandomExpressionGenerator {
 public:
@@ -27,11 +29,22 @@ public:
     bool gen_ramp_of_vector = true;
     bool gen_shuffles = true;
     bool gen_vector_reduce = true;
+    bool gen_let = false;
+    bool gen_dag_reuse = false;
+    bool gen_native_typed_vars = false;
+    bool gen_intrinsics = false;
+    bool interesting_constants = true;
+    int max_nodes = 128;
 
     FuzzingContext &fuzz;
 
-    std::vector<Type> fuzz_types = {UInt(1), UInt(8), UInt(16), UInt(32), UInt(64), Int(8), Int(16), Int(32), Int(64)};
+    std::vector<Type> fuzz_types = {
+        UInt(1), UInt(8), UInt(16), UInt(32), UInt(64),
+        Int(8), Int(16), Int(32), Int(64)};
     std::vector<Param<int>> fuzz_vars;
+    // Free variables created with native (non-Int(32)) types when
+    // gen_native_typed_vars is enabled, mapped to their exact Halide Type.
+    std::map<std::string, Type> native_vars;
 
     explicit RandomExpressionGenerator(FuzzingContext &fuzz)
         : fuzz(fuzz) {
@@ -45,18 +58,56 @@ public:
     }
 
     int get_random_divisor(int x) {
-        vector<int> divisors;
-        divisors.reserve(x);
-        for (int i = 2; i <= x; i++) {
+        int divisors[32];
+        int count = 0;
+        for (int i = 2; i <= x && count < 32; i++) {
             if (x % i == 0) {
-                divisors.push_back(i);
+                divisors[count++] = i;
             }
         }
-        return fuzz.PickValueInVector(divisors);
+        internal_assert(count > 0) << "No divisor > 1 for " << x;
+        return divisors[fuzz.ConsumeIntegralInRange<int>(0, count - 1)];
+    }
+
+    static std::string type_suffix(Type t) {
+        std::string prefix = t.is_bool()   ? "b" :
+                             t.is_int()    ? "i" :
+                             t.is_uint()   ? "u" :
+                             t.is_bfloat() ? "bf" :
+                                             "f";
+        return prefix + std::to_string(t.bits());
     }
 
     Expr random_var(Type t) {
-        return cast(t, fuzz.PickValueInVector(fuzz_vars));
+        if (!let_vars.empty() && fuzz.ConsumeIntegralInRange<int>(0, 2) == 0) {
+            // Pick an in-scope Let variable of matching type, respecting
+            // lexical shadowing so an outer binding is never referenced with
+            // its shadowed type.
+            for (int attempt = 0; attempt < 4; attempt++) {
+                size_t idx = fuzz.ConsumeIntegralInRange<size_t>(0, let_vars.size() - 1);
+                const auto &[name, vt] = let_vars[idx];
+                if (vt != t) {
+                    continue;
+                }
+                bool shadowed = false;
+                for (size_t k = idx + 1; k < let_vars.size(); k++) {
+                    if (let_vars[k].first == name) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+                if (!shadowed) {
+                    return Variable::make(t, name);
+                }
+            }
+        }
+        const Param<int> &v = fuzz.PickValueInVector(fuzz_vars);
+        if (gen_native_typed_vars && t.is_scalar() && t != Int(32)) {
+            std::string typed_name = v.name() + "_" + type_suffix(t);
+            native_vars[typed_name] = t;
+            return Variable::make(t, typed_name);
+        }
+        return cast(t, v);
     }
 
     Type random_type(int width) {
@@ -67,18 +118,73 @@ public:
         return t;
     }
 
-    Expr random_const(Type t) const {
-        int val = fuzz.ConsumeIntegralInRange(0, 0x0f);
-        if (t.is_vector()) {
-            return Broadcast::make(cast(t.element_of(), val), t.lanes());
-        } else {
-            return cast(t, val);
+    Expr random_scalar_const(Type t, bool overflow_undef = false) {
+        if (t.is_bool()) {
+            return UIntImm::make(UInt(1), fuzz.ConsumeBool() ? 1 : 0);
         }
+        if (t.is_float()) {
+            static constexpr double interesting_f[] = {
+                -256.0, -16.0, -2.0, -1.0, -0.5, -0.0, 0.0, 0.5, 1.0, 2.0, 16.0, 256.0};
+            double v = fuzz.ConsumeBool() ?
+                           fuzz.PickValueInArray(interesting_f) :
+                           static_cast<double>(fuzz.ConsumeIntegralInRange<int>(-64, 64)) * 0.25;
+            return make_const(t, v);
+        }
+        if (overflow_undef) {
+            // For no-overflow signed types, bias toward small signed values
+            // (including negatives and 0/±1) that rarely trigger spurious
+            // overflow, while still sampling boundary values occasionally.
+            if (interesting_constants && fuzz.ConsumeIntegralInRange<int>(0, 4) == 0) {
+                static constexpr int interesting_small[] = {
+                    -128, -16, -4, -2, -1, 0, 1, 2, 3, 4, 8, 16, 127};
+                return cast(t, fuzz.PickValueInArray(interesting_small));
+            }
+            return cast(t, fuzz.ConsumeIntegralInRange<int>(-128, 127));
+        }
+        if (interesting_constants) {
+            switch (fuzz.ConsumeIntegralInRange<int>(0, 3)) {
+            case 0: {
+                if (t.is_int()) {
+                    const int64_t lo = (t.bits() == 64) ?
+                                           std::numeric_limits<int64_t>::min() :
+                                           -(int64_t{1} << (t.bits() - 1));
+                    const int64_t hi = (t.bits() == 64) ?
+                                           std::numeric_limits<int64_t>::max() :
+                                           (int64_t{1} << (t.bits() - 1)) - 1;
+                    const int64_t interesting[] = {
+                        0, 1, -1, 2, -2, lo, lo + 1, hi, hi - 1, hi / 2, lo / 2};
+                    return IntImm::make(t, fuzz.PickValueInArray(interesting));
+                } else {
+                    const uint64_t hi = (t.bits() == 64) ?
+                                            std::numeric_limits<uint64_t>::max() :
+                                            (uint64_t{1} << t.bits()) - 1;
+                    const uint64_t interesting[] = {
+                        0, 1, 2, 3, 4, hi, hi - 1, hi / 2, hi / 2 + 1};
+                    return UIntImm::make(t, fuzz.PickValueInArray(interesting));
+                }
+            }
+            case 1:
+            case 2:
+                return cast(t, fuzz.ConsumeIntegralInRange<int>(t.is_int() ? -32 : 0, 32));
+            default:
+                break;
+            }
+        }
+        if (t.is_int() && t.bits() == 64) {
+            return IntImm::make(t, fuzz.ConsumeIntegral<int64_t>());
+        }
+        if (t.is_uint() && t.bits() == 64) {
+            return UIntImm::make(t, fuzz.ConsumeIntegral<uint64_t>());
+        }
+        return cast(t, fuzz.ConsumeIntegral<int>());
+    }
+
+    Expr random_const(Type t) {
+        Expr s = random_scalar_const(t.element_of(), t.is_int() && t.bits() >= 32);
+        return t.is_vector() ? Broadcast::make(s, t.lanes()) : s;
     }
 
     static Expr make_absd(Expr a, Expr b) {
-        // random_expr() assumes that the result t is the same as the input t,
-        // which isn't true for all absd variants, so force the issue.
         return cast(a.type(), absd(a, b));
     }
 
@@ -97,9 +203,8 @@ public:
     static Expr make_abs(Expr a, Expr) {
         if (!a.type().is_uint()) {
             return cast(a.type(), abs(a));
-        } else {
-            return a;
         }
+        return a;
     }
 
     static Expr make_bitwise_not(Expr a, Expr) {
@@ -111,37 +216,24 @@ public:
     }
 
     Expr random_leaf(Type t, bool overflow_undef = false, bool imm_only = false) {
-        if (t.is_int() && t.bits() == 32) {
+        if (t.is_int() && t.bits() >= 32) {
             overflow_undef = true;
         }
         if (t.is_scalar()) {
             if (!imm_only && fuzz.ConsumeBool()) {
                 return random_var(t);
-            } else {
-                if (overflow_undef) {
-                    // For Int(32), we don't care about correctness during
-                    // overflow, so just use numbers that are unlikely to
-                    // overflow.
-                    return cast(t, fuzz.ConsumeIntegralInRange<int>(0, 255));
-                } else {
-                    return cast(t, fuzz.ConsumeIntegral<int>());
-                }
             }
-        } else {
-            int lanes = get_random_divisor(t.lanes());
-
-            if (fuzz.ConsumeBool()) {
-                auto e1 = random_leaf(t.with_lanes(t.lanes() / lanes), overflow_undef);
-                auto e2 = random_leaf(t.with_lanes(t.lanes() / lanes), overflow_undef);
-                return Ramp::make(e1, e2, lanes);
-            } else {
-                auto e1 = random_leaf(t.with_lanes(t.lanes() / lanes), overflow_undef);
-                return Broadcast::make(e1, lanes);
-            }
+            return random_scalar_const(t, overflow_undef);
         }
+        int lanes = get_random_divisor(t.lanes());
+        if (fuzz.ConsumeBool()) {
+            Expr e1 = random_leaf(t.with_lanes(t.lanes() / lanes), overflow_undef, imm_only);
+            Expr e2 = random_leaf(t.with_lanes(t.lanes() / lanes), overflow_undef, imm_only);
+            return Ramp::make(e1, e2, lanes);
+        }
+        Expr e1 = random_leaf(t.with_lanes(t.lanes() / lanes), overflow_undef, imm_only);
+        return Broadcast::make(e1, lanes);
     }
-
-    // Expr random_expr( Type t, int depth, bool overflow_undef = false);
 
     Expr random_condition(Type t, int depth, bool maybe_scalar) {
         static make_bin_op_fn make_bin_op[] = {
@@ -157,228 +249,350 @@ public:
             t = t.element_of();
         }
 
-        Expr a = random_expr(t, depth);
-        Expr b = random_expr(t, depth);
+        Expr a = random_expr_impl(t, depth, t.is_int() && t.bits() >= 32);
+        Expr b = random_expr_impl(t, depth, t.is_int() && t.bits() >= 32);
         return fuzz.PickValueInArray(make_bin_op)(a, b);
     }
 
     Expr random_expr(Type t, int depth, bool overflow_undef = false) {
-        if (t.is_int() && t.bits() == 32) {
+        nodes_remaining = max_nodes;
+        let_vars.clear();
+        expr_pool.clear();
+        native_vars.clear();
+        let_counter = 0;
+        return random_expr_impl(t, depth, overflow_undef);
+    }
+
+private:
+    enum class OpKind : uint8_t {
+        Leaf,
+        Arithmetic,
+        Bitwise,
+        BoolBinary,
+        Select,
+        Cast,
+        Reinterpret,
+        BroadcastOfVector,
+        RampOfVector,
+        Not,
+        BoolCond,
+        ShuffleInterleave,
+        ShuffleConcat,
+        ShuffleSlice,
+        VectorReduce,
+        Let,
+        Intrinsic,
+    };
+
+    int nodes_remaining = 128;
+    int let_counter = 0;
+    std::vector<std::pair<std::string, Type>> let_vars;
+    std::vector<Expr> expr_pool;
+
+    Expr record_and_return(Expr e) {
+        if (gen_dag_reuse && expr_pool.size() < 32) {
+            expr_pool.push_back(e);
+        }
+        return e;
+    }
+
+    Expr random_expr_impl(Type t, int depth, bool overflow_undef) {
+        if (t.is_int() && t.bits() >= 32) {
             overflow_undef = true;
         }
 
-        if (depth-- <= 0) {
+        if (depth-- <= 0 || nodes_remaining <= 0) {
             return random_leaf(t, overflow_undef);
         }
+        nodes_remaining--;
 
-        // Weight the choices to cover all Deinterleaver visit methods:
-        // Broadcast, Ramp, Cast, Reinterpret, Call (via abs), Shuffle,
-        // VectorReduce, Add/Sub/Min/Max (handled by default IRMutator)
-        std::vector<std::function<Expr()>> ops;
+        if (gen_dag_reuse && !expr_pool.empty() && fuzz.ConsumeIntegralInRange<int>(0, 4) == 0) {
+            const Expr &cand = expr_pool[fuzz.ConsumeIntegralInRange<size_t>(0, expr_pool.size() - 1)];
+            if (cand.type() == t) {
+                return cand;
+            }
+        }
 
-        // Leaf
-        ops.push_back([&]() -> Expr {
-            return random_leaf(t);
-        });
+        // Stack-allocated candidate list filtered upfront so scalar/non-bool
+        // expressions never burn depth or entropy on inapplicable vector/bool ops.
+        OpKind ops[18];
+        int num_ops = 0;
+
+        ops[num_ops++] = OpKind::Leaf;
 
         if (gen_arithmetic) {
-            // Arithmetic
-            ops.push_back([&] {
-                static make_bin_op_fn make_bin_op[] = {
-                    // Arithmetic operations.
-                    Add::make,
-                    Sub::make,
-                    Mul::make,
-                    Min::make,
-                    Max::make,
-                    Div::make,
-                    Mod::make,
-                    make_absd,
-                    make_abs};
-                Expr a = random_expr(t, depth, overflow_undef);
-                Expr b = random_expr(t, depth, overflow_undef);
-                return fuzz.PickValueInArray(make_bin_op)(a, b);
-            });
+            ops[num_ops++] = OpKind::Arithmetic;
         }
         if (gen_bitwise && !t.is_float()) {
-            // Bitwise -- not valid on float types, so skip when t is float.
-            ops.push_back([&] {
-                static make_bin_op_fn make_bin_op[] = {
-                    make_bitwise_or,
-                    make_bitwise_and,
-                    make_bitwise_xor,
-                    make_bitwise_not,
-                    make_shift_right,  // No shift left or we just keep testing integer overflow
-                };
-
-                Expr a = random_expr(t, depth, overflow_undef);
-                Expr b = random_expr(t, depth, overflow_undef);
-                return fuzz.PickValueInArray(make_bin_op)(a, b);
-            });
+            ops[num_ops++] = OpKind::Bitwise;
         }
         if (gen_bool_ops) {
-            // Boolean ops
-            ops.push_back([&] {
-                static make_bin_op_fn make_bin_op[] = {
-                    And::make,
-                    Or::make,
-                };
-
-                // Boolean operations -- both sides must be cast to booleans,
-                // and then we must cast the result back to 't'.
-                Expr a = random_expr(t, depth, overflow_undef);
-                Expr b = random_expr(t, depth, overflow_undef);
-                Type bool_with_lanes = Bool(t.lanes());
-                a = cast(bool_with_lanes, a);
-                b = cast(bool_with_lanes, b);
-                return cast(t, fuzz.PickValueInArray(make_bin_op)(a, b));
-            });
+            ops[num_ops++] = OpKind::BoolBinary;
+            if (t.is_bool()) {
+                ops[num_ops++] = OpKind::Not;
+                ops[num_ops++] = OpKind::BoolCond;
+            }
         }
         if (gen_select) {
-            // Select
-            ops.push_back(
-                [&]() -> Expr {
-                    auto c = random_condition(t, depth, true);
-                    auto e1 = random_expr(t, depth, overflow_undef);
-                    auto e2 = random_expr(t, depth, overflow_undef);
-                    return select(c, e1, e2);
-                });
+            ops[num_ops++] = OpKind::Select;
         }
-        // Cast
         if (gen_cast) {
-            ops.emplace_back([&] {
-                // Get a random type that isn't `t` or int32 (int32 can overflow, and we don't care about that).
-                std::vector<Type> subtypes;
-                for (const Type &subtype : fuzz_types) {
-                    if (subtype != t && subtype != Int(32)) {
-                        subtypes.push_back(subtype);
-                    }
+            bool has_subtype = false;
+            for (const Type &st : fuzz_types) {
+                if (st != t.element_of() && st != Int(32)) {
+                    has_subtype = true;
+                    break;
                 }
-                Type subtype = fuzz.PickValueInVector(subtypes).with_lanes(t.lanes());
-                return Cast::make(t, random_expr(subtype, depth, overflow_undef));
-            });
+            }
+            if (has_subtype) {
+                ops[num_ops++] = OpKind::Cast;
+            }
         }
-        if ((t.bits() * t.lanes() % 8 == 0) && gen_reinterpret) {
-            // Reinterpret (different bit width, changes lane count)
-            ops.push_back([&]() -> Expr {
-                int total_bits = t.bits() * t.lanes();
-                // Pick a different bit width that divides the total bits evenly
-                int bit_widths[] = {8, 16, 32, 64};
-                vector<int> valid_widths;
-                for (int bw : bit_widths) {
-                    if (total_bits % bw == 0) {
-                        valid_widths.push_back(bw);
-                    }
-                }
-                // Should at least be able to preserve the existing bit width and change signedness.
-                internal_assert(!valid_widths.empty()) << t;
-                int other_bits = fuzz.PickValueInVector(valid_widths);
-                int other_lanes = total_bits / other_bits;
-                Type other = (fuzz.ConsumeBool() ? Int(other_bits) : UInt(other_bits)).with_lanes(other_lanes);
-                Expr e = random_expr(other, depth);
-                return Reinterpret::make(t, e);
-            });
+        if (gen_reinterpret && (t.bits() * t.lanes() % 8 == 0)) {
+            ops[num_ops++] = OpKind::Reinterpret;
         }
-
-        if (gen_broadcast_of_vector) {
-            // Broadcast of vector
-            ops.push_back([&]() -> Expr {
-                if (t.lanes() != 1) {
-                    int lanes = get_random_divisor(t.lanes());
-                    auto e1 = random_expr(t.with_lanes(t.lanes() / lanes), depth, overflow_undef);
-                    return Broadcast::make(e1, lanes);
-                }
-                return random_expr(t, depth, overflow_undef);
-            });
+        if (gen_broadcast_of_vector && t.lanes() != 1) {
+            ops[num_ops++] = OpKind::BroadcastOfVector;
         }
-
-        if (gen_ramp_of_vector) {
-            // Ramp
-            ops.push_back([&] {
-                if (t.lanes() != 1) {
-                    int lanes = get_random_divisor(t.lanes());
-                    auto e1 = random_expr(t.with_lanes(t.lanes() / lanes), depth, overflow_undef);
-                    auto e2 = random_expr(t.with_lanes(t.lanes() / lanes), depth, overflow_undef);
-                    return Ramp::make(e1, e2, lanes);
-                }
-                return random_expr(t, depth, overflow_undef);
-            });
-        }
-        if (gen_bool_ops) {
-            ops.push_back([&] {
-                if (t.is_bool()) {
-                    auto e1 = random_expr(t, depth);
-                    return Not::make(e1);
-                }
-                return random_expr(t, depth, overflow_undef);
-            });
-            ops.push_back([&] {
-                // When generating boolean expressions, maybe throw in a condition on non-bool types.
-                if (t.is_bool()) {
-                    return random_condition(random_type(t.lanes()), depth, false);
-                }
-                return random_expr(t, depth, overflow_undef);
-            });
+        if (gen_ramp_of_vector && t.lanes() != 1) {
+            ops[num_ops++] = OpKind::RampOfVector;
         }
         if (gen_shuffles) {
-            // Shuffle (interleave)
-            ops.push_back([&]() -> Expr {
-                if (t.lanes() >= 4 && t.lanes() % 2 == 0) {
-                    int half = t.lanes() / 2;
-                    Expr a = random_expr(t.with_lanes(half), depth);
-                    Expr b = random_expr(t.with_lanes(half), depth);
-                    return Shuffle::make_interleave({a, b});
-                }
-                // Fall back to a simple expression
-                return random_expr(t, depth);
-            });
-            // Shuffle (concat)
-            ops.push_back([&]() -> Expr {
-                if (t.lanes() >= 4 && t.lanes() % 2 == 0) {
-                    int half = t.lanes() / 2;
-                    Expr a = random_expr(t.with_lanes(half), depth);
-                    Expr b = random_expr(t.with_lanes(half), depth);
-                    return Shuffle::make_concat({a, b});
-                }
-                return random_expr(t, depth);
-            });
-            // Shuffle (slice)
-            ops.push_back([&]() -> Expr {
-                // Make a wider vector and slice it
-                if (t.lanes() <= 8) {
-                    int wider = t.lanes() * 2;
-                    Expr e = random_expr(t.with_lanes(wider), depth);
-                    // Slice: take every other element starting at 0 or 1
-                    int start = fuzz.ConsumeIntegralInRange(0, 1);
-                    return Shuffle::make_slice(e, start, 2, t.lanes());
-                }
-                return random_expr(t, depth);
-            });
+            if (t.lanes() >= 4 && t.lanes() % 2 == 0) {
+                ops[num_ops++] = OpKind::ShuffleInterleave;
+                ops[num_ops++] = OpKind::ShuffleConcat;
+            }
+            if (t.lanes() <= 8) {
+                ops[num_ops++] = OpKind::ShuffleSlice;
+            }
         }
-        if (gen_vector_reduce) {
-            // VectorReduce (only when we can make it work with lane counts)
-            ops.push_back([&]() -> Expr {
-                // Input has more lanes, output has t.lanes() lanes
-                // factor must divide input lanes, and input lanes = t.lanes() * factor
-                int factor = fuzz.ConsumeIntegralInRange(2, 4);
-                int input_lanes = t.lanes() * factor;
-                if (input_lanes <= 32) {
-                    auto op =
-                        t.is_bool() ?
-                            fuzz.PickValueInArray({VectorReduce::And, VectorReduce::Or}) :
-                            fuzz.PickValueInArray({VectorReduce::Add, VectorReduce::Min, VectorReduce::Max});
-                    Expr val = random_expr(t.with_lanes(input_lanes), depth);
-                    internal_assert(val.type().lanes() == input_lanes) << val;
-                    return VectorReduce::make(op, val, t.lanes());
-                }
-                return random_expr(t, depth);
-            });
+        if (gen_vector_reduce && t.lanes() * 2 <= 32) {
+            ops[num_ops++] = OpKind::VectorReduce;
+        }
+        if (gen_let && let_vars.size() < 4) {
+            ops[num_ops++] = OpKind::Let;
+        }
+        if (gen_intrinsics && !t.is_float() && !t.is_bool() && t.bits() <= 32) {
+            ops[num_ops++] = OpKind::Intrinsic;
         }
 
-        Expr e = fuzz.PickValueInVector(ops)();
+        OpKind choice = ops[fuzz.ConsumeIntegralInRange<int>(0, num_ops - 1)];
+        Expr e;
+
+        switch (choice) {
+        case OpKind::Leaf:
+            e = random_leaf(t, overflow_undef);
+            break;
+
+        case OpKind::Arithmetic: {
+            static make_bin_op_fn make_bin_op[] = {
+                Add::make,
+                Sub::make,
+                Mul::make,
+                Min::make,
+                Max::make,
+                Div::make,
+                Mod::make,
+                make_absd,
+                make_abs,
+            };
+            Expr a = random_expr_impl(t, depth, overflow_undef);
+            Expr b = random_expr_impl(t, depth, overflow_undef);
+            e = fuzz.PickValueInArray(make_bin_op)(a, b);
+            break;
+        }
+
+        case OpKind::Bitwise: {
+            static make_bin_op_fn make_bin_op[] = {
+                make_bitwise_or,
+                make_bitwise_and,
+                make_bitwise_xor,
+                make_bitwise_not,
+                make_shift_right,
+            };
+            Expr a = random_expr_impl(t, depth, overflow_undef);
+            Expr b = random_expr_impl(t, depth, overflow_undef);
+            e = fuzz.PickValueInArray(make_bin_op)(a, b);
+            break;
+        }
+
+        case OpKind::BoolBinary: {
+            static make_bin_op_fn make_bin_op[] = {
+                And::make,
+                Or::make,
+            };
+            Expr a = random_expr_impl(t, depth, overflow_undef);
+            Expr b = random_expr_impl(t, depth, overflow_undef);
+            Type bool_with_lanes = Bool(t.lanes());
+            a = cast(bool_with_lanes, a);
+            b = cast(bool_with_lanes, b);
+            e = cast(t, fuzz.PickValueInArray(make_bin_op)(a, b));
+            break;
+        }
+
+        case OpKind::Select: {
+            Expr c = random_condition(t, depth, true);
+            Expr e1 = random_expr_impl(t, depth, overflow_undef);
+            Expr e2 = random_expr_impl(t, depth, overflow_undef);
+            e = select(c, e1, e2);
+            break;
+        }
+
+        case OpKind::Cast: {
+            std::vector<Type> subtypes;
+            subtypes.reserve(fuzz_types.size());
+            for (const Type &subtype : fuzz_types) {
+                if (subtype != t.element_of() && subtype != Int(32)) {
+                    subtypes.push_back(subtype);
+                }
+            }
+            Type subtype = fuzz.PickValueInVector(subtypes).with_lanes(t.lanes());
+            e = Cast::make(t, random_expr_impl(subtype, depth, overflow_undef));
+            break;
+        }
+
+        case OpKind::Reinterpret: {
+            int total_bits = t.bits() * t.lanes();
+            int valid_widths[4];
+            int nw = 0;
+            for (int bw : {8, 16, 32, 64}) {
+                if (total_bits % bw == 0) {
+                    valid_widths[nw++] = bw;
+                }
+            }
+            internal_assert(nw > 0) << t;
+            int other_bits = valid_widths[fuzz.ConsumeIntegralInRange<int>(0, nw - 1)];
+            int other_lanes = total_bits / other_bits;
+            Type other = (fuzz.ConsumeBool() ? Int(other_bits) : UInt(other_bits)).with_lanes(other_lanes);
+            e = Reinterpret::make(t, random_expr_impl(other, depth, false));
+            break;
+        }
+
+        case OpKind::BroadcastOfVector: {
+            int lanes = get_random_divisor(t.lanes());
+            e = Broadcast::make(random_expr_impl(t.with_lanes(t.lanes() / lanes), depth, overflow_undef), lanes);
+            break;
+        }
+
+        case OpKind::RampOfVector: {
+            int lanes = get_random_divisor(t.lanes());
+            Expr e1 = random_expr_impl(t.with_lanes(t.lanes() / lanes), depth, overflow_undef);
+            Expr e2 = random_expr_impl(t.with_lanes(t.lanes() / lanes), depth, overflow_undef);
+            e = Ramp::make(e1, e2, lanes);
+            break;
+        }
+
+        case OpKind::Not:
+            e = Not::make(random_expr_impl(t, depth, false));
+            break;
+
+        case OpKind::BoolCond:
+            e = random_condition(random_type(t.lanes()), depth, false);
+            break;
+
+        case OpKind::ShuffleInterleave: {
+            int half = t.lanes() / 2;
+            Expr a = random_expr_impl(t.with_lanes(half), depth, false);
+            Expr b = random_expr_impl(t.with_lanes(half), depth, false);
+            e = Shuffle::make_interleave({a, b});
+            break;
+        }
+
+        case OpKind::ShuffleConcat: {
+            int half = t.lanes() / 2;
+            Expr a = random_expr_impl(t.with_lanes(half), depth, false);
+            Expr b = random_expr_impl(t.with_lanes(half), depth, false);
+            e = Shuffle::make_concat({a, b});
+            break;
+        }
+
+        case OpKind::ShuffleSlice: {
+            int wider = t.lanes() * 2;
+            Expr vec = random_expr_impl(t.with_lanes(wider), depth, false);
+            int start = fuzz.ConsumeIntegralInRange(0, 1);
+            e = Shuffle::make_slice(vec, start, 2, t.lanes());
+            break;
+        }
+
+        case OpKind::VectorReduce: {
+            int max_factor = std::min(4, 32 / t.lanes());
+            int factor = fuzz.ConsumeIntegralInRange(2, max_factor);
+            int input_lanes = t.lanes() * factor;
+            auto op = t.is_bool() ?
+                          fuzz.PickValueInArray({VectorReduce::And, VectorReduce::Or}) :
+                          fuzz.PickValueInArray({VectorReduce::Add, VectorReduce::Min, VectorReduce::Max});
+            Expr val = random_expr_impl(t.with_lanes(input_lanes), depth, false);
+            e = VectorReduce::make(op, val, t.lanes());
+            break;
+        }
+
+        case OpKind::Let: {
+            std::string name = "l" + std::to_string(let_counter++);
+            Type vt = random_type(t.lanes());
+            Expr val = random_expr_impl(vt, depth, false);
+            size_t pool_mark = expr_pool.size();
+            let_vars.emplace_back(name, vt);
+            Expr body = random_expr_impl(t, depth, overflow_undef);
+            let_vars.pop_back();
+            expr_pool.resize(pool_mark);
+            e = Let::make(name, val, body);
+            break;
+        }
+
+        case OpKind::Intrinsic: {
+            Expr a = random_expr_impl(t, depth, overflow_undef);
+            Expr b = random_expr_impl(t, depth, overflow_undef);
+            switch (fuzz.ConsumeIntegralInRange<int>(0, 6)) {
+            case 0:
+                e = halving_add(a, b);
+                break;
+            case 1:
+                e = rounding_halving_add(a, b);
+                break;
+            case 2:
+                e = halving_sub(a, b);
+                break;
+            case 3:
+                e = saturating_add(a, b);
+                break;
+            case 4:
+                e = saturating_sub(a, b);
+                break;
+            case 5:
+                e = likely(a);
+                break;
+            default: {
+                if (t.bits() >= 16) {
+                    Type narrow = t.narrow();
+                    Expr na = random_expr_impl(narrow, depth, false);
+                    Expr nb = random_expr_impl(narrow, depth, false);
+                    switch (fuzz.ConsumeIntegralInRange<int>(0, 2)) {
+                    case 0:
+                        e = cast(t, widening_add(na, nb));
+                        break;
+                    case 1:
+                        e = cast(t, widening_sub(na, nb));
+                        break;
+                    default:
+                        e = cast(t, widening_mul(na, nb));
+                        break;
+                    }
+                } else {
+                    e = saturating_add(a, b);
+                }
+                break;
+            }
+            }
+            break;
+        }
+        }
+
         internal_assert(e.type() == t) << e.type() << " " << t << " " << e;
-        return e;
+        return record_and_return(std::move(e));
     }
 };
+
 }  // namespace Internal
 }  // namespace Halide
+
+#endif  // HALIDE_FUZZ_RANDOM_EXPR_GENERATOR_H_
