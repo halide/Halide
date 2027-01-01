@@ -273,7 +273,7 @@ ConstantInterval ConstantInterval::operator-() const {
         result.max_defined = true;
         result.max = -min;
     }
-    if (max_defined) {
+    if (max_defined && max != INT64_MIN) {
         result.min_defined = true;
         result.min = -max;
     }
@@ -676,7 +676,7 @@ ConstantInterval operator<<(const ConstantInterval &a, const ConstantInterval &b
         } else {
             r.min = one << i.min;
         }
-        if (i.max < 63) {
+        if (i.max_defined && i.max < 63) {
             r.max_defined = true;
             r.max = one << i.max;
         }
