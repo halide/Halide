@@ -143,6 +143,7 @@ tests(
     implicit_args_tests.cpp
     implicit_pure_def_with_rvar_args.cpp
     impossible_constraints.cpp
+    in_callers.cpp
     indexing_access_undef.cpp
     inline_reduction.cpp
     inlined_generator.cpp
