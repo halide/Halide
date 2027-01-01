@@ -71,7 +71,7 @@ cmake_pop_check_state()
 add_library(Halide_fuzz OBJECT)
 add_library(Halide::fuzz ALIAS Halide_fuzz)
 
-target_sources(Halide_fuzz PRIVATE IRGraphCXXPrinter.cpp)
+target_sources(Halide_fuzz PRIVATE IRGraphCXXPrinter.cpp fuzz_stats.cpp)
 target_link_libraries(Halide_fuzz PRIVATE Halide::Test)
 
 if (NOT HAVE_LIBFUZZER_FLAGS)
@@ -85,6 +85,9 @@ if (NOT HAVE_LIBFUZZER_FLAGS)
         Halide_fuzz
         PUBLIC HALIDE_FUZZER_BACKEND=HALIDE_FUZZER_BACKEND_STDLIB
     )
+
+    tests(GROUPS correctness SOURCES fuzz_harness_test.cpp)
+    target_link_libraries(correctness_fuzz_harness_test PRIVATE Halide::fuzz)
 else ()
     target_link_libraries(Halide_fuzz PUBLIC ${LIB_FUZZING_ENGINE})
     target_compile_definitions(
