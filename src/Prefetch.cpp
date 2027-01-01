@@ -441,41 +441,40 @@ Stmt inject_prefetch(const Stmt &s, const map<string, Function> &env) {
     return InjectPrefetch(env, finder.buffers)(s);
 }
 
-Stmt reduce_prefetch_dimension(Stmt stmt, const Target &t) {
-    size_t max_dim = 0;
-    Expr max_byte_size;
+Stmt reduce_prefetch_dimension(const Stmt &stmt, const Target &t) {
+    // Hexagon can prefetch a 2D region in a single instruction.
+    if (t.arch == Target::Hexagon) {
+        return ReducePrefetchDimension(2)(stmt);
+    }
 
-    // Hexagon's prefetch takes in a range of address and can be maximum of
-    // two dimension. Other architectures generate one prefetch per cache line.
-    if (t.has_feature(Target::HVX)) {
-        max_dim = 2;
-    } else if (t.arch == Target::ARM && t.bits == 64 &&
-               (t.os == Target::MacOS || t.os == Target::IOS)) {
+    int cache_line_size = 64;
+    if (t.arch == Target::ARM && t.bits == 64 &&
+        (t.os == Target::MacOS || t.os == Target::IOS)) {
         // Apple's 64-bit ARM cores have 128-byte cache lines.
-        max_dim = 1;
-        max_byte_size = 128;
-    } else if (t.arch == Target::ARM && t.bits == 64) {
-        // 64-bit ARM cores have cache lines of at least 64 bytes.
-        max_dim = 1;
-        max_byte_size = 64;
-    } else if (t.arch == Target::ARM) {
+        cache_line_size = 128;
+    } else if (t.arch == Target::ARM && t.bits == 32) {
         // 32-bit ARM's cache line size can be 32 or 64 bytes and it can
         // switch the size at runtime. To be safe, we just use 32 bytes.
-        max_dim = 1;
-        max_byte_size = 32;
-    } else {
-        max_dim = 1;
-        max_byte_size = 64;
+        cache_line_size = 32;
     }
-    internal_assert(max_dim > 0);
 
-    stmt = ReducePrefetchDimension(max_dim)(stmt);
-    if (max_byte_size.defined()) {
-        // If the max byte size is specified, we may need to tile
-        // the prefetch
-        stmt = SplitPrefetch(max_byte_size)(stmt);
-    }
-    return stmt;
+    return mutate_with(
+        stmt,
+        [](auto *self, const For *op) {
+            // Hexagon offload will move this entire loop to the DSP.
+            if (op->device_api == DeviceAPI::Hexagon) {
+                return ReducePrefetchDimension(2)(op);
+            }
+            return self->visit_base(op);
+        },
+        [=](auto *, const Evaluate *op) -> Stmt {
+            if (Call::as_intrinsic(op->value, {Call::prefetch})) {
+                // Host prefetches consume one cache line per instruction.
+                Stmt reduced = ReducePrefetchDimension(1)(op);
+                return SplitPrefetch(cache_line_size)(reduced);
+            }
+            return op;
+        });
 }
 
 Stmt hoist_prefetches(const Stmt &s) {
