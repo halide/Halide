@@ -101,6 +101,7 @@ tests(
     dupe_param_name.cpp
     dynamic_reduction_bounds.cpp
     eager_inline.cpp
+    eager_inline_all.cpp
     erf.cpp
     exception.cpp
     explicit_inline_reductions.cpp

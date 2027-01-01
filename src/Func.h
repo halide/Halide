@@ -236,6 +236,34 @@ public:
     eager_inline(const Func &first, Args &&...args);
     // @}
 
+    /** Immediately inline into this stage's definition every Func it calls,
+     * transitively, except the Funcs in `except`: when an inlined Func's body
+     * calls another Func, that call is inlined in turn. Afterwards the
+     * definition calls only the excepted Funcs and those that cannot be
+     * inlined. A Func that eager_inline() would reject (one with an update or
+     * extern definition, specializations, or a schedule incompatible with
+     * inlining, e.g. compute_root()) is skipped rather than being an error:
+     * the call to it is kept, and the Funcs it calls are not inlined into it.
+     * Skipped Funcs, like the excepted ones, are left unchanged.
+     *
+     * For example, to inline everything but a lookup table that is computed
+     * at root:
+     \code
+     Func lut, index, decode, f;
+     lut(x) = ...;
+     index(x) = ...;
+     decode(x) = lut(index(x)) * 2;
+     f() = 0;
+     f() += decode(r);
+     lut.compute_root();
+     // f() = f() + lut(<index(r), inlined>) * 2
+     f.update().eager_inline_all();
+     \endcode
+     */
+    // @{
+    Stage &eager_inline_all();
+    Stage &eager_inline_all(const std::vector<Func> &except);
+    // @}
     /** Hoist loop-invariant factors out of an associative reduction by applying
      * the distributive law of a semiring. Like rfactor(), this must be called on
      * an update definition; it splits the update into an intermediate that
@@ -2851,6 +2879,13 @@ public:
     }
     // @}
 
+    /** Immediately inline into this Func's initial (pure) definition every Func
+     * it calls, transitively, except the Funcs in `except`. Funcs that cannot be
+     * inlined are skipped, keeping the calls to them. To inline into an update
+     * definition, call eager_inline_all() on that stage, e.g.
+     * f.update(n).eager_inline_all(...). See \ref Stage::eager_inline_all. */
+    Func &eager_inline_all(const std::vector<Func> &except = {});
+
     /** Get a handle on an update step for the purposes of scheduling
      * it. */
     Stage update(int idx = 0);
@@ -3021,6 +3056,11 @@ Stage::eager_inline(const Func &first, Args &&...args) {
 }
 
 namespace Internal {
+
+/** Why eager_inline() would reject `f`, as the rest of the sentence
+ * "eager_inline() cannot inline <name>" (ending in a newline), or an empty
+ * string if it can be inlined. The schedule is checked as it stands now. */
+std::string eager_inline_obstacle(const Function &f);
 
 template<typename Last>
 inline void check_types(const Tuple &t, int idx) {
