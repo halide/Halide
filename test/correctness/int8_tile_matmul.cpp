@@ -80,6 +80,10 @@ enum class Operand {
     // Same as Nibbles, wrapped in unsafe_promise_clamped to verify lane-wise
     // intrinsics from Call::is_lanewise() are seen through.
     ClampedNibbles,
+    // Decoded into a compute_root() internal Func and wrapped in
+    // unsafe_promise_clamped, exercising match_operand's general path over
+    // loads from an internal allocation.
+    StagedNibbles,
     // Looked up in a table indexed by the low bits of a uint8 B. The lookup
     // is a gather, so the instruction may not be used.
     Lookup,
@@ -105,7 +109,11 @@ int test(const std::string &name, Schedule schedule, int M, int N, int K, const 
     Var i("i"), j("j"), io("io"), jo("jo"), ii("ii"), ji("ji");
     RDom r(0, K, "r");
     RVar ko("ko"), ki("ki");
-    Func C("C"), acc("acc");
+    Func C("C"), acc("acc"), staged("staged");
+    if (operand == Operand::StagedNibbles) {
+        staged(i, j) = cast<int8_t>(B(i, j) & 15) - 8;
+        staged.compute_root();
+    }
 
     Buffer<int8_t> lut(lookup_table, 16);
     auto product = [&](const Expr &row, const Expr &col) {
@@ -118,6 +126,9 @@ int test(const std::string &name, Schedule schedule, int M, int N, int K, const 
             break;
         case Operand::ClampedNibbles:
             b = unsafe_promise_clamped(cast<int8_t>(b & 15) - 8, cast<int8_t>(-8), cast<int8_t>(7));
+            break;
+        case Operand::StagedNibbles:
+            b = unsafe_promise_clamped(staged(r, col), cast<int8_t>(-8), cast<int8_t>(7));
             break;
         case Operand::Lookup:
             b = lut(cast<int>(b & 15));
@@ -137,6 +148,7 @@ int test(const std::string &name, Schedule schedule, int M, int N, int K, const 
             break;
         case Operand::Nibbles:
         case Operand::ClampedNibbles:
+        case Operand::StagedNibbles:
             b_value = (int8_t)(b & 15) - 8;
             break;
         case Operand::Lookup:
@@ -275,6 +287,7 @@ int main(int argc, char **argv) {
     failures += test_all_schedules<int8_t, uint8_t, int32_t>("s8_nibbles", "smmla", Operand::Nibbles);
     failures += test_all_schedules<uint8_t, uint8_t, int32_t>("u8_nibbles", "usmmla", Operand::Nibbles);
     failures += test_all_schedules<int8_t, uint8_t, int32_t>("s8_clamped_nibbles", "smmla", Operand::ClampedNibbles);
+    failures += test_all_schedules<int8_t, uint8_t, int32_t>("s8_staged_nibbles", "smmla", Operand::StagedNibbles);
     // B operands that can't (or may not) use the instruction must still be
     // computed correctly.
     failures += test<int8_t, uint8_t, int32_t>("s8_lookup_tile", Schedule::Tile, 8, 6, 32, "smmla", Operand::Lookup);

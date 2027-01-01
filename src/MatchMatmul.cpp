@@ -5,6 +5,7 @@
 #include "IR.h"
 #include "IREquality.h"
 #include "IROperator.h"
+#include "IRVisitor.h"
 #include "Simplify.h"
 
 #include <utility>
@@ -102,6 +103,24 @@ Expr emit_flat_load(const Load *load, const MultiRamp &mr) {
     return Shuffle::make_concat(sub_loads);
 }
 
+bool has_impure_call(const Expr &e) {
+    struct Visitor : public IRGraphVisitor {
+        using IRGraphVisitor::visit;
+        bool found = false;
+
+        void visit(const Call *op) override {
+            if (!op->is_pure()) {
+                found = true;
+            } else {
+                IRGraphVisitor::visit(op);
+            }
+        }
+    };
+    Visitor v;
+    e.accept(&v);
+    return v.found;
+}
+
 // Match an M * N * K-lane expression in canonical [K, N, M] lane order as an
 // operand independent of `drop_dim` (1 for N -> M x K operand A; 2 for M ->
 // N x K operand B).
@@ -137,9 +156,11 @@ bool match_operand(const Expr &e, int M, int N, int K, int drop_dim,
         return false;
     }
 
-    // Dropping duplicate lanes of an impure expression would change the number
-    // of side effects.
-    if (!is_pure(e)) {
+    // Dropping duplicate lanes of an impure call would change the number of
+    // side effects. Loads from internal allocations are safe here because all
+    // lanes are evaluated within the same expression with no intervening
+    // stores; is_pure(e) would conservatively reject them.
+    if (has_impure_call(e)) {
         return false;
     }
 
