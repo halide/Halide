@@ -1090,7 +1090,7 @@ bool can_prove(Expr e, const Scope<Interval> &bounds) {
     // Take a closer look at all failed proof attempts to hunt for
     // simplifier weaknesses
     if (!is_const(e)) {
-        debug(1, "counterexample") << [&]() -> std::string {
+        debug(1, "counterexample") << [&](std::ostream &os) {
             struct RenameVariables : public IRMutator {
                 using IRMutator::visit;
 
@@ -1129,23 +1129,21 @@ bool can_prove(Expr e, const Scope<Interval> &bounds) {
                 for (const auto &p : renamer.out_vars) {
                     if (p.first.is_handle()) {
                         // This aint gonna work
-                        return "";
+                        return;
                     }
                     s[p.second] = make_const(p.first, (int)(rng() & 0xffff) - 0x7fff);
                 }
                 Expr probe = unwrap_tags(simplify(substitute(s, renamed)));
                 if (!is_const_one(probe)) {
                     // Found a counter-example, or something that fails to fold
-                    return "";
+                    return;
                 }
             }
 
-            ostringstream ss;
-            ss << "Failed to prove, but could not find a counter-example:\n " << renamed << "\n"
+            os << "Failed to prove, but could not find a counter-example:\n " << renamed << "\n"
                << "Original expression:\n"
                << orig << "\n";
-            return ss.str();
-        }();
+        };
     }
 
     return is_const_one(e);

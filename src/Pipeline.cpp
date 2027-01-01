@@ -837,13 +837,11 @@ Callable Pipeline::compile_to_callable(const std::vector<Argument> &args_in, con
         for (const LoweredFunc &f : module.functions()) {
             f.body.accept(&find_externs);
         }
-        debug(1) << [&] {
-            std::stringstream ss;
+        debug(1) << [&](std::ostream &os) {
             for (const auto &p : jit_externs) {
-                ss << "Found extern: " << p.first << "\n";
+                os << "Found extern: " << p.first << "\n";
             }
-            return ss.str();
-        }();
+        };
 
         wasm_module = WasmModule::compile(module, args,
                                           module.name(), jit_externs, externs_jit_module);

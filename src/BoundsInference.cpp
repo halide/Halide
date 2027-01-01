@@ -866,14 +866,12 @@ public:
         }
 
         // Dump the stages post-inlining for debugging
-        debug(4) << [&] {
-            std::ostringstream s;
-            s << "Bounds inference stages after inlining: \n";
+        debug(4) << [&](std::ostream &os) {
+            os << "Bounds inference stages after inlining: \n";
             for (size_t i = 0; i < stages.size(); i++) {
-                s << " " << i << ") " << stages[i].name << "\n";
+                os << " " << i << ") " << stages[i].name << "\n";
             }
-            return s.str();
-        }();
+        };
 
         // Then compute relationships between them.
         for (size_t i = 0; i < stages.size(); i++) {
@@ -994,19 +992,17 @@ public:
                 }
 
                 // Dump out the region required of each stage for debugging.
-                debug(4) << [&] {
-                    std::ostringstream s;
-                    s << "Box required of " << producer.name
-                      << " stage " << producer.stage << ":\n"
-                      << " by " << consumer.name
-                      << " stage " << consumer.stage << ":\n"
-                      << " used: " << b.used << "\n";
+                debug(4) << [&](std::ostream &os) {
+                    os << "Box required of " << producer.name
+                       << " stage " << producer.stage << ":\n"
+                       << " by " << consumer.name
+                       << " stage " << consumer.stage << ":\n"
+                       << " used: " << b.used << "\n";
                     for (size_t k = 0; k < b.size(); k++) {
-                        s << "  " << b[k].min << " ... " << b[k].max << "\n";
+                        os << "  " << b[k].min << " ... " << b[k].max << "\n";
                     }
-                    s << "\n";
-                    return s.str();
-                }();
+                    os << "\n";
+                };
 
                 producer.bounds[{consumer.name, consumer.stage}] = std::move(b);
                 producer.consumers.push_back((int)i);
