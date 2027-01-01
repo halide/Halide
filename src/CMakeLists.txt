@@ -706,6 +706,23 @@ endif ()
 # Simplify_*.cpp).  500% of the default is sufficient in practice.
 target_compile_options(Halide PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/Zm500>)
 
+# On ELF platforms, libHalide exports Halide::* symbols for external callers,
+# but internal calls within libHalide should never interpose through the PLT.
+if (UNIX AND NOT APPLE AND NOT EMSCRIPTEN)
+    include(CheckCXXCompilerFlag)
+    include(CheckLinkerFlag)
+    check_cxx_compiler_flag("-fno-semantic-interposition" CXX_HAS_FLAG_NO_SEMANTIC_INTERPOSITION)
+    if (CXX_HAS_FLAG_NO_SEMANTIC_INTERPOSITION)
+        target_compile_options(Halide PRIVATE -fno-semantic-interposition)
+    endif ()
+    if (BUILD_SHARED_LIBS)
+        check_linker_flag(CXX "LINKER:-Bsymbolic-functions" LINKER_HAS_FLAG_BSYMBOLIC_FUNCTIONS)
+        if (LINKER_HAS_FLAG_BSYMBOLIC_FUNCTIONS)
+            target_link_options(Halide PRIVATE "LINKER:-Bsymbolic-functions")
+        endif ()
+    endif ()
+endif ()
+
 target_compile_definitions(
     Halide
     PRIVATE
