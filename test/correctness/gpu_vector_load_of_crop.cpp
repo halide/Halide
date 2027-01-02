@@ -12,8 +12,8 @@ using namespace Halide;
 
 int main(int argc, char **argv) {
     Target t = get_jit_target_from_environment();
-    if (!t.has_gpu_feature()) {
-        printf("[SKIP] No GPU target enabled.\n");
+    if (!t.has_feature(Target::CUDA)) {
+        printf("[SKIP] CUDA target not enabled.\n");
         return 0;
     }
 
