@@ -7,6 +7,20 @@ tests(
     align_bounds.cpp
     ambiguous_inline_reductions.cpp
     amx_matmul.cpp
+    approximate_by.cpp
+    approximation_affine.cpp
+    approximation_bit_fields.cpp
+    approximation_codec.cpp
+    approximation_components.cpp
+    approximation_decode_funcs.cpp
+    approximation_derived_ports.cpp
+    approximation_parallel.cpp
+    approximation_signatures.cpp
+    approximation_structure_queries.cpp
+    approximation_tags.cpp
+    approximation_testing.cpp
+    approximation_trace.cpp
+    approximation_unit_forms.cpp
     arm_bit_field_shift.cpp
     arm_dot_product_by_element.cpp
     async_require_fail.cpp
