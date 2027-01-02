@@ -449,6 +449,7 @@ tests(
     gpu_texture.cpp
     gpu_thread_barrier.cpp
     gpu_transpose.cpp
+    gpu_vector_load_of_crop.cpp
     gpu_vectorize.cpp
     gpu_vectorize_3_lanes.cpp
     gpu_vectorized_shared_memory.cpp
@@ -659,6 +660,7 @@ tests(
     SOURCES
     # keep-sorted start case=no
     gpu_async_copy_errors.cpp
+    gpu_global_vector_load_codegen.cpp
     gpu_thread_extent_under_outer_split.cpp
     gpu_tile_with_amx_host.cpp
     metal_vector_too_large.cpp
