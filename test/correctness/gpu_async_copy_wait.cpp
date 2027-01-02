@@ -72,7 +72,7 @@ int main(int argc, char **argv) {
         const size_t commit = ptx.find("cp.async.commit_group");
         const size_t wait = ptx.find("cp.async.wait_group");
         const size_t load = ptx.rfind("ld.global");
-        const size_t barrier = ptx.find("bar.sync", copy);
+        const size_t barrier = ptx.find("bar.sync");
         if (copy == std::string::npos || commit == std::string::npos || wait == std::string::npos ||
             load == std::string::npos || barrier == std::string::npos) {
             std::cout << "Expected asynchronous copies, a wait for them, global loads and a barrier in:\n"
@@ -80,12 +80,31 @@ int main(int argc, char **argv) {
             return 1;
         }
         // The copies committed as soon as they are issued (before the other
-        // input's loads, where it is staged second), and awaited once, after
-        // those loads, at the barrier.
+        // input's loads, where it is staged second), and awaited once: at the
+        // barrier when staged first (note block placement may emit the merge
+        // block containing wait + bar.sync before the staging branch in PTX
+        // text), or right after commit when staged second.
         const bool copied_before = ptx.find("cp.async.ca.shared.global") < ptx.find("ld.global");
-        if (ptx.find("cp.async.wait_group", wait + 1) != std::string::npos ||
-            commit < copy || (copied_before && commit > load) ||
-            wait < commit || wait < load || wait > barrier) {
+        bool bad = ptx.find("cp.async.wait_group", wait + 1) != std::string::npos || commit < copy;
+        if (copied_before) {
+            const size_t barrier_after_wait = ptx.find("bar.sync", wait);
+            if (commit > load || (wait > copy && wait < load) || barrier_after_wait == std::string::npos) {
+                bad = true;
+            } else {
+                const std::string wait_to_barrier = ptx.substr(wait, barrier_after_wait - wait);
+                bad = bad ||
+                      wait_to_barrier.find("ld.global") != std::string::npos ||
+                      wait_to_barrier.find("cp.async.ca.shared.global") != std::string::npos ||
+                      wait_to_barrier.find("cp.async.commit_group") != std::string::npos ||
+                      wait_to_barrier.find("$L__BB") != std::string::npos ||
+                      wait_to_barrier.find("bra") != std::string::npos;
+            }
+        } else {
+            bad = bad || wait < commit || wait < load ||
+                  ptx.find("ld.global", wait) != std::string::npos ||
+                  ptx.find("cp.async.ca.shared.global", wait) != std::string::npos;
+        }
+        if (bad) {
             std::cout << "Expected the copies to be committed as they are issued and awaited once, after the other input's loads, at the barrier ("
                       << (copied_first ? "copied input first" : "copied input second") << "):\n"
                       << ptx << "\n";
@@ -99,9 +118,12 @@ int main(int argc, char **argv) {
     }
     // Two copied inputs: the first awaited before the second's copies.
     std::string ptx = gpu_source(true, true);
-    const size_t first_wait = ptx.find("cp.async.wait_group");
+    const size_t first_copy = ptx.find("cp.async.ca.shared.global");
     const size_t last_copy = ptx.rfind("cp.async.ca.shared.global");
-    if (first_wait == std::string::npos || first_wait > last_copy ||
+    const size_t first_wait = ptx.find("cp.async.wait_group");
+    const size_t mid_wait = first_copy == std::string::npos ? std::string::npos : ptx.find("cp.async.wait_group", first_copy);
+    if (first_copy == std::string::npos || first_wait == std::string::npos ||
+        mid_wait == std::string::npos || mid_wait > last_copy ||
         ptx.find("cp.async.wait_group", first_wait + 1) == std::string::npos) {
         std::cout << "Expected each of two copied inputs to be awaited where its copies end:\n"
                   << ptx << "\n";
