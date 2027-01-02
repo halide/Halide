@@ -455,6 +455,16 @@ enum class MemoryType {
      * no such instruction this is ordinary shared memory. */
     GPUSharedAsync,
 
+    /** Scalar-word memory, on CPU targets. Like Register, but each dense
+     * vector load or store of the allocation is lowered as a single scalar
+     * integer word rather than a SIMD vector, so a consumer that reads it one
+     * element at a time extracts the elements with shifts and masks (leaving
+     * register placement to LLVM). Dense vector loads and stores of it must
+     * fit in one machine word (32 or 64 bits, depending on the target). This
+     * is the natural storage for a Func vectorized with Vector::SWAR, though
+     * either choice works with the other. */
+    Scalar,
+
     /** Deprecated alias for Tile, which covers the tile storage of every
      * target's matrix unit rather than just x86's. */
     AMXTile = Tile,
@@ -483,9 +493,11 @@ namespace Internal {
  * appear to have finished before the next begins. Parallel, GPUBlock,
  * and GPUThread are parallel and unordered: iterations may occur in
  * any order, and multiple iterations may occur
- * simultaneously. Vectorized and GPULane are parallel and
- * synchronous: they act as if all iterations occur at the same time
- * in lockstep. */
+ * simultaneously. Vectorized, VectorizedSWAR, and GPULane are parallel
+ * and synchronous: they act as if all iterations occur at the same time
+ * in lockstep. VectorizedSWAR loops are vectorized like Vectorized loops,
+ * but the lanes are packed into a single general-purpose integer
+ * register instead of a SIMD register. */
 enum class ForType {
     Serial,
     Parallel,
@@ -495,7 +507,11 @@ enum class ForType {
     GPUBlock,
     GPUThread,
     GPULane,
+    VectorizedSWAR,
 };
+
+/** Returns true if for_type is Vectorized or VectorizedSWAR. */
+bool is_vectorized(ForType for_type);
 
 /** Check if for_type executes for loop iterations in parallel and unordered. */
 bool is_unordered_parallel(ForType for_type);

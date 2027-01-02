@@ -527,7 +527,7 @@ class VectorAccessOfFoldedDim : public IRVisitor {
 
     void visit(const For *op) override {
         int l = 0;
-        if (op->for_type == ForType::Vectorized) {
+        if (is_vectorized(op->for_type)) {
             auto e = as_constant(op->extent());
             l = e ? (int)*e : 1;
         }

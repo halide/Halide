@@ -70,6 +70,7 @@ std::string IRGraphCXXPrinter::to_cpp_arg<ForType>(const ForType &f) {
         ENUM_TO_STR(ForType::Serial);
         ENUM_TO_STR(ForType::Parallel);
         ENUM_TO_STR(ForType::Vectorized);
+        ENUM_TO_STR(ForType::VectorizedSWAR);
         ENUM_TO_STR(ForType::Unrolled);
         ENUM_TO_STR(ForType::Extern);
         ENUM_TO_STR(ForType::GPUBlock);

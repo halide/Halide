@@ -45,6 +45,8 @@ CORRECTNESS_ALLOWLIST: frozenset[str] = frozenset(
         "no_default_device.cpp",
         "target.cpp",
         "target_query.cpp",
+        "vectorize_swar.cpp",
+        "vectorize_swar_errors.cpp",
     }
 )
 
