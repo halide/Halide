@@ -14,6 +14,7 @@ py::tuple stage_values(const Stage &stage) {
 
 std::vector<Func> hoist_invariants_of_funcs(Stage &stage, const std::vector<Func> &funcs) {
     std::vector<std::vector<Func>> groups;
+    groups.reserve(funcs.size());
     for (const Func &f : funcs) {
         groups.push_back({f});
     }

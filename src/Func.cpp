@@ -1410,6 +1410,7 @@ FactoredTerm factor_sum(const Expr &e, const InvariantForm &invariant) {
         return {{}, e};
     }
     vector<FactoredTerm> factored;
+    factored.reserve(terms.size());
     for (const auto &[negated, term] : terms) {
         factored.push_back(factor_product(term, invariant));
     }
