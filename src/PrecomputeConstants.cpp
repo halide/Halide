@@ -287,6 +287,7 @@ void check_constant(const Function &f,
 // Does the Func graph compute any floating-point value, and does it use
 // strict_float?
 class FindFloats : public IRGraphVisitor {
+    using IRGraphVisitor::include;
     using IRGraphVisitor::visit;
 
     void include(const Expr &e) override {
