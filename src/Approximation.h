@@ -108,14 +108,20 @@ struct ApproximationPort {
     ApproximationPort(std::string name, std::optional<Type> type = std::nullopt,
                       std::optional<int> dimensions = std::nullopt,
                       std::optional<ApproximationRange> range = std::nullopt,
-                      std::optional<ApproximationTags> tags = std::nullopt)
-        : name(std::move(name)), type(type), dimensions(dimensions), range(range), tags(std::move(tags)) {
+                      const std::optional<ApproximationTags> &tags = std::nullopt)
+        : name(std::move(name)), type(type), dimensions(dimensions), range(range) {
+        if (tags) {
+            this->tags.emplace(*tags);
+        }
     }
     ApproximationPort(const char *name, std::optional<Type> type = std::nullopt,
                       std::optional<int> dimensions = std::nullopt,
                       std::optional<ApproximationRange> range = std::nullopt,
-                      std::optional<ApproximationTags> tags = std::nullopt)
-        : name(name), type(type), dimensions(dimensions), range(range), tags(std::move(tags)) {
+                      const std::optional<ApproximationTags> &tags = std::nullopt)
+        : name(name), type(type), dimensions(dimensions), range(range) {
+        if (tags) {
+            this->tags.emplace(*tags);
+        }
     }
 };
 

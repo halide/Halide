@@ -1977,13 +1977,13 @@ std::vector<Func> BitFields::decode(const std::vector<Func> &encoded) const {
     std::vector<Func> out;
     for (const Field &f : fields_) {
         // element = (group * count + slot) * positions + position
-        Expr g = element, word = g, slot = 0;
+        Expr word, slot = 0;
         if (f.positions == 1) {
-            word = f.count == 1 ? g : g / f.count;
-            slot = g % f.count;
+            word = f.count == 1 ? Expr(element) : element / f.count;
+            slot = element % f.count;
         } else {
-            word = g / (f.count * f.positions) * f.positions + g % f.positions;
-            slot = g / f.positions % f.count;
+            word = element / (f.count * f.positions) * f.positions + element % f.positions;
+            slot = element / f.positions % f.count;
         }
         std::vector<Expr> word_args = component_exprs(args);
         word_args[0] = word;
@@ -2004,8 +2004,9 @@ std::vector<Func> BitFields::decode(const std::vector<Func> &encoded) const {
 ApproximationSignature BitFields::signature(const ApproximationPorts &inputs) const {
     std::optional<int> dims = inputs.empty() ? std::nullopt : inputs[0].dimensions;
     ApproximationPorts fields;
+    fields.reserve(fields_.size());
     for (const Field &f : fields_) {
-        fields.push_back({f.name, f.type, dims, ApproximationRange(0, (double)low_bits_mask(f.bits))});
+        fields.emplace_back(f.name, f.type, dims, ApproximationRange(0, (double)low_bits_mask(f.bits)));
     }
     return {fields, {{"word", word_, dims}}};
 }
@@ -2148,6 +2149,7 @@ std::vector<Func> Derive::decode_side(const std::vector<Func> &encoded, const st
         }
         std::string name = i < (int)port_names.size() ? port_names[i] : port_;
         std::vector<Var> args;
+        args.reserve(encoded[i].dimensions());
         for (int k = 0; k < encoded[i].dimensions(); k++) {
             args.emplace_back("dd" + std::to_string(k));
         }
@@ -2282,6 +2284,7 @@ void declare_bound(DerivedPort &p, const Derive &d, const std::vector<const Appr
     }
     if (lossy.size() > 1) {
         std::vector<std::string> labels;
+        labels.reserve(lossy.size());
         for (const ApproximationTraceNode *n : lossy) {
             labels.push_back(n->label);
         }
@@ -2481,38 +2484,151 @@ public:
         return {n, d};
     }
 
-    bool fits(__int128 v) {
-        return v >= INT64_MIN / 4 && v <= INT64_MAX / 4;
+    struct U128 {
+        uint64_t hi;
+        uint64_t lo;
+    };
+
+    static uint64_t abs_u64(int64_t v) {
+        return v < 0 ? uint64_t(0) - uint64_t(v) : uint64_t(v);
     }
 
-    Rational reduce(__int128 n, __int128 d) {
-        if (d < 0) {
-            n = -n;
-            d = -d;
+    static U128 mul_u128(uint64_t a, uint64_t b) {
+        const uint64_t a0 = a & 0xffffffffULL;
+        const uint64_t a1 = a >> 32;
+        const uint64_t b0 = b & 0xffffffffULL;
+        const uint64_t b1 = b >> 32;
+        const uint64_t p00 = a0 * b0;
+        const uint64_t p01 = a0 * b1;
+        const uint64_t p10 = a1 * b0;
+        const uint64_t p11 = a1 * b1;
+        const uint64_t mid = (p00 >> 32) + (p01 & 0xffffffffULL) + (p10 & 0xffffffffULL);
+        const uint64_t lo = (p00 & 0xffffffffULL) | (mid << 32);
+        const uint64_t hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+        return {hi, lo};
+    }
+
+    static U128 add_u128(U128 a, U128 b) {
+        const uint64_t lo = a.lo + b.lo;
+        const uint64_t carry = lo < a.lo ? 1 : 0;
+        return {a.hi + b.hi + carry, lo};
+    }
+
+    static bool ge_u128(U128 a, U128 b) {
+        return a.hi != b.hi ? a.hi > b.hi : a.lo >= b.lo;
+    }
+
+    static U128 sub_u128(U128 a, U128 b) {
+        const uint64_t borrow = a.lo < b.lo ? 1 : 0;
+        return {a.hi - b.hi - borrow, a.lo - b.lo};
+    }
+
+    static U128 divmod_u64(U128 n, uint64_t d, uint64_t &rem) {
+        U128 q{0, 0};
+        uint64_t r = 0;
+        for (int i = 127; i >= 0; i--) {
+            const uint64_t bit = i >= 64 ? ((n.hi >> (i - 64)) & 1) : ((n.lo >> i) & 1);
+            const bool carry = (r >> 63) != 0;
+            r = (r << 1) | bit;
+            if (carry || r >= d) {
+                r -= d;
+                if (i >= 64) {
+                    q.hi |= uint64_t(1) << (i - 64);
+                } else {
+                    q.lo |= uint64_t(1) << i;
+                }
+            }
         }
-        __int128 a = n < 0 ? -n : n, b = d;
-        while (b) {
-            __int128 t = a % b;
-            a = b;
-            b = t;
+        rem = r;
+        return q;
+    }
+
+    Rational finish_rational(bool neg, U128 num, U128 den) {
+        if (num.hi == 0 && num.lo == 0) {
+            return {0, 1};
         }
-        if (a > 1) {
-            n /= a;
-            d /= a;
-        }
-        if (!fits(n) || !fits(d)) {
+        constexpr uint64_t max_pos = (uint64_t)(INT64_MAX / 4);
+        const uint64_t max_num = neg ? max_pos + 1 : max_pos;
+        if (num.hi != 0 || num.lo > max_num || den.hi != 0 || den.lo > max_pos) {
             fail("a coefficient overflowed");
             return {0, 1};
         }
-        return {(int64_t)n, (int64_t)d};
+        const int64_t n = neg ? -(int64_t)(num.lo - 1) - 1 : (int64_t)num.lo;
+        return {n, (int64_t)den.lo};
     }
 
     Rational mul(Rational a, Rational b) {
-        return reduce((__int128)a.num * b.num, (__int128)a.den * b.den);
+        if (a.num == 0 || b.num == 0) {
+            return {0, 1};
+        }
+        const bool neg = ((a.num < 0) != (b.num < 0)) != ((a.den < 0) != (b.den < 0));
+        uint64_t an = abs_u64(a.num), ad = abs_u64(a.den);
+        uint64_t bn = abs_u64(b.num), bd = abs_u64(b.den);
+        const uint64_t g1 = std::gcd(an, bd);
+        const uint64_t g2 = std::gcd(bn, ad);
+        an /= g1;
+        bd /= g1;
+        bn /= g2;
+        ad /= g2;
+        const uint64_t g3 = std::gcd(an, ad);
+        const uint64_t g4 = std::gcd(bn, bd);
+        an /= g3;
+        ad /= g3;
+        bn /= g4;
+        bd /= g4;
+        return finish_rational(neg, mul_u128(an, bn), mul_u128(ad, bd));
     }
 
     Rational add(Rational a, Rational b) {
-        return reduce((__int128)a.num * b.den + (__int128)b.num * a.den, (__int128)a.den * b.den);
+        if (a.num == 0) {
+            const bool neg = (b.num < 0) != (b.den < 0);
+            uint64_t bn = abs_u64(b.num), bd = abs_u64(b.den);
+            const uint64_t g = std::gcd(bn, bd);
+            return finish_rational(neg, {0, bn / g}, {0, bd / g});
+        }
+        if (b.num == 0) {
+            const bool neg = (a.num < 0) != (a.den < 0);
+            uint64_t an = abs_u64(a.num), ad = abs_u64(a.den);
+            const uint64_t g = std::gcd(an, ad);
+            return finish_rational(neg, {0, an / g}, {0, ad / g});
+        }
+        const bool a_neg = (a.num < 0) != (a.den < 0);
+        const bool b_neg = (b.num < 0) != (b.den < 0);
+        uint64_t an = abs_u64(a.num), ad = abs_u64(a.den);
+        uint64_t bn = abs_u64(b.num), bd = abs_u64(b.den);
+        const uint64_t ga = std::gcd(an, ad);
+        an /= ga;
+        ad /= ga;
+        const uint64_t gb = std::gcd(bn, bd);
+        bn /= gb;
+        bd /= gb;
+        const uint64_t g = std::gcd(ad, bd);
+        const uint64_t ad_g = ad / g;
+        const uint64_t bd_g = bd / g;
+        const U128 t1 = mul_u128(an, bd_g);
+        const U128 t2 = mul_u128(bn, ad_g);
+        bool neg = false;
+        U128 num{0, 0};
+        if (a_neg == b_neg) {
+            neg = a_neg;
+            num = add_u128(t1, t2);
+        } else if (ge_u128(t1, t2)) {
+            neg = a_neg;
+            num = sub_u128(t1, t2);
+        } else {
+            neg = b_neg;
+            num = sub_u128(t2, t1);
+        }
+        if (num.hi == 0 && num.lo == 0) {
+            return {0, 1};
+        }
+        uint64_t rem = 0;
+        divmod_u64(num, g, rem);
+        const uint64_t h = std::gcd(rem, g);
+        if (h > 1) {
+            num = divmod_u64(num, h, rem);
+        }
+        return finish_rational(neg, num, mul_u128(ad / h, bd_g));
     }
 
     void fail(const std::string &why) {
@@ -2591,6 +2707,7 @@ public:
 
     std::vector<std::string> mono_keys(const Poly &p, const std::map<std::string, Expr> &env, int depth) {
         std::vector<std::string> keys;
+        keys.reserve(p.monos.size());
         for (const Mono &m : p.monos) {
             keys.push_back(mono_key(m, env, depth));
         }
@@ -2794,7 +2911,6 @@ public:
     }
 
     Poly call(const Call *op) {
-        std::vector<Poly> args;
         if (op->call_type == Call::Halide && op->func.defined()) {
             Internal::Function f(op->func);
             if (stops.count(f.name())) {
@@ -2826,6 +2942,8 @@ public:
             // Real-valued, strict and fast arithmetic agree.
             return normalize(Internal::unstrictify_float(op));
         }
+        std::vector<Poly> args;
+        args.reserve(op->args.size());
         for (const Expr &a : op->args) {
             args.push_back(normalize(a));
         }
@@ -3153,6 +3271,7 @@ DerivedPortMatch match_derived_port(const Func &term, const DerivedPort &port) {
 
     std::vector<std::string> def_vars = port.definition.function().args();
     std::vector<Expr> def_args;
+    def_args.reserve(def_vars.size());
     for (const std::string &v : def_vars) {
         def_args.push_back(Variable::make(Int(32), v));
     }
@@ -3308,6 +3427,7 @@ DerivedPortMatch match_derived_port(const Func &term, const DerivedPort &port) {
     std::string first_difference;
     for (int attempt = 0; attempt < max_attempts; attempt++) {
         std::vector<Expr> args;
+        args.reserve(def_vars.size());
         for (size_t v = 0; v < def_vars.size(); v++) {
             args.push_back(candidates[v][pick[v]]);
         }
