@@ -735,6 +735,11 @@ public:
                 check("vdpbf16ps*xmm", 4, sum(f32(in_bf16(2 * x + r)) * in_bf16(2 * x + r + 32)));
                 check("vpdpwssd*ymm", 8, sum(i32(in_i16(2 * x + r)) * in_i16(2 * x + r + 32)));
                 check("vpdpwssd*xmm", 4, sum(i32(in_i16(2 * x + r)) * in_i16(2 * x + r + 32)));
+                // bf16 operands as their bits, widened by shifting them to
+                // float32's top (masked to normal finite bf16 bit patterns so
+                // vdpbf16ps and scalar f32 agree on hosts that run the check)
+                auto bf16_bits = [](const Expr &u) { return reinterpret<float>(u32((u & u16(0x80ff)) | u16(0x3f00)) << 16); };
+                check("vdpbf16ps*zmm", 16, sum(bf16_bits(in_u16(2 * x + r)) * bf16_bits(in_u16(2 * x + r + 32))));
             }
             {
                 // 8 bit, 4 element dot product
