@@ -2853,7 +2853,13 @@ void CodeGen_LLVM::visit(const Load *op) {
         Value *ptr = codegen_buffer_pointer(op->name, op->type.element_of(), op->index.as<Ramp>()->base);
         LoadInst *load = builder->CreateAlignedLoad(word_t, ptr, llvm::Align(op->type.bytes()));
         add_tbaa_metadata(load, op->name, op->index);
-        value = builder->CreateBitCast(load, llvm_type_of(op->type));
+        llvm::Type *dst_t = llvm_type_of(op->type);
+        if (isa<ScalableVectorType>(dst_t)) {
+            llvm::Type *fixed_t = get_vector_type(llvm_type_of(op->type.element_of()), op->type.lanes(), VectorTypeConstraint::Fixed);
+            value = fixed_to_scalable_vector_type(builder->CreateBitCast(load, fixed_t));
+        } else {
+            value = builder->CreateBitCast(load, dst_t);
+        }
         return;
     }
 
@@ -5111,7 +5117,8 @@ void CodeGen_LLVM::visit(const Store *op) {
     } else if (llvm::Type *word_t = scalar_word_type(op->name, value_type, op->index)) {
         // One scalar integer store of the whole vector.
         Value *ptr = codegen_buffer_pointer(op->name, value_type.element_of(), op->index.as<Ramp>()->base);
-        StoreInst *store = builder->CreateAlignedStore(builder->CreateBitCast(val, word_t), ptr, llvm::Align(value_type.bytes()));
+        Value *v = isa<ScalableVectorType>(val->getType()) ? scalable_to_fixed_vector_type(val) : val;
+        StoreInst *store = builder->CreateAlignedStore(builder->CreateBitCast(v, word_t), ptr, llvm::Align(value_type.bytes()));
         annotate_store(store, op->index);
     } else {
         int alignment = value_type.bytes();

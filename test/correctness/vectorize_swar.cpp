@@ -686,6 +686,42 @@ bool test_elementwise(const char *name, int lanes,
     return true;
 }
 
+// Dense vector loads and stores on MemoryType::Scalar on scalable-vector
+// targets (e.g. ARM SVE2) must convert through a fixed vector type before
+// bitcasting to/from the scalar word integer.
+bool test_scalar_storage_scalable_vectors() {
+    Target sve2("arm-64-linux-sve2-vector_bits_128-no_runtime");
+    if (!sve2.supported()) {
+        return true;
+    }
+    const std::string file = Internal::get_test_tmp_dir() + "vectorize_swar_sve2.ll";
+    // SIMD store to MemoryType::Scalar + scalar read.
+    {
+        ImageParam in(UInt(8), 2, "in");
+        ImageParam table(Int(32), 1, "table");
+        Func idx("idx"), g("g");
+        Var k("k"), b("b"), ko("ko"), ki("ki");
+        idx(k, b) = in(k, b);
+        g(k, b) = table(cast<int>(idx(k, b))) + k;
+        g.bound(k, 0, 16).unroll(k);
+        idx.compute_at(g, b).store_in(MemoryType::Scalar).split(k, ko, ki, 8).unroll(ko).vectorize(ki, 8, Vector::SIMD);
+        g.compile_to_llvm_assembly(file, {in, table}, "sve2_store", sve2);
+    }
+    // SWAR store to MemoryType::Scalar + SIMD load.
+    {
+        ImageParam in(UInt(8), 2, "in");
+        ImageParam bs(Int(16), 2, "bs");
+        Func stage("stage"), out("out");
+        Var k("k"), b("b");
+        stage(k, b) = in(k, b) + cast<uint8_t>(1);
+        out(k, b) = cast<int32_t>(stage(k, b)) * cast<int32_t>(bs(k, b));
+        out.bound(k, 0, 8).vectorize(k, 8);
+        stage.compute_at(out, b).store_in(MemoryType::Scalar).vectorize(k, 8, Vector::SWAR);
+        out.compile_to_llvm_assembly(file, {in, bs}, "sve2_load", sve2);
+    }
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -729,6 +765,7 @@ int main(int argc, char **argv) {
         }
     }
     ok = ok && test_staged_indices(MemoryType::Scalar, Vector::SIMD, word_bits / 8, true);
+    ok = ok && test_scalar_storage_scalable_vectors();
 
     std::vector<int> u8_lanes = {2, 4};
     std::vector<int> u16_lanes = {2};
