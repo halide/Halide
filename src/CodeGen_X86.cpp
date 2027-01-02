@@ -891,7 +891,8 @@ void CodeGen_X86::codegen_vector_reduce(const VectorReduce *op, const Expr &init
             if (!s.defined() || !pairwise_uniform(leaves[i])) {
                 continue;
             }
-            Expr x = leaves[(i + 1) % 3], y = leaves[(i + 2) % 3];
+            const Expr &x = leaves[(i + 1) % 3];
+            const Expr &y = leaves[(i + 2) % 3];
             Expr u = narrow(UInt(8, lanes), x), v = narrow(Int(8, lanes), y);
             if (!u.defined() || !v.defined()) {
                 u = narrow(UInt(8, lanes), y);
