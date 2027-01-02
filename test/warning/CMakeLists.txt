@@ -10,7 +10,11 @@ list(APPEND WARNING_TESTS ${TEST_NAMES})
 
 tests(
     GROUPS warning
-    SOURCES emulated_float16.cpp hidden_pure_definition.cpp unsupported_vectorization_sve.cpp
+    SOURCES
+    emulated_float16.cpp
+    hidden_pure_definition.cpp
+    precompute_float_cross_compile.cpp
+    unsupported_vectorization_sve.cpp
 )
 list(APPEND WARNING_TESTS ${TEST_NAMES})
 
